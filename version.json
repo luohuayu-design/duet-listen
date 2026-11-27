@@ -1,0 +1,14 @@
+{
+  "versionCode": 12501,
+  "versionName": "1.25.1",
+  "apk": "https://github.com/luohuayu-design/duet-listen/releases/latest/download/duet-listen.apk",
+  "size": 18454487,
+  "sha256": "0778ad3184b8ad502bf7530b386f9858511fab08ed9c6f8b06052cefbf3f29d1",
+  "force": false,
+  "notes": [
+    "修复：单机听歌时从全屏播放页退回首页，音乐会继续播，右下角出现迷你播放条，点它回全屏",
+    "修复：退出播放页后点播放键「没反应」——上一次暂停的淡出定时器会把刚起来的声音又压回 0，现在点播放会先取消淡出、恢复音量",
+    "修复：退出首页时状态没清干净，播放按钮会出现「点一下变成暂停」的反向操作",
+    "一起听房间退出仍然会停歌；从单机直接进房间时，会先把本机声音收掉，不会两边一起响"
+  ]
+}
