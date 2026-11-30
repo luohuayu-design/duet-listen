@@ -392,27 +392,23 @@ const PUBLIC_BROKERS = [
 const HUB_KEY = "duet_hub_v2";
 /* 老版本会自动把隧道地址写进本地存储（refreshHubFromLan 那套），升级后得清掉，
    否则每次进房间都先拿一个已经不存在的域名去握手。 */
-const HUB_TUNNEL_RE = /trycloudflare\.com/i;
-function purgeOldTunnel() {
-  try {
-    const v = String(localStorage.getItem(HUB_KEY) || "");
-    if (v && HUB_TUNNEL_RE.test(v)) { localStorage.removeItem(HUB_KEY); return true; }
-  } catch (e) {}
-  return false;
-}
-purgeOldTunnel();
+/* 1.33.0 曾在这里主动清除 trycloudflare 地址（当时隧道被砍了）。
+   1.38.0 重新支持公网中转，函数留着当空壳：老调用点（含测试探针）不至于报错。 */
+function purgeOldTunnel() { return false; }
+/* 1.38.0 起不再自动清除 trycloudflare / ngrok 地址：公网中转重新启用。
+   失效地址由握手超时兜底（连不上就换下一个候选），比一刀切删掉安全。 */
 /* 现在 hubUrl 只代表「用户手动指定的另一台中转」，默认空 —— 正常情况全走局域网那套。 */
 function hubUrl() {
   try {
     const v = String(localStorage.getItem(HUB_KEY) || "").trim();
-    if (/^wss?:\/\/\S+$/i.test(v) && !HUB_TUNNEL_RE.test(v)) return v;
+    if (/^wss?:\/\/\S+$/i.test(v)) return withToken(v);
   } catch (e) {}
   return "";
 }
 function setHubUrl(u) {
   try {
     const v = String(u || "").trim();
-    if (/^wss?:\/\/\S+$/i.test(v) && !HUB_TUNNEL_RE.test(v)) { localStorage.setItem(HUB_KEY, v); return true; }
+    if (/^wss?:\/\/\S+$/i.test(v)) { localStorage.setItem(HUB_KEY, v); return true; }
   } catch (e) {}
   return false;
 }
@@ -421,8 +417,42 @@ function setHubUrl(u) {
    （更新检查连通过会自动记住）；④ 兜底默认。以前只有第④条——路由器一换网段，地址就得改代码重发版。 */
 const LAN_HUB_KEY = "duet_lan_v1";
 const LAN_HUB_DEFAULT = "ws://10.198.98.86:8080/mqtt";
+/* ===== 一起听信令令牌 =====
+   8080 一旦经隧道暴露到公网，/mqtt 就是零鉴权的开放 broker，谁扫到域名都能白用。
+   令牌写死在这里，和后端 duet_token.txt 保持一致（服务端文件为空 = 不校验）。
+   故意不通过任何接口下发：能公开拿到的东西挡不住扫描器。 */
+const DUET_TOKEN = "daeba8d13bcb8df7775ebb7aff62f313";
+function withToken(u) {
+  if (!u || !DUET_TOKEN) return u;
+  if (/[?&]t=/.test(u)) return u;
+  return u + (u.indexOf("?") >= 0 ? "&" : "?") + "t=" + DUET_TOKEN;
+}
+function stripToken(u) {
+  return String(u || "").replace(/([?&])t=[^&]*&?/, "$1").replace(/[?&]$/, "");
+}
+/* 当前信令是不是走公网（隧道域名）。走公网时禁用「整首上传中转」：
+   ngrok 免费额度只有 1GB/月，一首无损就顶掉四分之一，比听不了更糟。
+   只要配了任何公网地址就按公网算（保守）：候选是并行握手的，谁快用谁，
+   分不清哪条会被选中，就按最费流量的那条来防。 */
+function hubIsPublic() {
+  const cands = [];
+  try { cands.push(hubUrl(), lanHubManual()); } catch (e) {}
+  for (let i = 0; i < cands.length; i++) {
+    const u = cands[i];
+    if (!u) continue;
+    try {
+      const h = new URL(u.replace(/^ws/i, "http")).hostname;
+      if (!h) continue;
+      if (/^(\d{1,3}\.){3}\d{1,3}$/.test(h)) continue;      // 纯 IP：局域网或本机
+      if (h === "localhost" || /\.local$/i.test(h)) continue;
+      return true;
+    } catch (e) {}
+  }
+  return false;
+}
 /* 用户可能填 192.168.1.5:8080 / http://… / 完整 ws 地址，统一成 ws://host:port/mqtt。
-   主机名只收 ASCII 的 IP 或名字：填中文/空格这种直接判为无效，不能悄悄变成一个连不上的地址。 */
+   主机名只收 ASCII 的 IP 或名字：填中文/空格这种直接判为无效，不能悄悄变成一个连不上的地址。
+   公网域名（ngrok-free.app / trycloudflare.com）也走这里，端口不写就按 443 走 wss。 */
 function normLanHub(v) {
   let s = String(v || "").trim();
   if (!s) return "";
@@ -439,7 +469,6 @@ function normLanHub(v) {
   if (port && !(Number(port) > 0 && Number(port) < 65536)) return "";
   return m[1].toLowerCase() + "://" + host + (port ? ":" + port : "") + "/mqtt";
 }
-/* 从「本机更新服务器」推导中转地址：同一台机器，换网段时只要更新服务器记得住，中转也跟着对 */
 function lanHubFromKnown() {
   try {
     const bases = [APP.updLocal, APP.updBase];
@@ -466,7 +495,9 @@ function lanHubFromPage() {
     return (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/mqtt";
   } catch (e) { return ""; }
 }
-function lanHubUrl() { return lanHubManual() || lanHubFromPage() || lanHubFromKnown() || LAN_HUB_DEFAULT; }
+function lanHubUrl() {
+  return withToken(lanHubManual() || lanHubFromPage() || lanHubFromKnown() || LAN_HUB_DEFAULT);
+}
 function setLanHubUrl(u) {
   try {
     const v = normLanHub(u);
@@ -641,7 +672,7 @@ audio.setAttribute("playsinline", "true");
 try { APP.posterTpl = Number(localStorage.getItem("duet_poster_tpl_v1")) || 0; } catch (e) {}
 
 /* 版本号：每次发版都必须改这一行，设置里会显示，也方便确认是否更新成功 */
-const APP_VER = "1.37.0";
+const APP_VER = "1.38.0";
 window.APP_VER = APP_VER;
 
 /* ===== 连接诊断：保留最近 120 条事件，出问题时可以导出给开发者看 ===== */
@@ -4161,6 +4192,8 @@ function relayPost(base, blob, name, onPct) {
   return new Promise((res, rej) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", base + "/api/duet/audio");
+    /* 服务端配了令牌就必须带，否则 403（令牌为空时服务端不校验，老站照样能用） */
+    try { if (typeof DUET_TOKEN === "string" && DUET_TOKEN) xhr.setRequestHeader("X-Duet-Token", DUET_TOKEN); } catch (e) {}
     xhr.timeout = 180000;
     if (xhr.upload) {
       xhr.upload.onprogress = (e) => { if (e.lengthComputable && onPct) onPct(Math.round(e.loaded * 100 / e.total)); };
@@ -4185,6 +4218,16 @@ async function relayUpload(t, why) {
   if (!t || !t.id) return "";
   if (t.relayUrl) return t.relayUrl;
   if (RELAY.up[t.id]) return "";
+  /* 走公网隧道时不整首上传：ngrok 免费额度 1GB/月，一首无损就吃掉四分之一。
+     公网下只做信令，音频交给 P2P；打不通就如实告诉用户，别悄悄耗光流量。 */
+  if (typeof hubIsPublic === "function" && hubIsPublic()) {
+    if (!RELAY.pubWarned) {
+      RELAY.pubWarned = true;
+      hint("当前走公网中转，为了不耗流量不做整首上传；直连不通时请连同一个 Wi-Fi", 5200);
+      if (window.DIAG) DIAG.push("中转", "公网模式下跳过整首上传");
+    }
+    return "";
+  }
   const base = duetSrvBase();
   if (!base) return "";
   if (typeof wifiBlocked === "function" && wifiBlocked()) return "";   // 「只在 Wi-Fi 下传歌」也管着中转
@@ -16361,7 +16404,9 @@ function renderLanSettings() {
   if (UI.lanHubUrl) UI.lanHubUrl.value = lanHubManual();   /* 自动模式留空，看状态栏 */
   const eff = lanHubUrl();
   if (!eff) { setLanStatus("还没有地址", "err"); return; }
-  setLanStatus("当前：" + eff.replace(/^wss?:\/\//, "") + (lanHubManual() ? "（手填）" : "（自动）"), "");
+  /* 状态栏不显示令牌：截图发出去不该带凭据 */
+  const pub = (typeof hubIsPublic === "function" && hubIsPublic()) ? " · 公网" : "";
+  setLanStatus("当前：" + stripToken(eff).replace(/^wss?:\/\//, "") + (lanHubManual() ? "（手填）" : "（自动）") + pub, "");
 }
 function saveLanCfg() {
   const raw = UI.lanHubUrl ? UI.lanHubUrl.value.trim() : "";
@@ -16379,9 +16424,9 @@ function saveLanCfg() {
   return true;
 }
 function testLanHub() {
-  const u = normLanHub(UI.lanHubUrl ? UI.lanHubUrl.value : "") || lanHubUrl();
+  const u = withToken(normLanHub(UI.lanHubUrl ? UI.lanHubUrl.value : "") || lanHubUrl());
   if (!u) { setLanStatus("地址不对", "err"); return; }
-  setLanStatus("正在连 " + u.replace(/^wss?:\/\//, "") + " …", "warn");
+  setLanStatus("正在连 " + stripToken(u).replace(/^wss?:\/\//, "") + " …", "warn");
   let done = false, ws = null;
   const t0 = Date.now();
   const fin = (ok, msg) => {
@@ -16389,7 +16434,7 @@ function testLanHub() {
     done = true;
     try { ws && ws.close(); } catch (e) {}
     setLanStatus(msg, ok ? "ok" : "err");
-    if (ok) { if (UI.lanHubUrl) UI.lanHubUrl.value = u; saveLanCfg(); setLanStatus(msg, "ok"); }
+    if (ok) { if (UI.lanHubUrl) UI.lanHubUrl.value = stripToken(u); saveLanCfg(); setLanStatus(msg, "ok"); }
   };
   try { ws = new WebSocket(u, ["mqtt"]); } catch (e) { fin(false, "地址不合法"); return; }
   const timer = setTimeout(() => fin(false, "3 秒没响应（电脑没开或不在同一个 Wi-Fi）"), 3000);
