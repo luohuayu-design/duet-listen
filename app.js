@@ -672,7 +672,7 @@ audio.setAttribute("playsinline", "true");
 try { APP.posterTpl = Number(localStorage.getItem("duet_poster_tpl_v1")) || 0; } catch (e) {}
 
 /* 版本号：每次发版都必须改这一行，设置里会显示，也方便确认是否更新成功 */
-const APP_VER = "1.38.0";
+const APP_VER = "1.39.0";
 window.APP_VER = APP_VER;
 
 /* ===== 连接诊断：保留最近 120 条事件，出问题时可以导出给开发者看 ===== */
@@ -14669,6 +14669,7 @@ const AFS = {
   duckTimer: 0, duckAt: 0,           // 压低的兜底计时
   resetTimer: 0,                     // 「重挂输出」计时
   resumeAt: 0, resumeN: 0, resumeWin: 0,  // 被动暂停后的自动续播（节流）
+  lastResumeAt: 0,                   // 上次决定接回的时刻（12 秒内不再接，防抖动）
   kicks: 0,                          // 抢回焦点 / 重挂输出的次数
 };
 const DUCK_MUL = 0.55;               // 压低时的倍数（以前 0.3，再叠加 WebView 的 0.2 就几乎听不见了）
@@ -14693,6 +14694,7 @@ function afSetHold() {
 }
 function afReassert() {
   if (!AF || !SND.on) return;
+  AFS.kicks++;                     /* 诊断里的「抢回 N 次」从这里来（armOutputReset 已停用） */
   try { const r = AF.reassert(); if (r && r.catch) r.catch(() => {}); } catch (e) {}
 }
 
@@ -14709,19 +14711,16 @@ function focusDuck() {
   AFS.duckTimer = setTimeout(() => { AFS.duckTimer = 0; focusUnduck(); }, DUCK_MAX_MS);
 }
 
-/* 「重挂输出」：pause 一下再 play，逼 WebView 重新申请一次音频焦点。
-   Chromium 拿回 GAIN 时会把被它自己乘上去的 0.2 / 0 复位成 1.0——
-   不然焦点被抢过一次之后，它那边一直是压着/静音的状态，我们在网页里怎么调音量都没用。 */
+/* 「重挂输出」（1.39.0 停用）
+   v1.37.0 曾用它逼 WebView 重新申请焦点、复位它自己压上去的 0.2 倍音量。
+   代价是每次都要 pause→60ms→play，听感就是「歌突然停一下又响」；而别的 App 每出一次声
+   就触发一次，几个通知叠在一起就变成「播-停-播-停」的抖动——用户直接听不下去。
+   复位 WebView 内部音量倍数的收益，远不值这个中断。真正被压到听不见时，用户按一下暂停再
+   播放即可，那是用户自己控制、无感的操作。函数保留成空壳，旧调用点不至于报错。 */
 function armOutputReset(ms) {
-  if (AFS.resetTimer) return;
-  AFS.resetTimer = setTimeout(() => {
-    AFS.resetTimer = 0;
-    if (APP.wantPlaying !== true || audio.paused || audio.ended || !audio.src) return;
-    AFS.kicks++;
-    DIAG.push("音频", "重挂音频输出（复位 WebView 的背景音量倍数）");
-    try { audio.pause(); } catch (e) {}
-    setTimeout(() => { if (APP.wantPlaying === true && audio.paused && !audio.ended) playSafe(); }, 60);
-  }, ms || 700);
+  if (APP._armResetWarned) return;
+  APP._armResetWarned = true;
+  try { DIAG.push("音频", "跳过重挂输出（会产生可听见的停顿，1.39.0 起不再这么做）"); } catch (e) {}
 }
 
 /* 被系统夺走焦点：allowResume 决定焦点还回来时要不要自己续播 */
@@ -14764,15 +14763,16 @@ function onAudioFocus(a) {
     return;
   }
   if (f === -3) {                                                     // 短时、可压低
-    if (pol === "hold") { afReassert(); armOutputReset(500); return; }  // 独占：抢回来 + 复位音量倍数
-    if (pol === "ignore") { armOutputReset(800); return; }              // 不处理：也让 WebView 自己复位
+    /* 独占：只让原生把焦点抢回来，绝不碰 audio（碰一下就是一次可听见的停顿） */
+    if (pol === "hold") { afReassert(); return; }
+    if (pol === "ignore") return;                                      // 不处理：什么都不做
     if (!isCall && pol === "duck") { focusDuck(); return; }
     focusPause(pol === "resume" || pol === "pause", isCall);
     return;
   }
   if (f === -2 || f === -1) {                                         // 彻底/临时被夺走
-    if (pol === "hold") { afReassert(); armOutputReset(600); return; }
-    if (pol === "ignore") { armOutputReset(900); return; }
+    if (pol === "hold") { afReassert(); return; }
+    if (pol === "ignore") return;
     if (pol === "duck") { focusDuck(); return; }
     focusPause(pol === "resume" || pol === "pause", isCall);
   }
@@ -14781,9 +14781,11 @@ function onAudioFocus(a) {
 /* ===== 被动暂停后自己接回去 =====
    WebView 因为焦点被抢/系统回收音频管线，会直接把 <audio> 停掉，这条路不经过我们的监听。
    只要「本来就该在播」（wantPlaying 还是 true）却又变成暂停，就说明不是用户按的，
-   260ms 后接回去。每 60 秒最多接 6 次，避免和别的播放器互抢死循环。 */
+   260ms 后接回去。但两次接回之间至少隔 12 秒、每 60 秒最多 3 次：
+   外部要是持续压制，接得越勤就越像「播-停-播-停」，宁可停在暂停态让用户点一下。 */
 AUD_STAT.afPause = 0;
 AUD_STAT.afResume = 0;
+AUD_STAT.afGiveUp = 0;          // 因为「刚接过又被打断」而放手的次数
 AUD_STAT.afEv = 0;
 AUD_STAT.afLast = 0;
 audio.addEventListener("pause", () => {
@@ -14791,19 +14793,25 @@ audio.addEventListener("pause", () => {
   if (AFS.inCall) return;                                   // 通话中不自己开
   if (Date.now() - (APP._loadTs || 0) < 1200) return;        // 刚换源，pause 是换源带来的
   const now = Date.now();
+  /* 抖动熔断（1.39.0）：刚接回又被暂停，说明外面有人在反复抢/系统在持续压制，
+     这时候再接就是「播-停-播-停」。12 秒内只接一次，宁可停在暂停态让用户点一下。 */
+  if (AFS.lastResumeAt && now - AFS.lastResumeAt < 12000) {
+    AUD_STAT.afGiveUp = (AUD_STAT.afGiveUp || 0) + 1;
+    if (AUD_STAT.afGiveUp <= 3) DIAG.push("音频", "又被暂停，12 秒内已接回过，先不接（避免抖动）");
+    return;
+  }
   if (now - AFS.resumeWin > 60000) { AFS.resumeWin = now; AFS.resumeN = 0; }
-  if (AFS.resumeN >= 6) return;
+  if (AFS.resumeN >= 3) return;
   AFS.resumeN++;
+  AFS.lastResumeAt = now;
   AUD_STAT.afPause++;
   if (AUD_STAT.afPause <= 10) DIAG.push("音频", "被外部暂停（第 " + AUD_STAT.afPause + " 次），准备接回");
-  const mine = AUD_STAT.afPause;
   setTimeout(() => {
     if (APP.wantPlaying !== true || !audio.paused || audio.ended || !audio.src) return;
-    if (AUD_STAT.afPause !== mine && AUD_STAT.afPause > 10) return;
     AUD_STAT.afResume++;
     DIAG.push("音频", "自动接回播放（累计 " + AUD_STAT.afResume + " 次）");
     try { playSafe(); } catch (e) {}
-    if (SND.notice === "hold") { afReassert(); armOutputReset(900); }
+    if (SND.notice === "hold") afReassert();
   }, 260);
 });
 /* 稳定播放 20 秒后，把「互抢」的计数清零：正常听歌不该被这个上限卡住 */
@@ -15658,8 +15666,9 @@ function renderAudioDiag() {
         const re = (au && au.afResume) || 0;
         const ev = (AFS && AFS.ev) || 0;
         if (!AF) return "在网页/浏览器里系统会自己压别的 App，装 App 才能接管";
+        const gv = (au && au.afGiveUp) || 0;
         if (pa && !ev) return "被别的 App 停过 " + pa + " 次，但没收到焦点事件：说明 WebView 自己在管焦点";
-        if (pa) return "被外部暂停 " + pa + " 次，自动接回 " + re + " 次";
+        if (pa) return "被外部暂停 " + pa + " 次，自动接回 " + re + " 次" + (gv ? "，为避免抖动放手 " + gv + " 次" : "");
         if (!ev) return "还没遇到过别的 App 出声；有来电/通知时这里会涨";
         return "最近一次焦点码 " + (AFS ? AFS.last : 0) + "，抢回 " + ((AFS && AFS.kicks) || 0) + " 次";
       })());
