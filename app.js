@@ -672,7 +672,7 @@ audio.setAttribute("playsinline", "true");
 try { APP.posterTpl = Number(localStorage.getItem("duet_poster_tpl_v1")) || 0; } catch (e) {}
 
 /* 版本号：每次发版都必须改这一行，设置里会显示，也方便确认是否更新成功 */
-const APP_VER = "1.39.0";
+const APP_VER = "1.40.0";
 window.APP_VER = APP_VER;
 
 /* ===== 连接诊断：保留最近 120 条事件，出问题时可以导出给开发者看 ===== */
@@ -10826,20 +10826,38 @@ function armPlayWatchdog() {
   _playWdWaited = 0;
   const hidden = document.hidden;
   const step = hidden ? 4000 : 1600;          // 后台解码/读盘都慢，给它更多时间
+  /* 起播宽限：真机上冷启动解码器、蓝牙耳机协商采样率、首次从存储读盘，经常要 2 秒以上。
+     以前 1.2 秒没走动就重载，等于把「正常起播慢」当成卡死，重载一次就是一次可听见的停顿——
+     这也是「偶尔卡一下」的来源之一。 */
+  const grace = hidden ? 4000 : 2200;
   const tick = () => {
     if (APP.wantPlaying === false || !audio.src || audio.ended) return;
+    /* 元素处于「暂停」状态时，这里一律不动：
+       被系统/别的 App 停掉该由「被动暂停自愈」处理（它有 12 秒熔断，接一次就停手）；
+       看门狗如果也去喊 play()，等于绕过熔断，又变成「停一下自己又响」。
+       以前没有这道闸，暂停超过 1~2 秒就被重载——这是「偶尔卡一下」的来源之一。 */
+    if (audio.paused) return;
     if (!audio.paused && (Number(audio.currentTime) || 0) - ct0 > 0.15) return;  // 真在放
-    /* 还在缓冲：readyState < 3 表示连可播数据都还没凑够，这不是卡死 */
     const hasData = audio.readyState >= 3;
     const noSource = audio.networkState === 3;   // NETWORK_NO_SOURCE：源真的没了
-    if (!hasData && !noSource && _playWdWaited < 15000) {
-      _playWdWaited += step;
-      _playWdTimer = setTimeout(tick, step);
-      return;
+    /* NETWORK_LOADING：数据还在路上。这绝不能当成卡死——本地大文件读盘、蓝牙切换后
+       重新取数据都会短暂进入这个状态，重载只会把缓冲清零、从头再来一遍。 */
+    const loading = audio.networkState === 2;
+    if (!noSource) {
+      if (loading && _playWdWaited < 25000) {
+        _playWdWaited += step;
+        _playWdTimer = setTimeout(tick, step);
+        return;
+      }
+      if (!hasData && !loading && _playWdWaited < 20000) {
+        _playWdWaited += step;
+        _playWdTimer = setTimeout(tick, step);
+        return;
+      }
     }
     resumeByReload();
   };
-  _playWdTimer = setTimeout(tick, hidden ? 2500 : 1200);
+  _playWdTimer = setTimeout(tick, grace);
 }
 function resumeByReload() {
   const t = findTrack(APP.curId);
@@ -10886,7 +10904,8 @@ let _stuckTicks = 0, _stuckPos = -1;
 function audioLoadingStuck() {
   if (!audio.src || audio.paused || audio.ended) { _stuckPos = -1; return false; }
   const p = Number(audio.currentTime) || 0;
-  const frozen = Math.abs(p - _stuckPos) < 0.05 && audio.readyState < 3;
+  /* 正在取数据（NETWORK_LOADING）时进度不动是正常的，不能算卡死 */
+  const frozen = Math.abs(p - _stuckPos) < 0.05 && audio.readyState < 3 && audio.networkState !== 2;
   _stuckPos = p;
   return frozen;
 }
@@ -10908,7 +10927,7 @@ function reloadStuckAudio() {
 }
 setInterval(() => {
   if (!audioLoadingStuck()) { _stuckTicks = 0; return; }
-  if (++_stuckTicks < 3) return;            // 连续 6 秒都卡着才算真的卡住
+  if (++_stuckTicks < 4) return;            // 连续 8 秒都卡着才算真的卡住（以前 6 秒，真机容易误判）
   _stuckTicks = 0;
   if (!reloadStuckAudio()) {
     hint("音频一直加载不出来：请检查电脑有没有可用的扬声器/音频输出设备，或刷新页面重试", 6000);
@@ -10927,10 +10946,10 @@ function watchPlayStall(el, now) {
   if (!now) now = Date.now();
   const p = Number(a.currentTime) || 0;
   if (_stallPos < 0 || Math.abs(p - _stallPos) > 0.05) { _stallAt = now; _stallPos = p; return; }
-  if (now - _stallAt < 9000) return;
+  if (now - _stallAt < 12000) return;       // 真机上解码器偶尔会停几秒，9 秒太敏感
   _stallAt = now;
   _stallN++;
-  try { DIAG.push("播放", "进度停滞 9 秒（第 " + _stallN + " 次），开始自愈"); } catch (e) {}
+  try { DIAG.push("播放", "进度停滞 12 秒（第 " + _stallN + " 次），开始自愈"); } catch (e) {}
   if (_stallN === 1) {
     /* 先别动源：多数情况是 play() 的 Promise 被 WebView 静默吞了，重发一次就好 */
     try { const pr = a.play(); if (pr && pr.catch) pr.catch(() => {}); } catch (e) {}
@@ -11522,6 +11541,128 @@ function holdSpeed2x(on) {
   renderSpeed();
 }
 
+/* ===================== 卡顿取证（1.40.0） =====================
+   用户听到的「偶尔卡一下」，有一半不在我们的代码里：解码器起播、蓝牙耳机切采样率、
+   省电降频、存储读盘、系统音频线程被抢——这些优化不掉，只能先分清是谁。
+   以前只有一个「卡顿 N 次」的计数，什么都不知道。这里把每一次「时间轴明显停住」
+   连同当时的全部上下文记下来，诊断页直接看，不用用户做任何操作。
+
+   判断口径：timeupdate 正常每 250ms 一拍；两拍之间多出来的时间就是被卡住的时间。
+   只统计「本来就该在播」的时段，暂停、切歌、seek 引起的不算。 */
+const JANK = {
+  list: [], n: 0, total: 0, max: 0, lastAt: 0,
+  tuLast: 0, ltMax: 0, ltN: 0,
+};
+window.JANK = JANK;
+const JANK_GAP = 620;        // 间隔超过这个值才算一次可感知停顿
+function jankSnap(lost) {
+  const t = APP.curId ? findTrack(APP.curId) : null;
+  let buf = -1;
+  try {
+    const b = audio.buffered;
+    if (b && b.length) buf = Math.round((b.end(b.length - 1) - (audio.currentTime || 0)) * 10) / 10;
+  } catch (e) {}
+  return {
+    ms: lost,
+    at: Math.round(audio.currentTime || 0),
+    rs: audio.readyState || 0,
+    ns: audio.networkState || 0,
+    hid: document.hidden ? 1 : 0,
+    /* 距上次换源 / seek / 自愈 多少秒：<5 秒说明是切歌或起播带来的，不算「放着放着卡」 */
+    load: Math.round((Date.now() - (APP._loadTs || 0)) / 1000),
+    seek: APP.lastSeekTs ? Math.round((Date.now() - APP.lastSeekTs) / 1000) : -1,
+    heal: AUD_STAT.heal || 0,
+    web: (typeof NORM === "object" && NORM.ctx) ? 1 : 0,
+    duck: APP.duck ? 1 : 0,
+    rate: Math.round((audio.playbackRate || 1) * 100) / 100,
+    buf: buf,
+    lt: Math.max(JANK.ltMax, MON.max),
+    main: (MON.bigAt && Date.now() - MON.bigAt < 2500) ? MON.bigGap : 0,
+    kind: t ? (t.blob ? "本地副本" : (t.ref ? "引用文件" : "链接")) : "—",
+  };
+}
+/* 归因：把「这一下卡在哪」翻成人话，诊断格直接显示 */
+function jankWhy(o) {
+  if (!o) return "";
+  if (o.main > 120) return "界面主线程被占住 " + o.main + "ms：我们的渲染或别的任务在抢 CPU";
+  if (o.lt > 120) return "主线程被占住 " + o.lt + "ms：界面/其它任务在抢 CPU";
+  if (o.ns === 2) return "数据还没读到：存储或解码跟不上（不是界面问题）";
+  if (o.rs < 3) return "解码器还没吐出数据：起播或切换音轨较慢";
+  if (o.web) return "音频走了系统处理层：关掉均衡/夜间后重开一次 App 可回直连";
+  if (o.rate !== 1) return "非原速播放（" + o.rate + "×）：额外跑了时间拉伸";
+  if (o.load >= 0 && o.load < 6) return "刚换歌 " + o.load + " 秒，起播阶段本来就慢";
+  if (o.hid) return "当时在后台：系统给 WebView 降了优先级";
+  return "系统音频输出被打断（蓝牙/来电/省电）：这段代码管不到";
+}
+/* 暂停 / 换源 / seek 之后第一拍一定间隔很大，那不是卡顿，重置基准 */
+["pause", "seeking", "loadstart", "emptied"].forEach((n) => {
+  audio.addEventListener(n, () => { JANK.tuLast = 0; });
+});
+audio.addEventListener("timeupdate", () => {
+  const now = performance.now();
+  const gap = JANK.tuLast ? now - JANK.tuLast : 0;
+  JANK.tuLast = now;
+  if (!gap || gap < JANK_GAP) return;
+  if (audio.paused || audio.ended || !audio.src || APP.wantPlaying === false) return;
+  /* 正常一拍 250ms，多出来的才是卡住的时间 */
+  const lost = Math.round(gap - 250);
+  if (lost < 350) return;
+  JANK.n++;
+  JANK.total += lost;
+  if (lost > JANK.max) JANK.max = lost;
+  JANK.lastAt = Date.now();
+  const o = jankSnap(lost);
+  JANK.list.push(o);
+  if (JANK.list.length > 12) JANK.list.shift();
+  DIAG.push("卡顿", lost + "ms @" + o.at + "s · " + jankWhy(o) +
+    "（ready=" + o.rs + " 网络=" + o.ns + " 缓冲=" + o.buf + "s 换源=" + o.load + "s前）");
+});
+/* ===== 主线程有没有被占住 =====
+   longtask 这条 API 在部分 WebView（以及 headless Chrome）里根本不派发——实测阻塞主线程
+   900ms，观察器一条都收不到，拿它当判据会得出「主线程没问题」的错误结论。
+   改成直接量 requestAnimationFrame 的间隔：界面每帧 16.7ms，间隔突然变成几百毫秒，
+   就是主线程被什么东西占住了。只在播放时跑，暂停即停。 */
+const MON = { last: 0, max: 0, bigAt: 0, bigGap: 0, on: false, raf: 0 };
+window.MON = MON;
+function monTick() {
+  if (!MON.on) { MON.raf = 0; return; }
+  MON.raf = requestAnimationFrame(monTick);
+  const now = performance.now();
+  if (!MON.last) { MON.last = now; return; }
+  const gap = Math.round(now - MON.last);
+  MON.last = now;
+  if (gap > MON.max) MON.max = gap;
+  if (gap > 120) { MON.bigAt = Date.now(); MON.bigGap = gap; JANK.ltN++; }
+}
+function monStart() {
+  if (MON.on) return;
+  MON.on = true;
+  MON.last = 0;
+  if (!MON.raf) MON.raf = requestAnimationFrame(monTick);
+}
+function monStop() { MON.on = false; MON.last = 0; }
+audio.addEventListener("playing", monStart);
+audio.addEventListener("pause", monStop);
+audio.addEventListener("ended", monStop);
+document.addEventListener("visibilitychange", () => {
+  MON.last = 0;                                   // 切回来第一帧间隔必然很大，不算
+  if (!document.hidden && audio.src && !audio.paused) monStart();
+  else monStop();
+});
+
+/* 主线程长任务：有就说明「卡」和界面有关，没有就基本能排除我们自己的代码 */
+try {
+  if (window.PerformanceObserver) {
+    new PerformanceObserver((l) => {
+      l.getEntries().forEach((e) => {
+        if (e.duration < 50) return;
+        JANK.ltN++;
+        if (e.duration > JANK.ltMax) JANK.ltMax = Math.round(e.duration);
+        if (JANK.ltN <= 10) DIAG.push("卡顿", "主线程被占 " + Math.round(e.duration) + "ms（第 " + JANK.ltN + " 次）");
+      });
+    }).observe({ entryTypes: ["longtask"] });
+  }
+} catch (e) {}
 /* ===================== 播放状态同步（双方对等） ===================== */
 function onLocalAction() {
   if (!APP.mqs.length) return;
@@ -15628,9 +15769,21 @@ function renderAudioDiag() {
     netCell("当前进度", Math.round(audio.currentTime || 0) + " / " +
       (isFinite(audio.duration) ? Math.round(audio.duration) : "—") + " 秒", "") +
     netCell("卡顿", under + " 次", under ? "warn" : "ok", underHint) +
+    netCell("卡顿明细", (function () {
+      const J = window.JANK;
+      if (!J || !J.n) return "这次还没卡过";
+      return J.n + " 次，累计 " + (J.total / 1000).toFixed(1) + " 秒，最长 " + (J.max / 1000).toFixed(1) + " 秒";
+    })(), (window.JANK && JANK.n) ? "warn" : "ok", (function () {
+      const J = window.JANK;
+      if (!J || !J.n) return "听歌时真卡了一下就会记一条，带当时的解码/缓冲/主线程状态";
+      const last = J.list[J.list.length - 1];
+      return "上次 " + Math.round((Date.now() - J.lastAt) / 1000) + " 秒前停了 " +
+        (last.ms / 1000).toFixed(1) + " 秒 · " + jankWhy(last);
+    })()) +
     netCell("倍速", speedText(effectiveSpeed()), Math.abs(effectiveSpeed() - 1) > 0.01 ? "warn" : "ok",
       Math.abs(effectiveSpeed() - 1) > 0.01 ? "非原速要多跑一层时间拉伸，低端机更吃力；听不出差别的话调回 1.0×" : "原速播放") +
-    netCell("主线程", "最慢一拍 +" + (S.tickMax || 0) + "ms", (S.tickMax || 0) > 120 ? "warn" : "ok", tickHint) +
+    netCell("主线程", "最慢一拍 +" + (S.tickMax || 0) + "ms", (S.tickMax || 0) > 120 ? "warn" : "ok",
+      tickHint + ((window.MON && MON.max > 120) ? "；界面最长卡住 " + MON.max + "ms" : "；界面没有超过 120ms 的卡住")) +
     netCell("音频通路", NORM.ctx ? "系统音频处理" : "直连", NORM.ctx ? "warn" : "ok", pathHint) +
     netCell("自愈重载", (S.heal || 0) + " 次", (S.heal || 0) ? "warn" : "ok", "点播放没出声时的自动重挂次数") +
     netCell("自动切歌", (function () {
