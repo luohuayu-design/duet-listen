@@ -12,7 +12,7 @@
 <link rel="icon" href="icon-512.png" />
 <link rel="apple-touch-icon" href="icon-512.png" />
 <title>双人同步播放器</title>
-<link rel="stylesheet" href="app.css?v=1.34.0" />
+<link rel="stylesheet" href="app.css?v=1.35.0" />
 </head>
 <body>
 <!-- 启动骨架：先让首屏可见，数据在后台异步恢复 -->
@@ -733,7 +733,7 @@
         <button class="chip" data-norm="0.6">轻度</button>
         <button class="chip" data-norm="1">标准</button>
       </div>
-      <p class="plsTip" style="margin-top:8px">不同歌本身录得响度不一样，开启后会自动把偏响的歌压一点、偏轻的抬一点。经过系统音频处理，如果遇到无声或后台播放异常，把它关掉即可恢复。</p>
+      <p class="plsTip" style="margin-top:8px">不同歌本身录得响度不一样，开启后会自动把偏响的歌压一点、偏轻的抬一点。开启后音频会经过系统处理通路，更吃 CPU：低端机上如果觉得播放发顿，优先把它关掉——注意关掉后要重开一次 App 才会彻底回到直连（系统不允许中途把已经接管的音频切回去）。</p>
       <div class="soundRow" style="margin-top:12px">
         <div>
           <div class="soundName">夜间模式</div>
@@ -1295,7 +1295,7 @@
   <audio id="audio" preload="auto" playsinline></audio>
 </div>
 
-<script src="vendor-qrcode.js?v=1.34.0"></script>
-<script src="app.js?v=1.34.0"></script>
+<script src="vendor-qrcode.js?v=1.35.0"></script>
+<script src="app.js?v=1.35.0"></script>
 </body>
 </html>

@@ -641,7 +641,7 @@ audio.setAttribute("playsinline", "true");
 try { APP.posterTpl = Number(localStorage.getItem("duet_poster_tpl_v1")) || 0; } catch (e) {}
 
 /* 版本号：每次发版都必须改这一行，设置里会显示，也方便确认是否更新成功 */
-const APP_VER = "1.34.0";
+const APP_VER = "1.35.0";
 window.APP_VER = APP_VER;
 
 /* ===== 连接诊断：保留最近 120 条事件，出问题时可以导出给开发者看 ===== */
@@ -674,6 +674,36 @@ const DIAG = {
   },
 };
 window.DIAG = DIAG;
+
+/* ===== 播放健康度（只在本机统计，不上传）=====
+   卡顿究竟卡在哪，靠耳朵猜不出来：音频欠载（waiting/stalled）和主线程被长任务挤住
+   是两种完全不同的病，修法也完全不同。这里把两者都记下来，
+   设置里的「播放诊断」直接能看到，不用再凭现象猜。 */
+const AUD_STAT = {
+  wait: 0, stall: 0, err: 0, heal: 0,   // 欠载 / 停顿 / 解码失败 / 自愈重载
+  lastWait: 0, lastErr: "",
+  tickN: 0, tickHit: 0, tickMax: 0, tickLast: 0,  // 主线程：统计打点与实际间隔的偏差
+};
+window.AUD_STAT = AUD_STAT;
+(function bindAudioStat() {
+  try {
+    const bump = (k, label) => {
+      AUD_STAT[k]++;
+      AUD_STAT.lastWait = Date.now();
+      /* 前 20 次进诊断日志，再多就是刷屏了 */
+      if (AUD_STAT[k] <= 20) {
+        DIAG.push("音频", label + " @" + Math.round(audio.currentTime || 0) + "s ready=" + (audio.readyState || 0));
+      }
+    };
+    audio.addEventListener("waiting", () => bump("wait", "waiting（数据没跟上）"));
+    audio.addEventListener("stalled", () => bump("stall", "stalled（读盘/网络停住）"));
+    audio.addEventListener("error", () => {
+      AUD_STAT.err++;
+      AUD_STAT.lastErr = "code=" + ((audio.error && audio.error.code) || "?");
+      DIAG.push("音频", "加载/解码失败 " + AUD_STAT.lastErr);
+    });
+  } catch (e) {}
+})();
 
 const UI = {
   dotConn: $("#dotConn"),
@@ -8551,6 +8581,9 @@ function renderLyrics() {
   const lines = t && Array.isArray(t.lrc) && t.lrc.length ? t.lrc : null;
   const plain = t && !lines && t.lrcText ? String(t.lrcText) : "";
   APP.lrcIdx = -1;
+  /* 面板要重建，逐字染色的缓存跟着失效，否则新节点会带着旧的 class 状态 */
+  _lyrWordIdx = -1;
+  _lyrWordLast = -2;
   if (!lines && !plain) {
     UI.lyrics.innerHTML = "";
     show(UI.lyrics, false);
@@ -8597,6 +8630,21 @@ function renderMiniLyr(t, idx) {
   if (b) b.textContent = (t.lrc[idx + 1] && t.lrc[idx + 1].text) || "";
 }
 
+/* 歌词行集合缓存：updateLyric 每 250ms 被调一次，以前每拍都 querySelectorAll(".lyrLine")。
+   歌词面板只在换歌 / 重新匹配歌词时才重建，用「首节点 + 行数」当版本号即可发现重建。 */
+let _lyrRows = null, _lyrRowsN = 0, _lyrRowsFirst = null;
+let _lyrWordIdx = -1, _lyrWordLast = -2;
+function lyrRows() {
+  const n = UI.lyrics.children.length;
+  const fc = UI.lyrics.firstElementChild;
+  if (!_lyrRows || _lyrRowsN !== n || _lyrRowsFirst !== fc) {
+    _lyrRowsN = n;
+    _lyrRowsFirst = fc;
+    _lyrRows = UI.lyrics.querySelectorAll(".lyrLine");
+  }
+  return _lyrRows;
+}
+
 function updateLyric(force) {
   const t = findTrack(APP.curId);
   if (!t || !Array.isArray(t.lrc) || !t.lrc.length) {
@@ -8614,7 +8662,7 @@ function updateLyric(force) {
   renderMiniLyr(t, idx);
   if (UI.stageLyr) UI.stageLyr.textContent = idx >= 0 ? t.lrc[idx].text : "";
   if (!UI.lyrics.children.length) return;
-  const rows = UI.lyrics.querySelectorAll(".lyrLine");
+  const rows = lyrRows();
   if (idx !== APP.lrcIdx || force) {
     APP.lrcIdx = idx;
     rows.forEach((el, i) => {
@@ -8645,17 +8693,23 @@ function updateLyric(force) {
     const pct = Math.max(0, Math.min(100, ((cur - start) / span) * 100));
     const fill = rows[idx].querySelector(".lyrFill");
     if (fill) fill.style.setProperty("--p", pct.toFixed(1) + "%");
-    /* 逐字歌词：已唱过的字变亮，当前字用强调色 */
+    /* 逐字歌词：已唱过的字变亮，当前字用强调色。
+       以前每拍把这一行所有字都 toggle 一遍（10 个字就是 20 次 class 读写，每秒 80 次），
+       可实际上只有跨字的那一刻才需要改 —— 记住上次的结果，没跨字就整段跳过。 */
     const ws = rows[idx].querySelectorAll(".lyrWord");
     if (ws.length) {
       let lastOn = -1;
       for (let i = 0; i < ws.length; i++) {
         if (Number(ws[i].getAttribute("data-t")) <= cur + 0.02) lastOn = i;
       }
-      ws.forEach((el, i) => {
-        el.classList.toggle("done", i < lastOn);
-        el.classList.toggle("now", i === lastOn);
-      });
+      if (_lyrWordIdx !== idx || _lyrWordLast !== lastOn) {
+        _lyrWordIdx = idx;
+        _lyrWordLast = lastOn;
+        ws.forEach((el, i) => {
+          el.classList.toggle("done", i < lastOn);
+          el.classList.toggle("now", i === lastOn);
+        });
+      }
     }
     const cbar = $("#lrcCalBarFill");
     if (cbar) cbar.style.width = pct.toFixed(1) + "%";
@@ -10142,13 +10196,23 @@ function closeStage() {
   if (UI.stage) UI.stage.classList.add("hidden");
   syncBackGuard();
 }
+/* 全屏播放页每 250ms 被 tick 调一次。这里原本无条件重写 8 处文本/属性，
+   切歌之后这些值其实一秒要写 4 遍同样的内容 —— 每次写入都会让样式与布局重算。
+   下面按「切歌才换」与「值变了才写」两类分开缓存。 */
+const _stC = { tid: "", cover: null, seek: -1, cur: "", dur: "", play: "", peer: "", lyr: "" };
 function renderStage() {
   if (!UI.stage || UI.stage.classList.contains("hidden")) return;
   const t = findTrack(APP.curId);
   if (!t) return;
-  if (UI.stageName) UI.stageName.textContent = biPretty(t.name) || "—";
-  if (UI.stageArtist) UI.stageArtist.textContent = t.coverArtist || "";
-  if (UI.stageCover) {
+  if (_stC.tid !== t.id) {
+    _stC.tid = t.id;
+    _stC.lyr = "";
+    _stC.cover = null;
+    if (UI.stageName) UI.stageName.textContent = biPretty(t.name) || "—";
+    if (UI.stageArtist) UI.stageArtist.textContent = t.coverArtist || "";
+  }
+  if (UI.stageCover && _stC.cover !== (t.coverUrl || "")) {
+    _stC.cover = t.coverUrl || "";
     if (t.coverUrl) {
       if (UI.stageCover.getAttribute("src") !== t.coverUrl) UI.stageCover.src = t.coverUrl;
       UI.stageCover.classList.remove("hidden");
@@ -10162,26 +10226,32 @@ function renderStage() {
   if (t.coverUrl && t.coverUrl !== _stageColorUrl) applyStageColor(t.coverUrl);
   const d = audio.duration || 0;
   if (UI.stageSeek && document.activeElement !== UI.stageSeek) {
-    UI.stageSeek.value = d > 0 ? Math.round((audio.currentTime / d) * 1000) : 0;
+    const sv = d > 0 ? Math.round((audio.currentTime / d) * 1000) : 0;
+    if (_stC.seek !== sv) { _stC.seek = sv; UI.stageSeek.value = sv; }
   }
-  if (UI.stageCur) UI.stageCur.textContent = fmtTime(audio.currentTime || 0);
-  if (UI.stageDur) UI.stageDur.textContent = fmtTime(d);
-  if (UI.stagePlay) UI.stagePlay.textContent = audio.paused ? "▶" : "❚❚";
+  const curTxt = fmtTime(audio.currentTime || 0);
+  if (UI.stageCur && _stC.cur !== curTxt) { _stC.cur = curTxt; UI.stageCur.textContent = curTxt; }
+  const durTxt = fmtTime(d);
+  if (UI.stageDur && _stC.dur !== durTxt) { _stC.dur = durTxt; UI.stageDur.textContent = durTxt; }
+  /* 播放图标统一由 paintPlaySvgs()（renderStageExtra 里）写，这里不再重复覆盖 */
   if (UI.stagePeer) {
-    UI.stagePeer.textContent = (UI.peerStat && !UI.peerStat.classList.contains("hidden") && UI.peerStatText)
+    const peerTxt = (UI.peerStat && !UI.peerStat.classList.contains("hidden") && UI.peerStatText)
       ? UI.peerStatText.textContent : "";
+    if (_stC.peer !== peerTxt) { _stC.peer = peerTxt; UI.stagePeer.textContent = peerTxt; }
   }
   if (UI.stageLyr) {
+    let lyrTxt = "";
     if (!Array.isArray(t.lrc) || !t.lrc.length) {
-      UI.stageLyr.textContent = t.lrcText ? "（纯文本歌词，可在主界面查看）" : "";
+      lyrTxt = t.lrcText ? "（纯文本歌词，可在主界面查看）" : "";
     } else {
       const cur = audio.currentTime - (APP.lrcOff || 0);
       let idx = -1;
       for (let i = 0; i < t.lrc.length; i++) {
         if (t.lrc[i].t <= cur + 0.05) idx = i; else break;
       }
-      UI.stageLyr.textContent = idx >= 0 ? t.lrc[idx].text : "";
+      lyrTxt = idx >= 0 ? t.lrc[idx].text : "";
     }
+    if (_stC.lyr !== lyrTxt) { _stC.lyr = lyrTxt; UI.stageLyr.textContent = lyrTxt; }
   }
   renderSpeed();
   try { renderStageExtra(); } catch (e) {}
@@ -10689,6 +10759,8 @@ function resumeByReload() {
     return false;
   }
   _resumeTries++;
+  /* 自愈重载本身会让声音断一下，记下来：诊断里看到次数多，说明是设备音频管线的问题 */
+  try { AUD_STAT.heal++; DIAG.push("音频", "自愈重载 ×" + AUD_STAT.heal); } catch (e) {}
   const pos = Number(audio.currentTime) || 0;
   /* 旧地址不立刻 revoke：时长探测和锁屏可能还捏着它，马上收走会让那边读到空。
      但一直不收就是泄漏（卡一次多一个），所以 30 秒后再释放。 */
@@ -11276,8 +11348,14 @@ function applySpeedToAudio() {
     } catch (e2) {}
   } catch (e) {}
 }
+/* 倍速显示：被 tick 每 250ms 调一次，每次 4 次 querySelector + 若干次写值。
+   倍速不变时这些写入全是白做，加个结果缓存直接返回。 */
+let _spdKey = "";
 function renderSpeed() {
   const txt = speedText(effectiveSpeed()) + (APP.tempSpeed != null ? " 试听" : "");
+  const _k = txt + "|" + APP.speed;
+  if (_spdKey === _k) return;
+  _spdKey = _k;
   if (UI.btnSpeed) UI.btnSpeed.textContent = txt;
   [UI.speedChips, UI.stageSpeedRow].forEach((box) => {
     if (!box) return;
@@ -11919,29 +11997,65 @@ setIntervalNative(() => {
   });
 }, 5000);
 
-/* 进度条已播段填充：把当前值换算成百分比写进 --sp，交给 CSS 画渐变 */
+/* 进度条已播段填充：把当前值换算成百分比写进 --sp，交给 CSS 画渐变。
+   自定义属性写入同样会触发样式重算，值没变就跳过（进度条每拍最多变 1 步）。 */
+const _spCache = { a: "", b: "" };
 function seekPaint() {
   try {
-    if (UI.seek) UI.seek.style.setProperty("--sp", (Number(UI.seek.value) / 10) + "%");
-    if (UI.stageSeek) UI.stageSeek.style.setProperty("--sp", (Number(UI.stageSeek.value) / 10) + "%");
+    if (UI.seek) {
+      const a = (Number(UI.seek.value) / 10) + "%";
+      if (_spCache.a !== a) { _spCache.a = a; UI.seek.style.setProperty("--sp", a); }
+    }
+    if (UI.stageSeek) {
+      const b = (Number(UI.stageSeek.value) / 10) + "%";
+      if (_spCache.b !== b) { _spCache.b = b; UI.stageSeek.style.setProperty("--sp", b); }
+    }
   } catch (e) {}
 }
 
-/* 进度条 / 时间显示 */
+/* 进度条 / 时间显示
+   注意这里的每一次写入都会让浏览器重算样式与布局 —— 即使写进去的值和原来一模一样
+   （textContent 是替换文本节点，不是就地改）。以前这一拍里无条件写 6 处 + 下面
+   renderStage / renderBotBar 里再写十几处，实测 12 秒能触发 70 多次完整布局。
+   低端机上每拍多花几毫秒，累积起来就是播放时的顿挫，所以统一改成「值变了才写」。 */
+const _tickCache = { t: "", d: "", p: "", v: -1, body: null, sp: "" };
 setIntervalNative(() => {
   if (!audio.src) return;
+  /* 主线程健康度：这一拍实际间隔比名义的 250ms 慢了多少。
+     界面写 DOM 太频繁、或者别的地方有长任务，都会体现成这里变大 —— 用户听到的就是卡。
+     只在播放时统计，暂停/切歌不算。 */
+  if (!audio.paused) {
+    const _now = performance.now();
+    if (AUD_STAT.tickLast) {
+      const gap = _now - AUD_STAT.tickLast - 250;
+      if (gap > AUD_STAT.tickMax) AUD_STAT.tickMax = Math.round(gap);
+      AUD_STAT.tickN++;
+      if (gap > 120) AUD_STAT.tickHit++;
+    }
+    AUD_STAT.tickLast = _now;
+  } else {
+    AUD_STAT.tickLast = 0;
+  }
   /* 锁屏进度条约每秒更新一次：放在后台判断之前，页面在后台时也保持锁屏进度准确 */
   if (Date.now() - _posTs > 990) { _posTs = Date.now(); syncMediaPosition(); }
   if (document.hidden) return;       /* 后台不刷新界面：省电，回前台也不会掉帧 */
   const previewing = APP.seekPreview != null;
-  if (!previewing) UI.tCur.textContent = fmtTime(audio.currentTime);
-  UI.tDur.textContent = fmtTime(audio.duration);
-  UI.btnPlay.textContent = audio.paused ? "▶" : "❚❚";
-  document.body.classList.toggle("isPlaying", !audio.paused);
+  if (!previewing) {
+    const t = fmtTime(audio.currentTime);
+    if (_tickCache.t !== t) { _tickCache.t = t; UI.tCur.textContent = t; }
+  }
+  const dur = fmtTime(audio.duration);
+  if (_tickCache.d !== dur) { _tickCache.d = dur; UI.tDur.textContent = dur; }
+  const paused = audio.paused;
+  if (_tickCache.p !== (paused ? "p" : "r")) {
+    _tickCache.p = paused ? "p" : "r";
+    document.body.classList.toggle("isPlaying", !paused);
+  }
+  paintPlaySvgs();
   if (!previewing && document.activeElement !== UI.seek) {
-    const d = audio.duration || 0;
-    UI.seek.value = d > 0 ? Math.round((audio.currentTime / d) * 1000) : 0;
-    seekPaint();
+    const dd = audio.duration || 0;
+    const v = dd > 0 ? Math.round((audio.currentTime / dd) * 1000) : 0;
+    if (_tickCache.v !== v) { _tickCache.v = v; UI.seek.value = v; }
   }
   updateLyric(false);
   renderStage();
@@ -13462,9 +13576,12 @@ function eqEnsure() {
 function applyNight() {
   if (NORM.comp) {
     const c = NORM.comp;
-    c.threshold.value = APP.night ? -28 : -10;
-    c.knee.value = APP.night ? 6 : 10;
-    c.ratio.value = APP.night ? 12 : 6;
+    /* 夜间模式关掉时要真的回到直通。以前这里只是把参数调回 threshold=-10 / ratio=6，
+       等于压缩器一直在工作：动态被吃掉一截、声音发闷，还白白多跑一层 DSP。
+       ratio=1 时压缩器输出等于输入，才算真正关掉。 */
+    c.threshold.value = APP.night ? -28 : 0;
+    c.knee.value = APP.night ? 6 : 0;
+    c.ratio.value = APP.night ? 12 : 1;
     c.release.value = APP.night ? 0.38 : 0.22;
   }
   const sw = $("#nightOn");
@@ -15202,6 +15319,18 @@ function renderAudioDiag() {
     if (b && b.length) buf = Math.max(0, b.end(b.length - 1) - (audio.currentTime || 0)).toFixed(1) + " 秒";
   } catch (e) {}
   const rate = NORM.ctx ? NORM.ctx.sampleRate + " Hz" : "未启用音频处理";
+  /* 播放健康度：本次会话累计。三种情况分开说，避免把「文件读不过来」当成「手机太慢」 */
+  const S = (typeof AUD_STAT === "object" && AUD_STAT) ? AUD_STAT : { wait: 0, stall: 0, err: 0, heal: 0, tickHit: 0, tickMax: 0, tickN: 0 };
+  const under = (S.wait || 0) + (S.stall || 0);
+  const underHint = under
+    ? "音频数据没跟上：多见于超大无损文件、存储卡慢、或正在后台写文件"
+    : "本次会话没有出现欠载";
+  const tickHint = S.tickHit
+    ? "有 " + S.tickHit + "/" + S.tickN + " 拍被拖慢，界面在抢 CPU"
+    : "界面刷新节奏正常";
+  const pathHint = NORM.ctx
+    ? "曾开过均衡器/音量均衡/夜间，音频仍走系统处理：想彻底回到直连请重开一次 App"
+    : "音频直接交给系统解码输出（最省 CPU）";
   const can = (ty) => { try { return audio.canPlayType(ty) ? "支持" : "不支持"; } catch (e) { return "未知"; } };
   const eqName = EQ.mode === "off" ? "关闭" : (EQ.mode === "custom" ? "自定义" : {
     pop: "流行", rock: "摇滚", bass: "低音增强", vocal: "人声",
@@ -15218,7 +15347,14 @@ function renderAudioDiag() {
     netCell("MP3 / FLAC", can("audio/mpeg") + " / " + can("audio/flac"), "") +
     netCell("M4A / OGG", can("audio/mp4") + " / " + can("audio/ogg"), "") +
     netCell("当前进度", Math.round(audio.currentTime || 0) + " / " +
-      (isFinite(audio.duration) ? Math.round(audio.duration) : "—") + " 秒", "");
+      (isFinite(audio.duration) ? Math.round(audio.duration) : "—") + " 秒", "") +
+    netCell("卡顿", under + " 次", under ? "warn" : "ok", underHint) +
+    netCell("倍速", speedText(effectiveSpeed()), Math.abs(effectiveSpeed() - 1) > 0.01 ? "warn" : "ok",
+      Math.abs(effectiveSpeed() - 1) > 0.01 ? "非原速要多跑一层时间拉伸，低端机更吃力；听不出差别的话调回 1.0×" : "原速播放") +
+    netCell("主线程", "最慢一拍 +" + (S.tickMax || 0) + "ms", (S.tickMax || 0) > 120 ? "warn" : "ok", tickHint) +
+    netCell("音频通路", NORM.ctx ? "系统音频处理" : "直连", NORM.ctx ? "warn" : "ok", pathHint) +
+    netCell("自愈重载", (S.heal || 0) + " 次", (S.heal || 0) ? "warn" : "ok", "点播放没出声时的自动重挂次数") +
+    netCell("解码失败", (S.err || 0) + " 次" + (S.lastErr ? "（" + esc(S.lastErr) + "）" : ""), (S.err || 0) ? "warn" : "ok", "文件不完整或格式不支持");
 }
 if ($("#btnAudioDiag")) $("#btnAudioDiag").onclick = () => renderAudioDiag();
 if (UI.btnDiag) UI.btnDiag.onclick = () => { openSheet("diag"); renderAudioDiag(); };
@@ -16072,15 +16208,19 @@ function paintStageIcons() {
   paintPlaySvgs();
 }
 let _playState = null;
+/* 播放/暂停图标：三处按钮（主界面、全屏页、底部条）以前各自被 tick、renderStage、
+   loadTrackAudio 反复写，写进去的还是同一串字符 —— 每次都是替换文本节点，白白触发样式与布局。
+   现在只由这里写，且状态没变直接返回。用文本而不是 ICON 里的 SVG，是为了跟各按钮原有的
+   ▶ / ❚❚ 观感保持一致（换成 SVG 会变成灰色的另一副样子）。 */
 function paintPlaySvgs() {
   const paused = !!audio.paused;
   if (_playState === paused) return;
   _playState = paused;
-  const g = ICON[paused ? "play" : "pause"];
-  if (UI.stagePlay) UI.stagePlay.innerHTML = g;
+  const g = paused ? "▶" : "❚❚";
+  if (UI.stagePlay) UI.stagePlay.textContent = g;
   const b1 = document.getElementById("bbPlay");
-  if (b1) b1.innerHTML = g;
-  if (UI.btnPlay) UI.btnPlay.innerHTML = g;
+  if (b1) b1.textContent = g;
+  if (UI.btnPlay) UI.btnPlay.textContent = g;
 }
 
 function setStageTab(name) {
@@ -16164,6 +16304,7 @@ function renderStageQueue() {
   }
 }
 
+let _stFavOn = null;
 function renderStageExtra() {
   const st = UI.stage;
   if (!st || st.classList.contains("hidden")) return;
@@ -16175,53 +16316,75 @@ function renderStageExtra() {
   if (rp) {
     const m = Number(APP.repeat) || 0;
     rp.classList.toggle("on", m !== 0);
-    rp.textContent = m === 2 ? "⟳¹" : "⟳";
+    const rpTx = m === 2 ? "⟳¹" : "⟳";
+    if (rp.textContent !== rpTx) rp.textContent = rpTx;
   }
+  /* 收藏图标是 innerHTML 重建 SVG：以前每 250ms 无条件重建一次，等于每秒解析 4 次 HTML、
+     换 4 次子节点。这里只在收藏状态真的变了才重建。 */
   const fav = document.getElementById("stFav");
   if (fav) {
     const t = findTrack(APP.curId);
     const on = !!(t && t.fav);
-    fav.innerHTML = ICON[on ? "heartOn" : "heart"];
-    fav.classList.toggle("on", on);
+    if (_stFavOn !== on) {
+      _stFavOn = on;
+      fav.innerHTML = ICON[on ? "heartOn" : "heart"];
+      fav.classList.toggle("on", on);
+    }
   }
   paintPlaySvgs();
   const sv = document.getElementById("stageVol");
-  if (sv && document.activeElement !== sv) sv.value = UI.vol ? Number(UI.vol.value) / 100 : audio.volume;
+  if (sv && document.activeElement !== sv) {
+    const vv = UI.vol ? Number(UI.vol.value) / 100 : audio.volume;
+    if (Math.abs(Number(sv.value) - vv) > 0.005) sv.value = vv;
+  }
   const saved = document.getElementById("stSpeed");
   if (saved) saved.classList.toggle("on", Math.abs((audio.playbackRate || 1) - 1) > 0.01);
 }
 
+/* 底部条也被 tick 每 250ms 调一次。以前这里每次都要 querySelector 全文档找 .sheet.on、
+   两次 getElementById，然后把歌名/歌手/进度条宽度全部重写一遍。
+   现在：状态查 UISTATE（1.31.0 起是唯一真相源）、DOM 引用缓存、写入前比对旧值。 */
+const _bbC = { show: null, name: "", artist: "", prog: "", cover: "" };
+let _bbBar = null, _bbPtab = null;
 function renderBotBar() {
-  const bar = document.getElementById("botBar");
+  const bar = _bbBar || (_bbBar = document.getElementById("botBar"));
   if (!bar) return;
   const t = findTrack(APP.curId);
   const stageOpen = !!(UI.stage && !UI.stage.classList.contains("hidden"));
   const onHome = !!(UI.cardHome && !UI.cardHome.classList.contains("hidden"));
   /* 播放页自身已有全套控制（封面/进度/三键/工具行），底部条只留给歌词页与歌单页，
      否则两层播放控件叠在一起，还会盖住页面底部内容 */
-  const _pp = document.getElementById("ptabPlay");
+  const _pp = _bbPtab || (_bbPtab = document.getElementById("ptabPlay"));
   const onPlayTab = !!(_pp && !_pp.classList.contains("hidden"));
   /* 抽屉打开时也别露出来，否则会从抽屉底部透出来压住列表 */
-  const sheetOpen = !!document.querySelector(".sheet.on");
+  const sheetOpen = !!UISTATE.sheet;
   const show = !!t && !stageOpen && !onHome && !onPlayTab && !sheetOpen;
-  bar.classList.toggle("hidden", !show);
-  document.body.classList.toggle("hasBot", show);
+  if (_bbC.show !== show) {
+    _bbC.show = show;
+    bar.classList.toggle("hidden", !show);
+    document.body.classList.toggle("hasBot", show);
+  }
   if (!show) return;
   const img = document.getElementById("bbCover");
   if (img) {
-    if (t.coverUrl) {
-      if (img.getAttribute("src") !== t.coverUrl) img.src = t.coverUrl;
-    } else if (img.getAttribute("src")) {
-      img.removeAttribute("src");
+    const cu = t.coverUrl || "";
+    if (_bbC.cover !== cu) {
+      _bbC.cover = cu;
+      if (cu) img.src = t.coverUrl; else if (img.getAttribute("src")) img.removeAttribute("src");
     }
   }
   const nameEl = document.getElementById("bbName");
-  if (nameEl) nameEl.textContent = biPretty(t.name) || t.name || "—";
+  const nameTxt = biPretty(t.name) || t.name || "—";
+  if (nameEl && _bbC.name !== nameTxt) { _bbC.name = nameTxt; nameEl.textContent = nameTxt; }
   const arEl = document.getElementById("bbArtist");
-  if (arEl) arEl.textContent = t.coverArtist || t.artist || "";
+  const arTxt = t.coverArtist || t.artist || "";
+  if (arEl && _bbC.artist !== arTxt) { _bbC.artist = arTxt; arEl.textContent = arTxt; }
   const d = audio.duration || 0;
   const fill = document.getElementById("bbProgFill");
-  if (fill) fill.style.width = (d > 0 ? Math.min(100, (audio.currentTime / d) * 100) : 0) + "%";
+  if (fill) {
+    const w = (d > 0 ? Math.min(100, (audio.currentTime / d) * 100) : 0).toFixed(1) + "%";
+    if (_bbC.prog !== w) { _bbC.prog = w; fill.style.width = w; }
+  }
   paintPlaySvgs();
   const key = t.id + ":" + (APP.curId === t.id);
   if (_bbKey !== key) {
