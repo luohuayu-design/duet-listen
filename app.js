@@ -672,7 +672,7 @@ audio.setAttribute("playsinline", "true");
 try { APP.posterTpl = Number(localStorage.getItem("duet_poster_tpl_v1")) || 0; } catch (e) {}
 
 /* 版本号：每次发版都必须改这一行，设置里会显示，也方便确认是否更新成功 */
-const APP_VER = "1.41.0";
+const APP_VER = "1.42.0";
 window.APP_VER = APP_VER;
 
 /* ===== 连接诊断：保留最近 120 条事件，出问题时可以导出给开发者看 ===== */
@@ -6107,8 +6107,9 @@ function waitPlayable(id) {
       APP.pendWaitId = "";
       APP.pendPlayId = "";
       /* 放开判重钥匙：这一轮确实没接上，让看门狗过一会儿再试，不然就永远停在末尾了 */
-      APP._endDoneKey = "";
-      APP._endDoneTs = 0;
+      APP._endDoneN = -1;
+      APP._endTryTs = 0;
+      BGSTAT.fail = (BGSTAT.fail || 0) + 1;
       bgNote("等文件超时");
       hint("「" + (t.name || "下一首") + "」还是没准备好，检查一下文件是否还在手机里", 6000);
     }
@@ -11368,39 +11369,121 @@ function stepTrack(dir) {
   selectTrack(t.id, true, true);   /* 上/下一首：沿用当前队列，别按界面重排 */
 }
 
-/* ===================== 一首播完：接下一首 =====================
-   这里以前有两处硬伤：
-   1) 守卫写成 `if (!audio.ended) return`。部分 WebView（尤其是接了 WebAudio 音量归一化
-      的播放链路）ended 事件已经派发、ended 属性还是 false，于是每次都直接 return，
-      表现就是「单机听歌不会自动切下一首」。现在改用「源地址 + 本次播放序号」判重。
-   2) 接歌依赖 300ms 轮询等待文件读出，锁屏/切后台时定时器被节流，下一首迟迟不开始。 */
+/* ===================== 一首播完：接下一首（1.42.0 重写） =====================
+   以前只有两条路能接上：`ended` 事件、1 秒定时器。熄屏/切后台时，
+   WebView 的定时器会被系统节流（隐藏久了甚至一分钟才跑一次），而 `ended`
+   在部分机型上会被媒体管线吞掉。两条都慢半拍，用户看到的就是
+   「歌放完了停住，回前台才动」。
+
+   现在四路触发，哪一路先到都能接上：
+     1) ended 事件
+     2) timeupdate 到末尾 0.15 秒（播放中每 250ms 必到，最可靠）
+     3) 页面定时器（前台正常跑）
+     4) 原生前台服务每秒回调一次 window.__duetBgTick()（evaluateJavascript，
+        绕开 WebView 的后台定时器节流；安卓 WebView 里这是标准做法）
+
+   判重从「15 秒时间窗 + 源地址」改成「本次播放序号 playN」：换了歌序号就变，
+   钥匙自动失效；没换成也不会被永久锁死。
+   另外三种「接不上」的死法一并兜住：
+     · 后台被挂起时 audio.duration 读不到 → 退回歌单里记的时长；
+     · 当前歌不在队列里 → 从队列里找，绝不退回第一首把同一首重播一遍；
+     · 下一首恰好还是同一首 → 当作队列结束，不原地打转。 */
 function endKeyNow() {
   return (APP.playN || 0) + "|" + (audio.src || "");
 }
 /* 播完之后到底接没接上，用户看不见、日志里也没有。
-   这里记最近一次「播完 → 下一首出声」的明细，诊断面板直接显示，
-   以后再出现「后台不切歌」就能一眼看出卡在哪一步。 */
-const BGSTAT = { n: 0, ok: 0, lastMs: 0, lastFrom: "", lastTo: "", lastEnd: 0, lastWhy: "" };
+   这里记最近一次「播完 → 下一首出声」的明细，诊断面板直接显示。 */
+const BGSTAT = {
+  n: 0, ok: 0, fail: 0, lastMs: 0, lastFrom: "", lastTo: "",
+  lastEnd: 0, lastWhy: "", lastVia: "", native: 0, tick: 0,
+};
 window.BGSTAT = BGSTAT;
 function bgNote(why) {
   BGSTAT.lastWhy = String(why || "");
 }
-function onTrackEnded() {
+
+/* 这首歌「实际有多长」：后台被系统挂起时 duration 会是 NaN/Infinity，
+   这时退回歌单里记的时长，否则永远判不出「已经播完」 */
+function trackDurNow() {
+  const d = Number(audio.duration);
+  if (isFinite(d) && d >= 1.5) return d;
+  const t = findTrack(APP.curId);
+  const td = Number(t && t.dur);
+  return (isFinite(td) && td >= 1.5) ? td : 0;
+}
+
+/* 队列里当前歌的下一首。找不到当前歌时也按队列顺序给一个，
+   绝不回退到 list[0] —— 那正是「播完又从头播同一首」的来源。 */
+function nextInQueue(list) {
+  if (!list || !list.length) return null;
+  const cur = findTrack(APP.curId);
+  let i = list.findIndex((t) => t.id === APP.curId);
+  if (i < 0 && cur) i = list.findIndex((t) => trackKey(t) === trackKey(cur));
+  if (i < 0) {
+    for (let k = 0; k < list.length; k++) {
+      if (!cur || list[k].id !== cur.id) return list[k];
+    }
+    return null;
+  }
+  const j = i + 1;
+  if (j >= list.length) return APP.repeat === 1 ? (list[0] || null) : null;
+  const nx = list[j];
+  if (nx && cur && nx.id === cur.id && list.length > 1) return null;
+  return nx || null;
+}
+
+/* 自动接歌后 1~4 秒内逐次确认真的出声了。
+   后台里 play() 偶尔「不报错也不出声」，这里只补 play、不重挂源，
+   免得缓冲被清零、又从头再来一遍。 */
+function kickAfterSwitch() {
+  const id = APP.curId;
+  [1000, 2400, 4200].forEach((ms, k) => {
+    setTimeout(() => {
+      if (APP.curId !== id || APP.wantPlaying === false) return;
+      if (!audio.paused && (Number(audio.currentTime) || 0) > 0.05) return;
+      if (audio.ended) return;
+      if (audio.readyState < 2) {
+        if (k === 0) { bgNote("新歌还在缓冲"); return; }
+        try { resumeByReload(); } catch (e) {}
+        return;
+      }
+      try { playSafeNow(); } catch (e) {}
+    }, ms);
+  });
+}
+
+/* 下一首的文件先读进内存（只读文件、不解码，不抢当前这首的解码器）。
+   歌尾那一刻就只剩换 src，后台不会因为「读盘还没回来」而卡住。 */
+let _prewarmN = -1;
+function prewarmNext() {
+  if (APP.mode !== "solo") return;
+  if (_prewarmN === APP.playN) return;
+  _prewarmN = APP.playN;
+  const nx = peekNext();
+  if (!nx || nx.id === APP.curId || nx.url) return;
+  if (Number(nx.size) > 12 * 1024 * 1024) return;   /* 大文件歌尾现场读，别在播放中抢 I/O */
+  if (!nx.ref || PREP[nx.id]) return;     /* 房间里的歌等对方传，别在这里抢通道 */
+  try { prepareTrack(nx).catch(() => {}); } catch (e) {}
+}
+
+/* 自动接歌的唯一入口（幂等：同一首歌的同一轮播放只处理一次） */
+function advanceFromEnd(via, force) {
   const src = audio.src || "";
+  if (!src) return false;
   /* 旧源迟到的 ended：当前元素已经换成新歌了，别再跳一首 */
-  if (APP.endSrc && src && src !== APP.endSrc) return;
-  /* 同一次播放只处理一次（ended 事件与下面的看门狗可能同时到）。
-     v1.36.0：以前这里是永久判重，一旦那一次没能接上（下一首还在读文件、或后台被挂起），
-     看门狗每秒都会被这把钥匙挡回去，歌就一直停在末尾，直到用户回前台手点下一首。
-     现在改成 15 秒时间窗：真处理失败的话，看门狗会自己再试。 */
-  const key = endKeyNow();
-  if (APP._endDoneKey === key && Date.now() - (APP._endDoneTs || 0) < 15000) return;
-  APP._endDoneKey = key;
-  APP._endDoneTs = Date.now();
+  if (APP.endSrc && src !== APP.endSrc) return false;
+  const n = APP.playN || 0;
+  if (!force && APP._endDoneN === n && Date.now() - (APP._endTryTs || 0) < 8000) return false;
+  APP._endDoneN = n;
+  APP._endTryTs = Date.now();
+
   BGSTAT.n++;
   BGSTAT.lastFrom = APP.curId || "";
+  BGSTAT.lastTo = "";
   BGSTAT.lastEnd = Date.now();
   BGSTAT.lastWhy = "";
+  BGSTAT.lastVia = String(via || "");
+  if (BGSTAT.n <= 10) { try { DIAG.push("播放", "播完接歌（" + via + "）"); } catch (e) {} }
 
   /* 睡眠定时选了「播完当前这首」：到点后不再自动接下一首 */
   if (APP.sleepPending) {
@@ -11412,70 +11495,65 @@ function onTrackEnded() {
     renderSleepChip();
     setTimeout(onLocalAction, 60);
     hint("睡眠定时到了，已自动暂停", 4000);
-    return;
+    return true;
   }
-  /* 对方刚改过状态时先别抢着推进，但也绝不能直接停在末尾——
-     延后一点再处理，保证歌与歌之间始终能接上。
-     v1.36.0：这段「等 1.5 秒」只在真的有房间时才有意义。单机时 lastStateApplyTs
-     是 0 或者一直不更新，但一旦哪天被写成非 0（比如进过房间又退出来），
-     这里就会白等 1.5 秒 × 6 次 —— 听感是「歌放完了停十几秒才切下一首」。 */
+  /* 对方刚改过状态时先别抢着推进（只在房间里），但也绝不能直接停在末尾 */
   const wait = APP.room ? 1500 - (Date.now() - APP.lastStateApplyTs) : 0;
-  if (wait > 0 && (APP._endTries || 0) < 6) {
+  if (!force && wait > 0 && (APP._endTries || 0) < 6) {
     APP._endTries = (APP._endTries || 0) + 1;
     if (APP._endTimer) clearTimeout(APP._endTimer);
+    APP._endDoneN = -1;               /* 这是重试，允许再进一次 */
     APP._endTimer = setTimeout(() => {
       APP._endTimer = null;
-      APP._endDoneKey = "";          // 这是重试，允许再进一次
-      APP._endDoneTs = 0;
-      onTrackEnded();
+      advanceFromEnd("retry", true);
     }, wait + 40);
-    return;
+    return true;
   }
   APP._endTries = 0;
 
   if (APP.repeat === 2) {
-    // 单曲循环：原地重播（各自重播，再把状态广播过去对齐）
+    /* 单曲循环：原地重播（各自重播，再把状态广播过去对齐） */
     try { audio.currentTime = 0; } catch (e) {}
     APP.remoteBase = { pos: 0, ts: Date.now(), playing: true };
+    APP._endDoneN = -1;               /* 单曲循环不动 playN，钥匙手动放开 */
+    APP.wantPlaying = true;
     playSafe();
     onLocalAction();
-    return;
+    return true;
   }
 
   const list = activeTracks();
-  if (APP.shuffle) {
-    const t = shuffleNeighbor(1, list);
-    if (t) {
-      /* 有地址就立刻切；没有地址（引用歌还没读出来 / 对方的歌没传完）
-         记下这首并当场开始准备，好了自动接上，绝不把「暂停」广播给对方 */
-      playWhenReady(t, "下一首「" + t.name + "」正在准备，好了会自动接着播");
-      ensureBuffer();
-    }
-    return;
-  }
-
-  const i = list.findIndex((t) => t.id === APP.curId);
-  let next = list[i + 1];
-  if (!next && APP.repeat === 1 && list.length) next = list[0];
+  const next = APP.shuffle ? (shuffleNeighbor(1, list) || nextInQueue(list)) : nextInQueue(list);
   if (next) {
-    /* 关键：下一首还没准备好时不能停播，更不能把「暂停」广播给对方——
-       对方收到后也会停住，两边就都卡在上一首末尾了。
-       这里会继续读引用文件 / 催对方传歌，拿到地址后自动开播。 */
+    /* 下一首还没准备好时不能停播，更不能把「暂停」广播给对方 */
     playWhenReady(next, "下一首「" + next.name + "」正在准备，好了会自动接着播");
+    kickAfterSwitch();
     ensureBuffer();
-    return;
+    return true;
   }
-  // 顺序播放到底：停下
+  /* 队列到底：干净地停下（通知栏也变成暂停态，不留一个假的「正在播放」） */
+  APP.wantPlaying = false;
   UI.btnPlay.textContent = "▶";
   APP.remoteBase = null;
+  bgNote("队列已播完");
   onLocalAction();
   ensureBuffer();
+  return true;
 }
-audio.onended = onTrackEnded;
+audio.onended = () => advanceFromEnd("ended");
 
-/* 重新从头开始播（用户再点播放 / 单曲循环 / 自愈重载）时清掉判重钥匙 */
+/* 末尾 0.15 秒就接下一首：timeupdate 是媒体管线推的，
+   不受后台定时器节流影响，是 `ended` 被吞掉时最可靠的兜底。 */
+audio.addEventListener("timeupdate", () => {
+  const d = trackDurNow();
+  if (!d) return;
+  const ct = Number(audio.currentTime) || 0;
+  if (ct >= d - 0.15) advanceFromEnd("timeupdate");
+});
+
+/* 重新从头开始播（用户再点播放 / 单曲循环 / 自愈重载）时放开判重钥匙 */
 audio.addEventListener("playing", () => {
-  if ((Number(audio.currentTime) || 0) < 1.2) APP._endDoneKey = "";
+  if ((Number(audio.currentTime) || 0) < 1.2) APP._endDoneN = -1;
   /* 上一首播完之后，这一首真的出声了：记下「播完 → 出声」用了多久 */
   if (BGSTAT.lastEnd) {
     const ms = Date.now() - BGSTAT.lastEnd;
@@ -11488,17 +11566,37 @@ audio.addEventListener("playing", () => {
   }
 });
 
-/* 看门狗：ended 事件偶发丢失（锁屏、WebView 节流、切换音频输出设备）也照样接下一首。
-   判重同样走 15 秒时间窗：接歌失败时要能自己再试，不能一拍就被钥匙挡死。 */
-setIntervalNative(() => {
-  if (!audio.src || APP.wantPlaying === false) return;
-  const dur = Number(audio.duration) || 0;
-  if (dur < 1.5) return;
-  const atEnd = audio.ended || (audio.paused && (Number(audio.currentTime) || 0) >= dur - 0.35);
-  if (!atEnd) return;
-  if (APP._endDoneKey === endKeyNow() && Date.now() - (APP._endDoneTs || 0) < 15000) return;
-  onTrackEnded();
-}, 1000);
+/* 统一的「该接了吗」检查：页面定时器和原生每秒回调都走这里。
+   注意：这里不能因为 APP.wantPlaying 是 false 就不检查末尾 ——
+   后台上只要 audio.ended 成立，就说明这一首真的播完了，必须接下一首。 */
+function bgTick(via) {
+  BGSTAT.tick++;
+  if (via === "native") BGSTAT.native++;
+  if (!audio.src) return;
+  const d = trackDurNow();
+  if (!d) return;
+  const ct = Number(audio.currentTime) || 0;
+  if (audio.ended || ct >= d - 0.3) { advanceFromEnd((audio.ended ? "ended/" : "tail/") + via); return; }
+  /* 本来在放却停住了：pause 事件的自愈已经处理过（12 秒熔断），
+     这里只兜「连 pause 事件都没派发」的情况，走同一把熔断钥匙。 */
+  if (APP.wantPlaying === true && audio.paused && ct > 0.3 && !AFS.inCall) {
+    const now = Date.now();
+    const guarded = AFS.lastResumeAt && now - AFS.lastResumeAt < 12000;
+    if (!guarded && now - (APP._loadTs || 0) > 2000) {
+      AFS.lastResumeAt = now;
+      AUD_STAT.afResume = (AUD_STAT.afResume || 0) + 1;
+      if (AUD_STAT.afResume <= 5) { try { DIAG.push("音频", "后台兜底：暂停事件没来，自己接着播"); } catch (e) {} }
+      try { playSafe(); } catch (e) {}
+    }
+  }
+  /* 提前把下一首的文件读成内存地址，歌尾就不必再等读盘。
+     只在最后 30 秒做（1.41.0 的教训：播放中大规模读盘会和播放抢 I/O，
+     所以既不整首预读、也不在歌开头就读），超过 12MB 的大文件也放弃，交给歌尾现场读。 */
+  if (!audio.paused && ct > 8 && ct >= d - 30) prewarmNext();
+}
+window.__duetBgTick = function () { try { bgTick("native"); } catch (e) {} };
+
+setIntervalNative(() => bgTick("timer"), 1000);
 
 /* ===================== 倍速播放（两端同步） ===================== */
 const SPEED_KEY = "duet_speed_v1";
@@ -15879,14 +15977,22 @@ function renderAudioDiag() {
       const B = (typeof BGSTAT === "object" && BGSTAT) ? BGSTAT : null;
       if (!B || !B.n) return "还没播完过一首";
       if (B.lastEnd) return "第 " + B.n + " 次，正在接下一首…";
-      return B.n + " 次（成功 " + B.ok + " 次），上次 " + (Math.round(B.lastMs / 100) / 10) + " 秒";
+      return B.n + " 次（成功 " + B.ok + " 次" + (B.fail ? "，失败 " + B.fail + " 次" : "") +
+        "），上次 " + (Math.round(B.lastMs / 100) / 10) + " 秒";
     })(), (typeof BGSTAT === "object" && BGSTAT && BGSTAT.lastEnd) ? "warn" : "ok",
       (function () {
         const B = (typeof BGSTAT === "object" && BGSTAT) ? BGSTAT : null;
         if (!B || !B.n) return "播完一首歌会自动接下一首，这里记「播完 → 出声」用了多久";
         if (B.lastEnd) return "已经播完，正在等下一首出声" + (B.lastWhy ? "（" + esc(B.lastWhy) + "）" : "");
+        let v = String(B.lastVia || "");
+        if (v.indexOf("ended") === 0) v = "ended 事件";
+        else if (v.indexOf("tail") === 0) v = "末尾预判";
+        else if (v.indexOf("native") >= 0) v = "原生心跳";
+        else if (v.indexOf("timer") >= 0) v = "页面节拍";
+        else v = v || "首次";
         return "上次：" + (B.lastFrom || "?") + " → " + (B.lastTo || "?") +
-          (B.lastMs > 3000 ? "；超过 3 秒说明下一首准备慢了" : "；接得很快");
+          "（" + v + "）" + (B.lastMs > 3000 ? "；超过 3 秒说明下一首准备慢了" : "；接得很快") +
+          " · 后台心跳 " + (B.native || 0) + " 次";
       })()) +
     netCell("解码失败", (S.err || 0) + " 次" + (S.lastErr ? "（" + esc(S.lastErr) + "）" : ""), (S.err || 0) ? "warn" : "ok", "文件不完整或格式不支持") +
     netCell("音频焦点", (function () {
