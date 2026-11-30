@@ -641,7 +641,7 @@ audio.setAttribute("playsinline", "true");
 try { APP.posterTpl = Number(localStorage.getItem("duet_poster_tpl_v1")) || 0; } catch (e) {}
 
 /* 版本号：每次发版都必须改这一行，设置里会显示，也方便确认是否更新成功 */
-const APP_VER = "1.36.0";
+const APP_VER = "1.37.0";
 window.APP_VER = APP_VER;
 
 /* ===== 连接诊断：保留最近 120 条事件，出问题时可以导出给开发者看 ===== */
@@ -10617,6 +10617,8 @@ function loadTrackAudio(t, silent, startPlay) {
   /* 换源记账：播完时的判重靠「本次播放序号 + 源地址」，不再依赖 audio.ended */
   APP.playN = (APP.playN || 0) + 1;
   APP.endSrc = audio.src;
+  /* 换源这一刻会伴随一次 pause（旧源被丢弃），别把这次 pause 当成「被外部暂停」自愈回去 */
+  APP._loadTs = Date.now();
   /* 每首歌可以有自己的倍速；这首歌没单独设过就沿用当前倍速 */
   if (Number(t.spd) > 0) APP.speed = normSpeed(Number(t.spd));
   applySpeedToAudio();
@@ -10821,6 +10823,7 @@ function resumeByReload() {
   audio.src = t.url;
   audio.load();
   APP.endSrc = audio.src;
+  APP._loadTs = Date.now();
   audio.addEventListener("loadedmetadata", () => {
     try { if (pos > 0.2 && isFinite(audio.duration)) audio.currentTime = Math.min(pos, audio.duration - 0.2); } catch (e) {}
   }, { once: true });
@@ -11970,7 +11973,7 @@ function sleepFadeStart() {
     const left = APP.sleepEnd - Date.now();
     if (left <= 0) { cancelSleepFade(false); return; }
     if (audio.paused) { cancelSleepFade(true); return; }
-    const base = APP.duck ? Math.max(0.06, volBase() * 0.3) : volBase();
+    const base = APP.duck ? Math.max(0.06, volBase() * (APP.duckMul || 0.55)) : volBase();
     try { audio.volume = base * Math.max(0.02, Math.min(1, left / 8000)); } catch (e) {}
   }, 200);
 }
@@ -13347,7 +13350,8 @@ if ("mediaSession" in navigator && !MCTL) {
   audio.addEventListener("loadedmetadata", syncLockInfo);
 
   setAct("play", () => { playSafe(); setTimeout(onLocalAction, 60); });
-  setAct("pause", () => { audio.pause(); setTimeout(onLocalAction, 60); });
+  /* 锁屏/线控上的暂停：要连 wantPlaying 一起复位，否则会被「被动暂停自愈」立刻接回来 */
+  setAct("pause", () => { APP.wantPlaying = false; audio.pause(); setTimeout(onLocalAction, 60); });
   setAct("previoustrack", () => stepTrack(-1));
   setAct("nexttrack", () => stepTrack(1));
   /* 锁屏上的快退/快进 10 秒 */
@@ -13394,7 +13398,9 @@ function sndSave() { try { localStorage.setItem(SND_KEY, JSON.stringify(SND)); }
 function volBase() { return Number((UI.vol && UI.vol.value) || 0) / 100; }
 function applyVol() {
   try {
-    const v = APP.duck ? Math.max(0.06, volBase() * 0.3) : volBase();
+    /* 压低倍数放在 APP.duckMul：WebView 自己还会把输出乘到 0.2，我们这边再压到 0.3
+       叠加起来就几乎没声了，所以改成 0.55，压得轻、也听得见 */
+    const v = APP.duck ? Math.max(0.06, volBase() * (APP.duckMul || 0.55)) : volBase();
     /* 值没变就别写：audio.volume 每写一次都会让媒体管线重算一次音量，
        频繁写会产生听感上的音量抖动 */
     if (Math.abs((audio.volume || 0) - v) > 0.005) audio.volume = v;
@@ -14133,7 +14139,8 @@ function frDone() {
     if (!d || !isFinite(d.seekTime)) return;
     try { audio.currentTime = Math.max(0, Math.min(audio.duration || 0, d.seekTime)); } catch (e) {}
   });
-  set("stop", () => { try { audio.pause(); } catch (e) {} });
+  /* 线控/耳机上的「停止」：要连 wantPlaying 一起复位，否则会被「被动暂停自愈」立刻接回来 */
+  set("stop", () => { APP.wantPlaying = false; try { audio.pause(); } catch (e) {} });
 })();
 
 /* ===== 搜索历史 ===== */
@@ -14605,17 +14612,75 @@ function wifiSkipHint(text) {
     });
   } catch (e) {}
 })();
+/* ============ 音频焦点：别的声音进来时谁说了算 ============
+   踩过的坑（v1.37.0 之前）：
+   · 压低音量压到 30% 之后，只有在收到「焦点回来了(f=1)」才恢复。可 WebView 自己也在
+     抢焦点，系统那条 GAIN 经常发给 Chromium 而不是我们——于是音量永远停在 30%，
+     用户的感受就是「来了个通知音，之后声音一直很小」。
+   · 别的 App 出声时 WebView 自己会把 <audio> 停掉（不经过我们的监听），
+     表现为「莫名其妙就暂停了」，焦点回来也不会自己接上。
+   所以这里改成：压低一律限时（最多 4 秒必有兜底恢复），被动暂停一律自己接回去。 */
+const AFS = {
+  ev: 0, last: 0, lastTs: 0,        // 收到的焦点事件数 / 最近一次
+  inCall: false,                     // 通话中不自动续播
+  duckTimer: 0, duckAt: 0,           // 压低的兜底计时
+  resetTimer: 0,                     // 「重挂输出」计时
+  resumeAt: 0, resumeN: 0, resumeWin: 0,  // 被动暂停后的自动续播（节流）
+  kicks: 0,                          // 抢回焦点 / 重挂输出的次数
+};
+const DUCK_MUL = 0.55;               // 压低时的倍数（以前 0.3，再叠加 WebView 的 0.2 就几乎听不见了）
+APP.duckMul = DUCK_MUL;
+const DUCK_MAX_MS = 4000;            // 压低最多持续这么久
+
 function afRequest() {
   if (!AF || !SND.on) return;
-  try { const r = AF.request(); if (r && r.catch) r.catch(() => {}); } catch (e) {}
+  try {
+    const r = AF.request({ hold: SND.notice === "hold" });
+    if (r && r.catch) r.catch(() => {});
+  } catch (e) {}
 }
 function afRelease() {
   if (!AF) return;
   try { const r = AF.release(); if (r && r.catch) r.catch(() => {}); } catch (e) {}
 }
+/* 只切换独占开关：用户改设置立刻生效，不用等下次播放 */
+function afSetHold() {
+  if (!AF || !AF.setHold) return;
+  try { AF.setHold({ hold: SND.on && SND.notice === "hold" }); } catch (e) {}
+}
+function afReassert() {
+  if (!AF || !SND.on) return;
+  try { const r = AF.reassert(); if (r && r.catch) r.catch(() => {}); } catch (e) {}
+}
+
 function focusUnduck() {
+  if (AFS.duckTimer) { clearTimeout(AFS.duckTimer); AFS.duckTimer = 0; }
   if (APP.duck) { APP.duck = false; applyVol(); }
 }
+/* 压低音量：一律带兜底，绝不让它一直压着 */
+function focusDuck() {
+  APP.duck = true;
+  applyVol();
+  AFS.duckAt = Date.now();
+  if (AFS.duckTimer) clearTimeout(AFS.duckTimer);
+  AFS.duckTimer = setTimeout(() => { AFS.duckTimer = 0; focusUnduck(); }, DUCK_MAX_MS);
+}
+
+/* 「重挂输出」：pause 一下再 play，逼 WebView 重新申请一次音频焦点。
+   Chromium 拿回 GAIN 时会把被它自己乘上去的 0.2 / 0 复位成 1.0——
+   不然焦点被抢过一次之后，它那边一直是压着/静音的状态，我们在网页里怎么调音量都没用。 */
+function armOutputReset(ms) {
+  if (AFS.resetTimer) return;
+  AFS.resetTimer = setTimeout(() => {
+    AFS.resetTimer = 0;
+    if (APP.wantPlaying !== true || audio.paused || audio.ended || !audio.src) return;
+    AFS.kicks++;
+    DIAG.push("音频", "重挂音频输出（复位 WebView 的背景音量倍数）");
+    try { audio.pause(); } catch (e) {}
+    setTimeout(() => { if (APP.wantPlaying === true && audio.paused && !audio.ended) playSafe(); }, 60);
+  }, ms || 700);
+}
+
 /* 被系统夺走焦点：allowResume 决定焦点还回来时要不要自己续播 */
 function focusPause(allowResume, isCall) {
   APP.focusWasPlaying = !audio.paused || !!APP.wantPlaying;
@@ -14642,20 +14707,68 @@ function onAudioFocus(a) {
   if (!SND.on) return;
   const f = Number(a && a.focus);
   const isCall = !!(a && a.call);
+  AFS.ev++;
+  AFS.last = f;
+  AFS.lastTs = Date.now();
+  if (isCall && f !== 1) AFS.inCall = true;
+  if (f === 1) AFS.inCall = false;
+  AUD_STAT.afEv = AFS.ev;
+  AUD_STAT.afLast = f;
   const pol = isCall ? SND.call : SND.notice;
-  if (f === 1) { focusUnduck(); focusResumeBack(); return; }          // 焦点回来了
+  if (f === 1) {                                                      // 焦点回来了
+    focusUnduck();
+    focusResumeBack();
+    return;
+  }
   if (f === -3) {                                                     // 短时、可压低
-    if (pol === "ignore") return;
-    if (!isCall && pol === "duck") { APP.duck = true; applyVol(); return; }
+    if (pol === "hold") { afReassert(); armOutputReset(500); return; }  // 独占：抢回来 + 复位音量倍数
+    if (pol === "ignore") { armOutputReset(800); return; }              // 不处理：也让 WebView 自己复位
+    if (!isCall && pol === "duck") { focusDuck(); return; }
     focusPause(pol === "resume" || pol === "pause", isCall);
     return;
   }
   if (f === -2 || f === -1) {                                         // 彻底/临时被夺走
-    if (pol === "ignore") return;
-    if (pol === "duck") { APP.duck = true; applyVol(); return; }
+    if (pol === "hold") { afReassert(); armOutputReset(600); return; }
+    if (pol === "ignore") { armOutputReset(900); return; }
+    if (pol === "duck") { focusDuck(); return; }
     focusPause(pol === "resume" || pol === "pause", isCall);
   }
 }
+
+/* ===== 被动暂停后自己接回去 =====
+   WebView 因为焦点被抢/系统回收音频管线，会直接把 <audio> 停掉，这条路不经过我们的监听。
+   只要「本来就该在播」（wantPlaying 还是 true）却又变成暂停，就说明不是用户按的，
+   260ms 后接回去。每 60 秒最多接 6 次，避免和别的播放器互抢死循环。 */
+AUD_STAT.afPause = 0;
+AUD_STAT.afResume = 0;
+AUD_STAT.afEv = 0;
+AUD_STAT.afLast = 0;
+audio.addEventListener("pause", () => {
+  if (APP.wantPlaying !== true || audio.ended || !audio.src) return;
+  if (AFS.inCall) return;                                   // 通话中不自己开
+  if (Date.now() - (APP._loadTs || 0) < 1200) return;        // 刚换源，pause 是换源带来的
+  const now = Date.now();
+  if (now - AFS.resumeWin > 60000) { AFS.resumeWin = now; AFS.resumeN = 0; }
+  if (AFS.resumeN >= 6) return;
+  AFS.resumeN++;
+  AUD_STAT.afPause++;
+  if (AUD_STAT.afPause <= 10) DIAG.push("音频", "被外部暂停（第 " + AUD_STAT.afPause + " 次），准备接回");
+  const mine = AUD_STAT.afPause;
+  setTimeout(() => {
+    if (APP.wantPlaying !== true || !audio.paused || audio.ended || !audio.src) return;
+    if (AUD_STAT.afPause !== mine && AUD_STAT.afPause > 10) return;
+    AUD_STAT.afResume++;
+    DIAG.push("音频", "自动接回播放（累计 " + AUD_STAT.afResume + " 次）");
+    try { playSafe(); } catch (e) {}
+    if (SND.notice === "hold") { afReassert(); armOutputReset(900); }
+  }, 260);
+});
+/* 稳定播放 20 秒后，把「互抢」的计数清零：正常听歌不该被这个上限卡住 */
+audio.addEventListener("playing", () => {
+  setTimeout(() => {
+    if (!audio.paused) { AFS.resumeN = 0; AFS.resumeWin = 0; }
+  }, 20000);
+});
 function renderSound() {
   if (!UI.sheetSound) return;
   const mark = (box, v) => {
@@ -14837,6 +14950,7 @@ bkRestorePicker.onchange = async () => {
 function wipeAllData() {
   if (!confirm("清空全部数据？\n曲库、歌单、聊天、设置、封面和接收缓存都会被删除，回到刚安装的状态。\n手机里原来的音乐文件不会被删。")) return;
   if (!confirm("再确认一次：清空后无法恢复，建议先「备份到文件」。")) return;
+  APP.wantPlaying = false;
   try { audio.pause(); } catch (e) {}
   try {
     const ks = [];
@@ -15481,7 +15595,31 @@ function renderAudioDiag() {
         return "上次：" + (B.lastFrom || "?") + " → " + (B.lastTo || "?") +
           (B.lastMs > 3000 ? "；超过 3 秒说明下一首准备慢了" : "；接得很快");
       })()) +
-    netCell("解码失败", (S.err || 0) + " 次" + (S.lastErr ? "（" + esc(S.lastErr) + "）" : ""), (S.err || 0) ? "warn" : "ok", "文件不完整或格式不支持");
+    netCell("解码失败", (S.err || 0) + " 次" + (S.lastErr ? "（" + esc(S.lastErr) + "）" : ""), (S.err || 0) ? "warn" : "ok", "文件不完整或格式不支持") +
+    netCell("音频焦点", (function () {
+      if (!AF) return "网页版不管焦点";
+      const pol = !SND.on ? "不接管" : ({
+        hold: "一概不打断", duck: "压低音量", pause: "暂停并续播", resume: "暂停并续播", ignore: "不处理",
+      }[SND.notice] || SND.notice);
+      const evs = (typeof AFS === "object" && AFS) ? AFS.ev : 0;
+      return pol + " · 收到 " + evs + " 次";
+    })(), (function () {
+      const evs = (typeof AFS === "object" && AFS) ? AFS.ev : 0;
+      const au = (typeof AUD_STAT === "object" && AUD_STAT) ? AUD_STAT : null;
+      const pa = (au && au.afPause) || 0;
+      return (pa && !evs) ? "warn" : "ok";
+    })(),
+      (function () {
+        const au = (typeof AUD_STAT === "object" && AUD_STAT) ? AUD_STAT : null;
+        const pa = (au && au.afPause) || 0;
+        const re = (au && au.afResume) || 0;
+        const ev = (AFS && AFS.ev) || 0;
+        if (!AF) return "在网页/浏览器里系统会自己压别的 App，装 App 才能接管";
+        if (pa && !ev) return "被别的 App 停过 " + pa + " 次，但没收到焦点事件：说明 WebView 自己在管焦点";
+        if (pa) return "被外部暂停 " + pa + " 次，自动接回 " + re + " 次";
+        if (!ev) return "还没遇到过别的 App 出声；有来电/通知时这里会涨";
+        return "最近一次焦点码 " + (AFS ? AFS.last : 0) + "，抢回 " + ((AFS && AFS.kicks) || 0) + " 次";
+      })());
 }
 if ($("#btnAudioDiag")) $("#btnAudioDiag").onclick = () => renderAudioDiag();
 if (UI.btnDiag) UI.btnDiag.onclick = () => { openSheet("diag"); renderAudioDiag(); };
@@ -15718,7 +15856,7 @@ if (UI.sndOn) UI.sndOn.onchange = () => {
   SND.on = !!UI.sndOn.checked;
   sndSave();
   renderSound();
-  if (SND.on) afRequest();
+  if (SND.on) { afRequest(); afSetHold(); }
   else { focusUnduck(); focusResumeBack(); afRelease(); }
 };
 if (UI.sndWifiOnly) {
@@ -15733,7 +15871,13 @@ if (UI.sndCall) UI.sndCall.querySelectorAll(".chip").forEach((c) => {
   c.onclick = () => { SND.call = c.dataset.v; sndSave(); renderSound(); };
 });
 if (UI.sndNotice) UI.sndNotice.querySelectorAll(".chip").forEach((c) => {
-  c.onclick = () => { SND.notice = c.dataset.v; sndSave(); renderSound(); };
+  c.onclick = () => {
+    SND.notice = c.dataset.v;
+    sndSave();
+    renderSound();
+    afSetHold();                 /* 独占开关立刻生效，不用等下次播放 */
+    if (SND.notice === "hold") afReassert();
+  };
 });
 renderSound();
 

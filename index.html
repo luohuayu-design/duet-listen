@@ -12,7 +12,7 @@
 <link rel="icon" href="icon-512.png" />
 <link rel="apple-touch-icon" href="icon-512.png" />
 <title>双人同步播放器</title>
-<link rel="stylesheet" href="app.css?v=1.36.0" />
+<link rel="stylesheet" href="app.css?v=1.37.0" />
 </head>
 <body>
 <!-- 启动骨架：先让首屏可见，数据在后台异步恢复 -->
@@ -682,8 +682,10 @@
         <button class="chip" data-v="duck">压低音量，结束后恢复</button>
         <button class="chip" data-v="pause">暂停，结束后续播</button>
         <button class="chip" data-v="ignore">不处理</button>
+        <button class="chip" data-v="hold">一概不打断（抢回焦点）</button>
       </div>
-      <p class="plsTip" style="margin-top:18px">只有安卓 App 能接管系统音频焦点。改完立即生效，正在播放的歌也会按新的规则处理。</p>
+      <p class="plsTip" style="margin-top:14px">「一概不打断」会把音频焦点抢回来：别的 App 会被系统要求停下，你的歌不断、音量不变。想跟对方同时出声就选「不处理」。</p>
+      <p class="plsTip" style="margin-top:10px">只有安卓 App 能接管系统音频焦点。改完立即生效，正在播放的歌也会按新的规则处理。</p>
       </div>
       <div class="label" style="margin-top:20px">外观</div>
       <div class="sndChips" id="themeChips">
@@ -1295,7 +1297,7 @@
   <audio id="audio" preload="auto" playsinline></audio>
 </div>
 
-<script src="vendor-qrcode.js?v=1.36.0"></script>
-<script src="app.js?v=1.36.0"></script>
+<script src="vendor-qrcode.js?v=1.37.0"></script>
+<script src="app.js?v=1.37.0"></script>
 </body>
 </html>
