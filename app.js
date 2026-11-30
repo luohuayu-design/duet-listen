@@ -1,0 +1,16381 @@
+/* ===================== 统一节拍器（v1.29.0） =====================
+   以前全文件散着 20 个 setInterval：1 秒的 6 个，还有 250/400/500/700/900ms 各一个，
+   切到后台也各按各的节奏唤醒 WebView —— 挂着一起听比听歌本身还费电。
+   现在只留一个主循环按需派发，后台统一放缓 4 倍；
+   真正需要后台继续跑的（MQTT 心跳/看门狗、WebRTC 心跳、锁屏进度、桌面歌词、
+   悬浮窗、淡入淡出、等文件、播完检测）继续用原生定时器 setIntervalNative()，节奏不变。 */
+const SCHED = { tasks: new Map(), seq: 1000000000, timer: null };
+const _nativeSI = window.setInterval.bind(window);
+const _nativeCI = window.clearInterval.bind(window);
+function setIntervalNative(fn, ms) { return _nativeSI(fn, ms); }
+window.setInterval = function (fn, ms) {
+  if (typeof fn !== "function") return _nativeSI(fn, ms);
+  const every = Math.max(20, Number(ms) || 0);
+  const id = ++SCHED.seq;
+  SCHED.tasks.set(id, { fn: fn, ms: every, next: performance.now() + every });
+  if (!SCHED.timer) SCHED.timer = setTimeout(schedTick, every);
+  return id;
+};
+window.clearInterval = function (id) {
+  if (SCHED.tasks.delete(id)) return;
+  return _nativeCI(id);
+};
+function schedTick() {
+  SCHED.timer = null;
+  const now = performance.now();
+  const hidden = document.hidden;
+  const slow = hidden ? 4 : 1;
+  let nearest = 0;
+  SCHED.tasks.forEach(function (t) {
+    if (now < t.next) {
+      const left = t.next - now;
+      if (!nearest || left < nearest) nearest = left;
+      return;
+    }
+    /* 先排下一拍再执行：任务里就算改了定时器表也不会乱 */
+    t.next = now + t.ms * slow;
+    try { t.fn(); } catch (e) { try { if (window.DIAG) DIAG.push("定时器", String((e && e.message) || e)); } catch (e2) {} }
+    const left2 = Math.max(0, t.next - now);
+    if (!nearest || left2 < nearest) nearest = left2;
+  });
+  if (!SCHED.tasks.size) return;
+  const gap = hidden ? Math.min(1000, Math.max(400, nearest)) : Math.min(200, Math.max(50, nearest));
+  SCHED.timer = setTimeout(schedTick, gap);
+}
+/* 回到前台：把积压的到期时间推到现在之后，别让一堆任务同时补跑 */
+document.addEventListener("visibilitychange", function () {
+  const now = performance.now();
+  SCHED.tasks.forEach(function (t) { t.next = now + t.ms; });
+});
+
+"use strict";
+
+/* ===================== 基础工具 ===================== */
+const $ = (s) => document.querySelector(s);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+function fmtTime(t) {
+  if (!isFinite(t) || t < 0) t = 0;
+  const m = Math.floor(t / 60);
+  const s = Math.floor(t % 60);
+  return m + ":" + String(s).padStart(2, "0");
+}
+
+function randCode() {
+  const A = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+  let out = "";
+  const buf = new Uint32Array(6);
+  crypto.getRandomValues(buf);
+  for (let i = 0; i < 6; i++) out += A[buf[i] % A.length];
+  return out;
+}
+
+function newId() {
+  return "t" + Math.random().toString(36).slice(2, 9);
+}
+
+const esc = (s) => String(s == null ? "" : s).replace(/[&<>"']/g, (c) =>
+  ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+
+/* 按扩展名兜底猜一个音频类型（传过来的 Blob 需要正确的 MIME 才能解码） */
+function guessMime(name, fallbackType) {
+  const n = String(name || "").toLowerCase();
+  const m = {
+    mp3: "audio/mpeg", m4a: "audio/mp4", mp4: "audio/mp4", aac: "audio/aac",
+    flac: "audio/flac", wav: "audio/wav", ogg: "audio/ogg", oga: "audio/ogg",
+    opus: "audio/ogg", webm: "audio/webm", amr: "audio/amr", wma: "audio/x-ms-wma",
+    ape: "audio/x-ape", mka: "audio/x-matroska",
+  };
+  for (const k in m) {
+    if (n.endsWith("." + k)) return m[k];
+  }
+  return fallbackType || "audio/mpeg";
+}
+
+/* ===================== 极简 MQTT 客户端（WebSocket 版） =====================
+   只做「连接 / 订阅 / 发布 / 心跳」，用公共免费中转，不需要自建服务器。 */
+class MqttWS {
+  constructor(brokers, clientId, onMessage) {
+    this.brokers = brokers;
+    this.clientId = clientId;
+    this.onMessage = onMessage;
+    this.idx = 0;
+    this.connected = false;
+    this.pid = 0;
+    this.queue = [];
+    this.topic = null;
+    this.onLost = null;
+    this.onOnline = null;
+    this._keep = null;
+    this._retryTimer = null;
+    this._connecting = null;
+    this.lastRx = 0;        // 最后一次收到任何字节（含 PINGRESP）的时间：用来识别「假在线」
+    this._wd = null;        // 假死看门狗
+    this._pid1 = 0;         // QoS1 的消息编号
+    /* 退出房间 / 换房间时这条连接就「判死」了。
+       以前只关 ws 并把 onLost 置空，但 onclose 里仍然会 _scheduleRetry()，
+       于是退房后旧连接每隔几秒自己连回来、还订阅着旧房间；
+       又因为 ClientId 和下一个房间一样，两边互相顶号 —— 表现就是
+       「已经退出了还在一直重连，新房间也建不起来」。 */
+    this._closed = false;
+  }
+
+  /* 彻底废弃：清定时器、摘掉所有回调、关 socket，之后任何路径都不会再重连 */
+  dispose() {
+    if (this._closed) return;
+    this._closed = true;
+    clearTimeout(this._retryTimer);
+    this._retryTimer = null;
+    clearInterval(this._keep);
+    this._keep = null;
+    clearInterval(this._wd);
+    this._wd = null;
+    this.connected = false;
+    this.queue = [];
+    this.onLost = null;
+    this.onOnline = null;
+    this.onMessage = null;
+    const ws = this.ws;
+    this.ws = null;
+    if (ws) {
+      try { ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null; } catch (e) {}
+      try { ws.close(); } catch (e) {}
+    }
+  }
+
+  static encRL(n) {
+    const out = [];
+    do {
+      let d = n % 128;
+      n = Math.floor(n / 128);
+      if (n > 0) d |= 0x80;
+      out.push(d);
+    } while (n > 0);
+    return out;
+  }
+
+  static mk(type, flags, body) {
+    return new Uint8Array([(type << 4) | flags, ...MqttWS.encRL(body.length), ...body]);
+  }
+
+  connect() {
+    /* 已经废弃的连接（退出房间后）绝不能再自己连回来 */
+    if (this._closed) return Promise.reject(new Error("连接已关闭"));
+    /* 防止自动重连和手动重连同时开跑，出现两条同一个 ClientId 的连接互相踢 */
+    clearTimeout(this._retryTimer);
+    this._retryTimer = null;
+    if (this.connected) return Promise.resolve();
+    if (this._connecting) return this._connecting;
+    /* 两个中转站同时连，谁先握手成功就用谁；以前是一个一个等，最坏要干等 40 秒 */
+    const p = new Promise((resolve, reject) => {
+      const socks = [];
+      const t0 = Date.now();
+      let done = false;
+
+      const finish = (ws) => {
+        if (done) return;
+        done = true;
+        clearTimeout(deadline);
+        if (this._closed) {                // 握手期间被退房了：直接丢，别留下活连接
+          try { ws.close(); } catch (e) {}
+          reject(new Error("连接已关闭"));
+          return;
+        }
+        this.ws = ws;
+        this.connected = true;
+        this._retryN = 0;
+        this.lastRx = Date.now();
+        /* 记一下这个站这次握手用了多久，下次进来按耗时排序 */
+        const used = ws.__url || this.brokers[0];
+        try { brokerNote(used, Date.now() - t0); } catch (e) {}
+        if (window.DIAG) DIAG.push("中转", String(used || "").replace(/^wss?:\/\//, "") + " 已连接");
+        socks.forEach((s) => { if (s !== ws) { try { s.close(); } catch (e) {} } });
+        this._afterConnect();
+        resolve();
+      };
+
+      const deadline = setTimeout(() => {
+        if (done) return;
+        done = true;
+        socks.forEach((s) => { try { s.close(); } catch (e) {} });
+        reject(new Error("连不上中转服务器"));
+      }, 24000);
+
+      this.brokers.forEach((url) => {
+        let ws;
+        try {
+          ws = new WebSocket(url, "mqtt");
+          ws.__url = url;            // 记住这条连接对应哪个站，后面记耗时/写日志才不会张冠李戴
+        } catch (e) {
+          return;
+        }
+        socks.push(ws);
+        ws.binaryType = "arraybuffer";
+        let settled = false;
+
+        const timer = setTimeout(() => {
+          if (settled) return;
+          settled = true;
+          try { ws.close(); } catch (e) {}
+        }, 20000);
+
+        ws.onopen = () => {
+          // CONNECT：MQTT 3.1.1 + 清除会话 + keepalive 60
+          // ClientId 前必须带 2 字节长度，否则服务器直接断开
+          const cid = new TextEncoder().encode(this.clientId);
+          ws.send(MqttWS.mk(1, 0, [0, 4, 77, 81, 84, 84, 4, 0x02, 0, 60, 0, cid.length, ...cid]));
+        };
+
+        ws.onmessage = (ev) => {
+          this.lastRx = Date.now();
+          this._scan(new Uint8Array(ev.data), (type) => {
+            if (type !== 2 || settled) return;
+            settled = true;
+            clearTimeout(timer);
+            finish(ws);
+          });
+        };
+
+        ws.onerror = () => {};
+
+        ws.onclose = () => {
+          clearTimeout(timer);
+          if (this._closed) return;         // 主动废弃的连接：不许再排重连
+          if (!done) return;                 // 还在等其他备选连上
+          if (this.ws !== ws) return;        // 备选连接被主动关掉
+          const wasConnected = this.connected;
+          this.connected = false;
+          clearInterval(this._keep);
+          clearInterval(this._wd);
+          if (wasConnected) {
+            if (window.DIAG) DIAG.push("中转", String(ws.__url || this.brokers[0] || "").replace(/^wss?:\/\//, "") + " 断开");
+            if (this.onLost) this.onLost();
+            this._scheduleRetry();
+          }
+        };
+      });
+    });
+    this._connecting = p;
+    p.then(() => { this._connecting = null; }, () => { this._connecting = null; });
+    return p;
+  }
+
+  _scan(u8, ackCb) {
+    let i = 0;
+    while (i < u8.length) {
+      const type = u8[i] >> 4;
+      let len = 0;
+      let mul = 1;
+      let j = i + 1;
+      while (true) {
+        const d = u8[j++];
+        len += (d & 127) * mul;
+        if (!(d & 128)) break;
+        mul *= 128;
+        if (j > u8.length) return;
+      }
+      const body = u8.slice(j, j + len);
+      if (ackCb) ackCb(type);
+      if (type === 3) {
+        const tl = (body[0] << 8) | body[1];
+        const topic = new TextDecoder().decode(body.slice(2, 2 + tl));
+        if (this._closed || !this.onMessage) return;   // 已废弃的连接收到迟到消息：直接丢
+        this.onMessage(topic, body.slice(2 + tl));
+      }
+      i = j + len;
+    }
+  }
+
+  _decode(payload) {
+    try { return JSON.parse(new TextDecoder().decode(payload)); } catch (e) { return null; }
+  }
+
+  _afterConnect() {
+    if (this._closed) return;
+    this._doSubscribe();
+    const pending = this.queue;
+    this.queue = [];
+    pending.forEach(([t, p, q]) => this.publish(t, p, q));
+    this.lastRx = Date.now();
+    clearInterval(this._keep);
+    this._keep = setIntervalNative(() => {
+      if (this.connected) {
+        try { this.ws.send(MqttWS.mk(12, 0, [])); } catch (e) {}
+      }
+    }, 20000);
+    /* 假死看门狗：换 WiFi/4G 后旧连接常常「看着是开的、其实早断了」，
+       浏览器不会马上报 close。以前 PING 30 秒一次、判死 55 秒，
+       切网之后要干等将近一分钟才开始重连；现在 20 秒一次 PING、
+       38 秒没有任何字节（正常时每 20 秒一次 PINGRESP，再加上房间里的 ping/state）
+       就主动掐掉重连。房间里有 6 秒一次的 ping，正常永远不会触到这条线。 */
+    clearInterval(this._wd);
+    this._wd = setIntervalNative(() => {
+      if (!this.connected) return;
+      if (Date.now() - (this.lastRx || 0) > 38000) {
+        try { this.ws.close(); } catch (e) {}
+        return;
+      }
+      if (this.ws && this.ws.readyState !== 1) {
+        try { this.ws.close(); } catch (e) {}
+      }
+    }, 8000);
+    if (this.onOnline) { try { this.onOnline(); } catch (e) {} }
+  }
+
+  /* 这条中转现在「真的活着」：已连接、socket 开着、最近 38 秒内收到过数据 */
+  alive() {
+    return !!(this.connected && this.ws && this.ws.readyState === 1 &&
+      Date.now() - (this.lastRx || 0) < 38000);
+  }
+
+  _doSubscribe() {
+    if (!this.connected || !this.topic) return;
+    const tb = new TextEncoder().encode(this.topic);
+    this.pid = (this.pid + 1) & 0xffff || 1;
+    this.ws.send(MqttWS.mk(8, 2, [(this.pid >> 8) & 255, this.pid & 255, 0, tb.length, ...tb, 0]));
+  }
+
+  subscribe(topic) {
+    this.topic = topic;
+    this._doSubscribe();
+  }
+
+  publish(topic, payload, qos) {
+    if (this._closed) return;              // 已退房：什么都不用再发了
+    const q = qos === 1 ? 1 : 0;
+    if (!this.connected) {
+      if (this.queue.length < 50) this.queue.push([topic, payload, q]);
+      return;
+    }
+    const tb = new TextEncoder().encode(topic);
+    const p = typeof payload === "string" ? new TextEncoder().encode(payload) : payload;
+    const body = [(tb.length >> 8) & 255, tb.length & 255, ...tb];
+    /* QoS1：PUBLISH 头里要多带 2 字节消息号，服务器会回 PUBACK；
+       信令用 QoS1，公共中转偶尔丢包也不会把 offer/ice 丢掉 */
+    if (q === 1) {
+      this._pid1 = ((this._pid1 || 0) + 1) & 0xffff || 1;
+      body.push((this._pid1 >> 8) & 255, this._pid1 & 255);
+    }
+    body.push(...p);
+    try { this.ws.send(MqttWS.mk(3, q === 1 ? 2 : 0, body)); } catch (e) {}
+  }
+
+  _scheduleRetry() {
+    if (this._closed) return;              // 已退房：不再安排了
+    clearTimeout(this._retryTimer);
+    this.idx = 0;
+    /* 退避重连：1.5s → 2.7s → 4.9s → 8.8s → 15.8s，最多 20 秒一次，加一点随机抖动，
+       避免多台设备同一秒同时重连把免费中转挤爆；连上后计数清零 */
+    this._retryN = Math.min((this._retryN || 0) + 1, 5);
+    const wait = Math.min(20000, 1500 * Math.pow(1.8, this._retryN - 1)) + Math.random() * 700;
+    this._retryTimer = setTimeout(() => {
+      if (this._closed) return;
+      this.connect().catch(() => this._scheduleRetry());
+    }, wait);
+  }
+}
+
+/* ===================== 配置 ===================== */
+/* 只留两个能用的公共中转。hivemq 实测 TLS 握手要 7.7 秒（国内基本被限速），
+   挂在列表里不但连不上，每条消息还要往它多推一份，正好撞公共站的速率限制，
+   表现就是「用着用着突然断一下」。 */
+/* 自己的信令中转：跑在班级网站那台电脑上，只走局域网直连（见下面的 LAN_HUB_*）。
+   以前还挂过一条 cloudflared 隧道（trycloudflare 域名）给「在外面也能一起听」用，1.33.0 起彻底去掉：
+   隧道每重启一次域名就变、失效后还要白等一次握手超时，实测经常连不上，不如不要。
+   公共站保留成最后的备胎 —— 实测 broker-cn 和 broker 解析到同一台境外机器（AWS 爱尔兰），
+   延迟 207~254ms、握手 1.5 秒，还带公共站限流，两人房间经常连不上。 */
+const PUBLIC_BROKERS = [
+  "wss://broker-cn.emqx.io:8084/mqtt",
+  "wss://broker.emqx.io:8084/mqtt",
+];
+const HUB_KEY = "duet_hub_v2";
+/* 老版本会自动把隧道地址写进本地存储（refreshHubFromLan 那套），升级后得清掉，
+   否则每次进房间都先拿一个已经不存在的域名去握手。 */
+const HUB_TUNNEL_RE = /trycloudflare\.com/i;
+function purgeOldTunnel() {
+  try {
+    const v = String(localStorage.getItem(HUB_KEY) || "");
+    if (v && HUB_TUNNEL_RE.test(v)) { localStorage.removeItem(HUB_KEY); return true; }
+  } catch (e) {}
+  return false;
+}
+purgeOldTunnel();
+/* 现在 hubUrl 只代表「用户手动指定的另一台中转」，默认空 —— 正常情况全走局域网那套。 */
+function hubUrl() {
+  try {
+    const v = String(localStorage.getItem(HUB_KEY) || "").trim();
+    if (/^wss?:\/\/\S+$/i.test(v) && !HUB_TUNNEL_RE.test(v)) return v;
+  } catch (e) {}
+  return "";
+}
+function setHubUrl(u) {
+  try {
+    const v = String(u || "").trim();
+    if (/^wss?:\/\/\S+$/i.test(v) && !HUB_TUNNEL_RE.test(v)) { localStorage.setItem(HUB_KEY, v); return true; }
+  } catch (e) {}
+  return false;
+}
+/* 同一个 Wi-Fi 下直接连这台电脑：延迟几毫秒，比绕隧道稳得多。
+   地址来源四层：① 设置里手填的；② 网页版当前所在局域网地址；③ 「本机服务器」那台机器
+   （更新检查连通过会自动记住）；④ 兜底默认。以前只有第④条——路由器一换网段，地址就得改代码重发版。 */
+const LAN_HUB_KEY = "duet_lan_v1";
+const LAN_HUB_DEFAULT = "ws://10.198.98.86:8080/mqtt";
+/* 用户可能填 192.168.1.5:8080 / http://… / 完整 ws 地址，统一成 ws://host:port/mqtt。
+   主机名只收 ASCII 的 IP 或名字：填中文/空格这种直接判为无效，不能悄悄变成一个连不上的地址。 */
+function normLanHub(v) {
+  let s = String(v || "").trim();
+  if (!s) return "";
+  if (!/^[a-z]+:\/\//i.test(s)) s = "ws://" + s;
+  s = s.replace(/^http:/i, "ws:").replace(/^https:/i, "wss:");
+  const m = /^(wss?):\/\/([^\/\s]+)/i.exec(s);
+  if (!m) return "";
+  const pm = /^([^:]+)(?::(\d+))?$/.exec(m[2]);
+  if (!pm) return "";
+  const host = pm[1], port = pm[2] || "";
+  if (!/^[A-Za-z0-9.\-]+$/.test(host)) return "";
+  if (/^\d+$/.test(host)) return "";              /* 纯数字但不是 IP */
+  if (host.split(".").some((x) => x === "")) return "";
+  if (port && !(Number(port) > 0 && Number(port) < 65536)) return "";
+  return m[1].toLowerCase() + "://" + host + (port ? ":" + port : "") + "/mqtt";
+}
+/* 从「本机更新服务器」推导中转地址：同一台机器，换网段时只要更新服务器记得住，中转也跟着对 */
+function lanHubFromKnown() {
+  try {
+    const bases = [APP.updLocal, APP.updBase];
+    for (let i = 0; i < bases.length; i++) {
+      const b = typeof normUpdBase === "function" ? normUpdBase(bases[i]) : "";
+      if (!b || /github|ghfast|gh-proxy/i.test(b)) continue;
+      const u = new URL(b);
+      return (u.protocol === "https:" ? "wss://" : "ws://") + u.host + "/mqtt";
+    }
+  } catch (e) {}
+  return "";
+}
+function lanHubManual() {
+  try { return normLanHub(localStorage.getItem(LAN_HUB_KEY) || ""); } catch (e) { return ""; }
+}
+/* 网页版直接开在局域网地址上（http://192.168.x.x:8080/duet/）时，当前页面的主机就是那台电脑。
+   APK 里是 capacitor://localhost、GitHub Pages 上是 github.io，都不算，只认局域网 IP。 */
+function lanHubFromPage() {
+  try {
+    if (!/^https?:$/.test(location.protocol)) return "";
+    const h = location.hostname;
+    if (!/^(\d{1,3}\.){3}\d{1,3}$/.test(h) && !/\.local$/i.test(h)) return "";
+    if (/^(127\.|0\.)/.test(h)) return "";
+    return (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/mqtt";
+  } catch (e) { return ""; }
+}
+function lanHubUrl() { return lanHubManual() || lanHubFromPage() || lanHubFromKnown() || LAN_HUB_DEFAULT; }
+function setLanHubUrl(u) {
+  try {
+    const v = normLanHub(u);
+    if (!v) { localStorage.removeItem(LAN_HUB_KEY); return true; }
+    localStorage.setItem(LAN_HUB_KEY, v);
+    return true;
+  } catch (e) { return false; }
+}
+/* 大厅也用同一套地址（本机优先、公共站兜底）。以前大厅只连公共站，
+   在家没外网时「在线房间」永远是空的 —— 明明同一个 Wi-Fi 里就有人开着房间。 */
+function brokerList() { return brokerRanked(); }
+/* 中转打分：记下每个站的握手耗时，下次进房间把最快的排前面。
+   心跳/播放状态这类只发一条的消息走第一条能用的，越快越不容易堆积。 */
+const BROKER_MS_KEY = "duet_broker_ms_v2";
+function brokerScores() {
+  try { const o = JSON.parse(localStorage.getItem(BROKER_MS_KEY) || "{}"); return o && typeof o === "object" ? o : {}; } catch (e) { return {}; }
+}
+function brokerNote(url, ms) {
+  if (!url || !(ms >= 0)) return;
+  try {
+    const o = brokerScores();
+    /* 取最近几次里较好的那个：偶发一次抖动不该把好站降级 */
+    o[url] = o[url] ? Math.round((o[url] * 0.4) + Number(ms) * 0.6) : Math.round(Number(ms));
+    localStorage.setItem(BROKER_MS_KEY, JSON.stringify(o));
+  } catch (e) {}
+}
+function brokerRanked() {
+  const s = brokerScores();
+  const pub = PUBLIC_BROKERS.slice().sort((a, b) => (s[a] || 99999) - (s[b] || 99999));
+  const hub = hubUrl();
+  /* 自己的站固定排第一：独享、不限流；局域网直连最快，排在最前；
+     公共站只当备胎。连接时几个站并行握手，谁先成功用谁。 */
+  const lan = typeof lanHubUrl === "function" ? lanHubUrl() : "";
+  const mine = [];
+  if (lan && lan !== hub) mine.push(lan);
+  if (hub) mine.push(hub);
+  return mine.concat(pub);
+}
+/* 首轮只带 3 组常用 STUN：候选少、收集快，正常网络秒连。
+   免费 TURN 经常排队/挂掉，放到「连续失败后」的重试里再启用，避免拖慢正常建连。 */
+const ICE_STUN = {
+  iceServers: [
+    { urls: ["stun:stun.miwifi.com:3478", "stun:stun.chat.bilibili.com:3478"] },
+    { urls: ["stun:stun.cloudflare.com:3478", "stun:stun.l.google.com:19302"] },
+    /* 原来还挂了 stun.qq.com 和 stun.aliyun.com，实测全是坏的：
+       qq 的 3478 端口 UDP 一直超时，aliyun 那个域名根本不存在（DNS 查不到）。
+       它们不会让打洞变好，只会让每次建连白等超时、把候选收集拖慢好几秒。 */
+  ],
+  iceCandidatePoolSize: 4,
+};
+const ICE_TURN = {
+  /* 这里原本挂的是 openrelay.metered.ca 的公共 TURN，实测已经彻底失效：
+     ① 域名在国内被 DNS 污染，解析成 192.0.2.1（RFC 保留的文档专用地址，不存在的主机）；
+     ② 就算换成能解析的 global.relay.metered.ca，那组公开账号（openrelayproject）
+        也早被官方废弃，实测拿不到任何一个 relay 中继候选。
+     挂着它不但没有兜底，还让每次建连多等 9 秒。现在只留 STUN；
+     P2P 真打不通时走「整首上传到自己的服务器让对方下载」，比中继实时音频更省流量、音质也不掉。 */
+  iceServers: ICE_STUN.iceServers.concat([]),
+  iceCandidatePoolSize: 4,
+};
+const TOPIC_PREFIX = "duetlisten/v1/";
+
+/* 内置头像（SVG data URI，离线可用，来源 DiceBear Adventurer） */
+const AVATARS = {
+  sunny: "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA3NjIgNzYyIiBmaWxsPSJub25lIiBzaGFwZS1yZW5kZXJpbmc9ImF1dG8iPjxtZXRhZGF0YSB4bWxuczpyZGY9Imh0dHA6Ly93d3cudzMub3JnLzE5OTkvMDIvMjItcmRmLXN5bnRheC1ucyMiIHhtbG5zOnhzaT0iaHR0cDovL3d3dy53My5vcmcvMjAwMS9YTUxTY2hlbWEtaW5zdGFuY2UiIHhtbG5zOmRjPSJodHRwOi8vcHVybC5vcmcvZGMvZWxlbWVudHMvMS4xLyIgeG1sbnM6ZGN0ZXJtcz0iaHR0cDovL3B1cmwub3JnL2RjL3Rlcm1zLyI+PHJkZjpSREY+PHJkZjpEZXNjcmlwdGlvbj48ZGM6dGl0bGU+QWR2ZW50dXJlcjwvZGM6dGl0bGU+PGRjOmNyZWF0b3I+TGlzYSBXaXNjaG9mc2t5PC9kYzpjcmVhdG9yPjxkYzpzb3VyY2UgeHNpOnR5cGU9ImRjdGVybXM6VVJJIj5odHRwczovL3d3dy5maWdtYS5jb20vY29tbXVuaXR5L2ZpbGUvMTE4NDU5NTE4NDEzNzg4MTc5NjwvZGM6c291cmNlPjxkY3Rlcm1zOmxpY2Vuc2UgeHNpOnR5cGU9ImRjdGVybXM6VVJJIj5odHRwczovL2NyZWF0aXZlY29tbW9ucy5vcmcvbGljZW5zZXMvYnkvNC4wLzwvZGN0ZXJtczpsaWNlbnNlPjxkYzpyaWdodHM+UmVtaXggb2Yg4oCeQWR2ZW50dXJlcuKAnSAoaHR0cHM6Ly93d3cuZmlnbWEuY29tL2NvbW11bml0eS9maWxlLzExODQ1OTUxODQxMzc4ODE3OTYpIGJ5IOKAnkxpc2EgV2lzY2hvZnNreeKAnSwgbGljZW5zZWQgdW5kZXIg4oCeQ0MgQlkgNC4w4oCdIChodHRwczovL2NyZWF0aXZlY29tbW9ucy5vcmcvbGljZW5zZXMvYnkvNC4wLyk8L2RjOnJpZ2h0cz48L3JkZjpEZXNjcmlwdGlvbj48L3JkZjpSREY+PC9tZXRhZGF0YT48bWFzayBpZD0idmlld2JveE1hc2siPjxyZWN0IHdpZHRoPSI3NjIiIGhlaWdodD0iNzYyIiByeD0iMCIgcnk9IjAiIHg9IjAiIHk9IjAiIGZpbGw9IiNmZmYiIC8+PC9tYXNrPjxnIG1hc2s9InVybCgjdmlld2JveE1hc2spIj48cmVjdCBmaWxsPSIjNWI4Y2ZmIiB3aWR0aD0iNzYyIiBoZWlnaHQ9Ijc2MiIgeD0iMCIgeT0iMCIgLz48cGF0aCBkPSJNMzk2IDE2NC44YTIyNC44IDIyNC44IDAgMCAxIDEwNC44IDQyLjRjNi4yIDQuOSAxMi41IDkuNCAxOCAxNWEyMjUuNCAyMjUuNCAwIDAgMSA3MS44IDE0OSA1OC41IDU4LjUgMCAwIDEgNTAuOSA0Mi4yIDcxIDcxIDAgMCAxLTI3LjYgNzYuNWMtMTEgNy43LTI0LjUgMTItMzggMTEuNy01IDAtMTAtMS42LTE1LTEuOC0xLjkgMi4yLTMuMyA0LjktNC44IDcuM0EyMjMuMyAyMjMuMyAwIDAgMSAzODkgNjA5LjhjLTExIC43LTIxLjkgMi0zMyAuN2EyMjMuNyAyMjMuNyAwIDAgMS0xNzguOC0zNDIuM0EyMjMuNCAyMjMuNCAwIDAgMSAzNTIgMTYzLjVjMTQuNi0xLjQgMjkuNC0uMyA0NCAxLjNaIiBmaWxsPSIjMDAwIi8+PHBhdGggZmlsbC1ydWxlPSJldmVub2RkIiBjbGlwLXJ1bGU9ImV2ZW5vZGQiIGQ9Ik00OTguOCAyMTMuMkEyMTYgMjE2IDAgMCAwIDM2MyAxNjljLTEzLS4yLTI2LjIgMS42LTM5IDRhMjE4IDIxOCAwIDAgMC0xMTMuNiAzNjUuNSAyMTguNSAyMTguNSAwIDAgMCAyNjAuNCA0MC4yYzM1LTE4LjggNjQuMi00Ny4zIDg0LjQtODEuNWwtMy0xLjZjLTIuOC0xLjQtNS43LTMtOC01LTIuMi0yLS4zLTUuOCAyLjctNC43IDEuNS43IDMgMS42IDQuNCAyLjRhNTUgNTUgMCAwIDAgNTkuNi0zLjYgNjQuNSA2NC41IDAgMCAwIDI1LTY5LjggNTMuMSA1My4xIDAgMCAwLTI0LTMxIDUyLjYgNTIuNiAwIDAgMC00Ny0yLjhjLTEuNi44LTMuNCAxLjUtNSAxLjMtMi41LS4yLTIuOC00LjItLjYtNS4yIDgtNCAxNi41LTUuNiAyNS40LTYuNGEyMTcgMjE3IDAgMCAwLTcyLTE0Ni40Yy00LjQtNC04LjctOC4xLTEzLjktMTEuM1ptMTA3LjYgMTk2LjJjMi0xLjIgMS4zLTUuMS0xLjQtNS0yIDAtNC4yLjgtNi4yIDEuNmwtMS40LjRhOTUuMSA5NS4xIDAgMCAwLTI1LjUgMTIuNGMtMi4yIDItMi4yIDQuNC4xIDYuMmE5MiA5MiAwIDAgMCA1LjIgMi44IDM2IDM2IDAgMCAxIDEzIDkuMmMtLjIgMS45LTIgMy40LTMuNCA0LjVsLS4yLjJjLTMuOSAzLTguOCA1LTEzLjYgNy0yLjUgMS00LjkgMi03LjEgMy4xLTEuNy44LTIuNiAyLjItMS42IDMuOSAxIDIgMy4yIDEuMSA1IC41bC42LS4yIDUuNC0yLjNjNS40LTIuMyAxMS00LjUgMTUuNC04IDIuNy0yLjEgNS4xLTUuMSA1LjQtOC43LS41LTMuNC0yLjctNS43LTUuMy03LjhhODMgODMgMCAwIDAtMTEuNi03LjJsLTEuMS0uNmM1LjQtMyAxMC44LTUuNiAxNi42LTcuN2w1LTEuN2E1MiA1MiAwIDAgMCA2LjctMi42WiIgZmlsbD0iI2YyZDNiMSIvPjxnIHRyYW5zZm9ybT0idHJhbnNsYXRlKC0xNjEgLTgzKSI+PHBhdGggZD0iTTU0Ny41IDQyNC44YTY1LjIgNjUuMiAwIDEgMSAxOC44IDEyOSA2NS4yIDY1LjIgMCAwIDEtMTguOC0xMjlaIiBmaWxsPSIjMDAwIi8+PHBhdGggZD0iTTU0OS4yIDQzMC4zYTU5LjYgNTkuNiAwIDEgMSAxNS4zIDExOC4zIDU5LjYgNTkuNiAwIDAgMS0xNS4zLTExOC4zWiIgZmlsbD0iI2ZmZiIvPjxwYXRoIGQ9Ik0zODEuMiA0NDcuMWE1NS4zIDU1LjMgMCAwIDEgNjAgNDUuNCA1NC45IDU0LjkgMCAwIDEtMTAzLjggMzMuMSA1NC4yIDU0LjIgMCAwIDEtNC43LTMyLjYgNTQuNSA1NC41IDAgMCAxIDQ4LjUtNDUuOVoiIGZpbGw9IiMwMDAiLz48cGF0aCBkPSJNMzc4LjIgNDUzLjNhNDkuNCA0OS40IDAgMSAxLTYgOTUuNUE0OS41IDQ5LjUgMCAwIDEgMzUyIDQ2N2M3LjEtNy4xIDE2LjMtMTEuOSAyNi4yLTEzLjdaIiBmaWxsPSIjZmZmIi8+PHBhdGggZD0iTTU1OC44IDQ1Ni43Yy0zLjkgNC02LjcgOC42LTYuNyAxNC4zYTIwLjcgMjAuNyAwIDAgMCAxMi41IDIwLjRjNiAyLjUgMTIuMyAxLjQgMTcuNy0yYTM2LjMgMzYuMyAwIDEgMS01Mi44LTMxIDM4LjUgMzguNSAwIDAgMSAyOS4zLTEuN1pNMzkyIDQ2Ny45YTM1IDM1IDAgMCAxIDIyLjcgNC4zYy0zIDMtNS40IDYuMy01LjUgMTAuOGExNC42IDE0LjYgMCAwIDAgMTEuOCAxNS41YzMuNC42IDYuMi0uNSA5LjQtMS40YTM0LjQgMzQuNCAwIDAgMS0xNC44IDMxLjUgMzMuMyAzMy4zIDAgMSAxLTIzLjYtNjAuN1oiIGZpbGw9IiMwMDAiLz48cGF0aCBkPSJNNTI3LjQgNDg5LjVjMi4zLTEgNC44LTEuMyA3IC4yIDMuNSAyLjMgMy41IDcuNS44IDEwLjVzLTcuOCAzLjItMTAuNC0uMWMtMi44LTMuNC0xLjMtOC43IDIuNi0xMC42Wk0zNzkuNCA0OTUuNmM0LjgtMS43IDkuNCAzLjUgNy4xIDgtMS42IDMuNi03IDQuMy05LjQgMS4zLTIuNi0zLTEuNS04IDIuMy05LjNaTTUzNi41IDUwNC43YzIuNS0uOCA1LjMtLjYgNy44LjEgNi4xIDIuNCA4IDExLjIgMy42IDE2LTQgNC44LTExLjggNS0xNS44IDAtNC40LTUuMy0yLjQtMTMuOSA0LjQtMTYuMVpNMzg2LjUgNTEyLjdjMy40LTEgNy4xLS42IDkuNiAyLjIgMy41IDMuNCAzLjQgOS42LS42IDEyLjYtNCAzLjUtMTAuNyAxLjgtMTMuMi0yLjgtMi42LTQuMy0uNi0xMC4zIDQuMi0xMloiIGZpbGw9IiNmZmYiLz48L2c+PGcgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoLTE2MSAtODMpIj48cGF0aCBkPSJNNTMxIDM1My45YzE3IDIgMzQgNy40IDQ4LjYgMTYuNWE1NyA1NyAwIDAgMSAxOC4zIDE2LjljLjkgMS4yIDEuMiAzLjUtLjIgNC4zLTEuMiAxLjItMi45LjUtNC4yIDBhMTQzIDE0MyAwIDAgMC01NC0xNWMtMTMuNC0uOS0yOC4yLTEtNDEgMy44LTMgMS01LjYgMy04LjUgMy44LTEuNC4zLTIuNS0xLTMtMi4yYTE4IDE4IDAgMCAxIC4zLTE0LjggMjMgMjMgMCAwIDEgMTMuMy0xMC43QTcyLjUgNzIuNSAwIDAgMSA1MzEgMzU0Wk00MTQgNDA4YzguMiAyLjQgMTQuNiAxMC45IDEzLjYgMTkuNS0xLjkuNi0zLjYgMS01LjYuN2ExMDggMTA4IDAgMCAwLTQyLjggNS45Yy0xNCA0LjctMjguNSAxMS42LTM5LjQgMjEuOC0xLjQgMS4zLTQuMyAzLTUuNi43LTEuNy0yLjMgMC00IDEuNC02YTEyOCAxMjggMCAwIDEgNDktMzljOC44LTMuNiAyMC02LjUgMjkuNC0zLjVaIiBmaWxsPSIjMDAwIi8+PC9nPjxnIHRyYW5zZm9ybT0idHJhbnNsYXRlKC0xNjEgLTgzKSI+PHBhdGggZD0iTTUzNSA1NjNhMzEuNCAzMS40IDAgMCAxIDIyLjcgMTcuMyA0OCA0OCAwIDAgMSAzLjUgMjMuNyA1MyA1MyAwIDAgMS0xNSAzMC4yIDY1LjcgNjUuNyAwIDAgMS0zMy4yIDE4LjkgMTQwLjUgMTQwLjUgMCAwIDEtNjIgLjMgODUuNCA4NS40IDAgMCAxLTM4LjYtMTkuOGMtNC41LTQuMi05LTkuMS0xMS0xNUEzMCAzMCAwIDAgMSA0MDMgNTk1YzMuMy02LjMgOS45LTEwLjUgMTctMTAuNyAxMi43LS43IDIzLjkgNC4yIDM2IDQuOCA3LjggMCAxNS45LTEuMSAyMy4yLTQgMTEuMy00LjggMjEuMy0xNC41IDMyLjgtMTkuMSA3LjQtMyAxNS4xLTQuNiAyMy0zWiIgZmlsbD0iIzAwMCIvPjxwYXRoIGQ9Ik01MzggNTY5LjljNyAyLjUgMTIuNyA3LjkgMTUuMSAxNS0zIDIuNS01LjggNS05IDcuMy0zLjYgMi42LTcuMiA0LjQtOS45IDgtMy4yIDQtNiA5LjktMTAuNCAxMi41LTMuNC0uNC02LjYtMi45LTkuOC00LTIuNC0uNy01LjQuNC03LjggMWExNjcuMyAxNjcuMyAwIDAgMS0zNy4yIDUuOSA0NiA0NiAwIDAgMC05LjYgMWMwIDEuMiAwIDIuNC4zIDMuNiAxLjkgMS41IDUgMS4zIDcuMyAxLjUgMTUuMy0uNiAzMC4zLTMuMiA0NS03LjMgMy43IDAgOS40IDUuMiAxMy45IDMuNSA1LjMtMi41IDktOSAxMi40LTEzLjYgMS45LTIuOCA0LjUtNCA3LjEtNS45IDMuNC0yLjIgNi41LTQuNyA5LjYtNy4zYTQ2IDQ2IDAgMCAxLS40IDE3Yy0yLjIgOS4zLTguMSAxNy45LTE1IDI0LjVhNjYuNSA2Ni41IDAgMCAxLTM3LjEgMTYuNiAxNDEgMTQxIDAgMCAxLTM2LjUuOCA4Ny4yIDg3LjIgMCAwIDEtNDguNC0xOS42Yy01LTQuNy05LjgtOC45LTExLjItMTYtMi4zLTguNi40LTIwLjcgMTAuMS0yMy41IDguMi0yIDE3LjguNSAyNiAyLjIgMTIgMi44IDI1IDIuNCAzNi43LTEuNyAxNC00LjkgMjUtMTcgMzguOC0yMS4zYTMwIDMwIDAgMCAxIDIwLS4yWiIgZmlsbD0iI2ZmZiIvPjwvZz48ZyB0cmFuc2Zvcm09InRyYW5zbGF0ZSgtMTYxIC04MykiPjwvZz48ZyB0cmFuc2Zvcm09InRyYW5zbGF0ZSgtMTYxIC04MykiPjwvZz48ZyB0cmFuc2Zvcm09InRyYW5zbGF0ZSgtMTYxIC04MykiPjxwYXRoIGQ9Ik01MTQgMjEzYzE5LjgtLjQgNDAuMi4yIDU5LjggMy40QzU5MCAyMTkuMyA2MDcgMjIzIDYyMiAyMzBjMTUuMiA3IDI4LjYgMTggMzguNiAzMS40YTI0IDI0IDAgMCAxIDQuNCAxMi4yIDEzNyAxMzcgMCAwIDEgNTQuNyAxOC43QTEyNyAxMjcgMCAwIDEgNzcyIDM1M2ExMjYgMTI2IDAgMCAxIDkgNDNjMCAyMi01LjcgNDQuMS0xNyA2My4yYTQgNCAwIDAgMS00IDJjLTMuNy0uMS03LjMtLjgtMTEtMS4yYTcxLjIgNzEuMiAwIDAgMS0yMC4yIDM2IDExNC41IDExNC41IDAgMCAxLTQ2LjcgMjhjLTIuMS42LTUuMyAxLjctNi42LS43LTItMyAuMy04IC43LTExLjNBMTczIDE3MyAwIDAgMCA2MzUgMzY3YTEyNS4yIDEyNS4yIDAgMCAwLTY4LTQwYy0xLjgtLjUtMy45LS43LTQtMy0uMi01LjktMy0xMC43LTcuNi0xNC4zLTctNS4yLTE1LjktNy42LTI0LjQtNS42LTE3IDMuNC0zMyAxMy42LTQ1LjkgMjVhMTcwIDE3MCAwIDAgMC0zNy43IDUyLjNjLTExLjMgMjIuNC0yMC44IDQ2LTMxLjEgNjguOEEzMjEuMiAzMjEuMiAwIDAgMSAzODMgNTA5Yy0xMSAxNS0yMy44IDI5LTM4LjUgNDAuNWExNzAuOCAxNzAuOCAwIDAgMS00MyAyNC4yQTExMCAxMTAgMCAwIDEgMjcxIDU4MWMtMi41LjEtNC42LTIuNS02LjItNC4xIDIuMy01IDYuOC01LjIgMTAuNy04LjUgNi4xLTUgMTAuMi0xMyAxMi0yMC42IDIuMi05LjYgMi45LTE5IDMuMy0yOC44LjMtMTMtMi42LTI0LjYtNC44LTM3LjItMi41LTE0LjUtNC44LTI5LTYuMi00My44LTEuOC0xNi4xLS40LTMzIDIuNS00OSA0LjMtMjQgMTMuNi00NiAyNS41LTY3LjJhMTczLjUgMTczLjUgMCAwIDEgMzUuNC00Mi41YzMyLTI4LjMgNzAuNi00OC44IDExMi01OSAxOS40LTQuOCAzOC44LTYuNSA1OC44LTcuNFpNNzE5IDU3NmMyLjktLjUgNiAxLjcgOSAyIDIuOC42IDYgLjMgOC44IDEuMSAxLjYgMSAxLjIgMy4yIDEuNCA0LjktLjEgNS44LS4zIDExLjMgMSAxNyAuNSAyLjkgMS43IDYgMS41IDguOC0uMSAyLjMtMyAyLjctNC43IDIuMy04LTEuMi0xNi01LjMtMjMuMi04LjktMi43LTEuNC03LTQuNy02LTguMiAyLjEtNCA1LjktNyA3LjktMTEuMyAxLjQtMi40IDIuMi01LjkgNC40LTcuN1oiIGZpbGw9IiMwMDAiLz48cGF0aCBkPSJNNTQ1LjkgMjE5LjNjMTAuNC45IDIwLjggMS43IDMxIDMuNyAxNSAzIDMwLjkgNi43IDQ0LjYgMTMuNWE5OC41IDk4LjUgMCAwIDEgMzMuOCAyNy4yYzIgMi44IDQuMSA1LjcgMy44IDkuMy4xIDIuMS0uOCA0LjMgMS4yIDUuNyAyIC44IDQuNC44IDYuNSAxLjEgMTkuOSAyLjggMzkuMiAxMC4yIDU1LjggMjEuNWExMTkuOSAxMTkuOSAwIDAgMSA0Ni43IDYxLjRjMTAuMSAzMC43IDYuMyA2NS0xMCA5Mi45LTMtLjUtNi4yLS44LTkuMy0xLS42LTEuMy0xLTQtMy0zLjktMi4xLS4zLTMuMiAxLjYtMy4zIDMuNS0uNiAxMS4yLTYgMjEuOS0xMyAzMC42YTEwNS42IDEwNS42IDAgMCAxLTQ5LjQgMzMuMmM1LjctMjYuMyA0LjktNTMuNy0xLjktNzkuOGExNzMgMTczIDAgMCAwLTU1LTg5LjYgMTI3LjkgMTI3LjkgMCAwIDAtNTUuOC0yNy43Yy0yLTguMi02LjUtMTQuNS0xNC0xOC42YTM4LjggMzguOCAwIDAgMC0zMS4xLTIuNiAxMTQuMyAxMTQuMyAwIDAgMC00Mi42IDI1LjIgMTQ4LjUgMTQ4LjUgMCAwIDAtMjguNyAzNS4zQzQ0MSAzNzkgNDMxLjggNDAwIDQyMyA0MjBjLTExLjQgMjYuNC0yMiA1MS43LTM4IDc1LjgtMTYuNyAyNS0zOC42IDQ4LjUtNjUuMyA2Mi44LTEyLjggNi45LTI2LjkgMTMtNDEuMiAxNS40YTQ4LjcgNDguNyAwIDAgMCAxNi41LTMzYzItMTQgMi44LTI5LjEuMi00My4yLTIuMi0xMi4yLTQuNS0yNC41LTYuNC0zNi44LTEuOC0xMy4yLTMuOC0yNS43LTMuNi0zOSAwLTExLjIgMS4zLTIyLjIgMy40LTMzLjIgNC4yLTIyLjUgMTMtNDMuMyAyNC02My4yYTE3Mi41IDE3Mi41IDAgMCAxIDQwLjQtNDYuN0EyNTMuMSAyNTMuMSAwIDAgMSA0OTYgMjIwYzE2LjQtMS43IDMzLjQtMS40IDQ5LjktLjhaTTcyMS45IDU4Mi41YzMuNS42IDcgMS41IDEwLjYgMS44LS41IDcuMy41IDE0LjQgMS42IDIxLjVhOTggOTggMCAwIDEtMjEuNC05LjggNzIgNzIgMCAwIDAgOS4yLTEzLjVaIiBmaWxsPSIjNTYyMzA2Ii8+PC9nPjxnIHRyYW5zZm9ybT0idHJhbnNsYXRlKC0xNjEgLTgzKSI+PC9nPjwvZz48L3N2Zz4=",
+  mint: "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA3NjIgNzYyIiBmaWxsPSJub25lIiBzaGFwZS1yZW5kZXJpbmc9ImF1dG8iPjxtZXRhZGF0YSB4bWxuczpyZGY9Imh0dHA6Ly93d3cudzMub3JnLzE5OTkvMDIvMjItcmRmLXN5bnRheC1ucyMiIHhtbG5zOnhzaT0iaHR0cDovL3d3dy53My5vcmcvMjAwMS9YTUxTY2hlbWEtaW5zdGFuY2UiIHhtbG5zOmRjPSJodHRwOi8vcHVybC5vcmcvZGMvZWxlbWVudHMvMS4xLyIgeG1sbnM6ZGN0ZXJtcz0iaHR0cDovL3B1cmwub3JnL2RjL3Rlcm1zLyI+PHJkZjpSREY+PHJkZjpEZXNjcmlwdGlvbj48ZGM6dGl0bGU+QWR2ZW50dXJlcjwvZGM6dGl0bGU+PGRjOmNyZWF0b3I+TGlzYSBXaXNjaG9mc2t5PC9kYzpjcmVhdG9yPjxkYzpzb3VyY2UgeHNpOnR5cGU9ImRjdGVybXM6VVJJIj5odHRwczovL3d3dy5maWdtYS5jb20vY29tbXVuaXR5L2ZpbGUvMTE4NDU5NTE4NDEzNzg4MTc5NjwvZGM6c291cmNlPjxkY3Rlcm1zOmxpY2Vuc2UgeHNpOnR5cGU9ImRjdGVybXM6VVJJIj5odHRwczovL2NyZWF0aXZlY29tbW9ucy5vcmcvbGljZW5zZXMvYnkvNC4wLzwvZGN0ZXJtczpsaWNlbnNlPjxkYzpyaWdodHM+UmVtaXggb2Yg4oCeQWR2ZW50dXJlcuKAnSAoaHR0cHM6Ly93d3cuZmlnbWEuY29tL2NvbW11bml0eS9maWxlLzExODQ1OTUxODQxMzc4ODE3OTYpIGJ5IOKAnkxpc2EgV2lzY2hvZnNreeKAnSwgbGljZW5zZWQgdW5kZXIg4oCeQ0MgQlkgNC4w4oCdIChodHRwczovL2NyZWF0aXZlY29tbW9ucy5vcmcvbGljZW5zZXMvYnkvNC4wLyk8L2RjOnJpZ2h0cz48L3JkZjpEZXNjcmlwdGlvbj48L3JkZjpSREY+PC9tZXRhZGF0YT48bWFzayBpZD0idmlld2JveE1hc2siPjxyZWN0IHdpZHRoPSI3NjIiIGhlaWdodD0iNzYyIiByeD0iMCIgcnk9IjAiIHg9IjAiIHk9IjAiIGZpbGw9IiNmZmYiIC8+PC9tYXNrPjxnIG1hc2s9InVybCgjdmlld2JveE1hc2spIj48cmVjdCBmaWxsPSIjZmZiNDNjIiB3aWR0aD0iNzYyIiBoZWlnaHQ9Ijc2MiIgeD0iMCIgeT0iMCIgLz48cGF0aCBkPSJNMzk2IDE2NC44YTIyNC44IDIyNC44IDAgMCAxIDEwNC44IDQyLjRjNi4yIDQuOSAxMi41IDkuNCAxOCAxNWEyMjUuNCAyMjUuNCAwIDAgMSA3MS44IDE0OSA1OC41IDU4LjUgMCAwIDEgNTAuOSA0Mi4yIDcxIDcxIDAgMCAxLTI3LjYgNzYuNWMtMTEgNy43LTI0LjUgMTItMzggMTEuNy01IDAtMTAtMS42LTE1LTEuOC0xLjkgMi4yLTMuMyA0LjktNC44IDcuM0EyMjMuMyAyMjMuMyAwIDAgMSAzODkgNjA5LjhjLTExIC43LTIxLjkgMi0zMyAuN2EyMjMuNyAyMjMuNyAwIDAgMS0xNzguOC0zNDIuM0EyMjMuNCAyMjMuNCAwIDAgMSAzNTIgMTYzLjVjMTQuNi0xLjQgMjkuNC0uMyA0NCAxLjNaIiBmaWxsPSIjMDAwIi8+PHBhdGggZmlsbC1ydWxlPSJldmVub2RkIiBjbGlwLXJ1bGU9ImV2ZW5vZGQiIGQ9Ik00OTguOCAyMTMuMkEyMTYgMjE2IDAgMCAwIDM2MyAxNjljLTEzLS4yLTI2LjIgMS42LTM5IDRhMjE4IDIxOCAwIDAgMC0xMTMuNiAzNjUuNSAyMTguNSAyMTguNSAwIDAgMCAyNjAuNCA0MC4yYzM1LTE4LjggNjQuMi00Ny4zIDg0LjQtODEuNWwtMy0xLjZjLTIuOC0xLjQtNS43LTMtOC01LTIuMi0yLS4zLTUuOCAyLjctNC43IDEuNS43IDMgMS42IDQuNCAyLjRhNTUgNTUgMCAwIDAgNTkuNi0zLjYgNjQuNSA2NC41IDAgMCAwIDI1LTY5LjggNTMuMSA1My4xIDAgMCAwLTI0LTMxIDUyLjYgNTIuNiAwIDAgMC00Ny0yLjhjLTEuNi44LTMuNCAxLjUtNSAxLjMtMi41LS4yLTIuOC00LjItLjYtNS4yIDgtNCAxNi41LTUuNiAyNS40LTYuNGEyMTcgMjE3IDAgMCAwLTcyLTE0Ni40Yy00LjQtNC04LjctOC4xLTEzLjktMTEuM1ptMTA3LjYgMTk2LjJjMi0xLjIgMS4zLTUuMS0xLjQtNS0yIDAtNC4yLjgtNi4yIDEuNmwtMS40LjRhOTUuMSA5NS4xIDAgMCAwLTI1LjUgMTIuNGMtMi4yIDItMi4yIDQuNC4xIDYuMmE5MiA5MiAwIDAgMCA1LjIgMi44IDM2IDM2IDAgMCAxIDEzIDkuMmMtLjIgMS45LTIgMy40LTMuNCA0LjVsLS4yLjJjLTMuOSAzLTguOCA1LTEzLjYgNy0yLjUgMS00LjkgMi03LjEgMy4xLTEuNy44LTIuNiAyLjItMS42IDMuOSAxIDIgMy4yIDEuMSA1IC41bC42LS4yIDUuNC0yLjNjNS40LTIuMyAxMS00LjUgMTUuNC04IDIuNy0yLjEgNS4xLTUuMSA1LjQtOC43LS41LTMuNC0yLjctNS43LTUuMy03LjhhODMgODMgMCAwIDAtMTEuNi03LjJsLTEuMS0uNmM1LjQtMyAxMC44LTUuNiAxNi42LTcuN2w1LTEuN2E1MiA1MiAwIDAgMCA2LjctMi42WiIgZmlsbD0iI2VjYWQ4MCIvPjxnIHRyYW5zZm9ybT0idHJhbnNsYXRlKC0xNjEgLTgzKSI+PHBhdGggZD0iTTM4MC4yIDQ0Ny4yYTU1LjIgNTUuMiAwIDAgMSA2MSA0NS41IDU1IDU1IDAgMSAxLTYxLTQ1LjVaIiBmaWxsPSIjMDAwIi8+PHBhdGggZD0iTTM3OC4yIDQ1My4zYTQ5LjQgNDkuNCAwIDAgMSA1NyA1OC4yIDQ5LjMgNDkuMyAwIDEgMS01Ny01OC4yWiIgZmlsbD0iI2ZmZiIvPjxwYXRoIGQ9Ik01OTAgNDc1YzEzLS43IDI3LTEuNCAzOS44IDEuNCAyLjIuNiAzIDEuMyAyLjMgMy43LTIgMS43LTYgMy4zLTYuOCA2IDAgNiA5IDYgOS43IDEwLjktLjMgMy0yLjQgMy4zLTUgMy4xLTcuNi0uNi0xNS4zLTEuMi0yMy0xLjQtMTYgMC0zMi0uMi00OCAuOS03LjYuNy0xNS4yLjYtMjIuOCAxLjItMTEgMS0yMi4xIDEuMy0zMy4xIDMuMy0yLjcuNS01LjUgMS4xLTguMiAxLTItMS4yLTMuMS01LjUtLjYtNi44IDUuMy0zIDExLjMtNSAxNy4yLTYuOCAxNS01IDMwLjctOC4zIDQ2LjItMTEuNyAxMC43LTIuNCAyMS41LTMuNyAzMi4zLTQuOVpNNDA1LjQgNDc5LjdhMjAuMiAyMC4yIDAgMSAxIDQuNSAzOS41IDIwLjEgMjAuMSAwIDAgMS00LjUtMzkuNVoiIGZpbGw9IiMwMDAiLz48L2c+PGcgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoLTE2MSAtODMpIj48cGF0aCBkPSJNNDU2IDM4MC40YzIuMy0uMSAyLjkgMS43IDIuNyAzLjYtLjUgNC43LS44IDkuOC0yLjQgMTQuMi0xLjMuNC0yLjYuNi00IC45LTEuMS00LjggMC0xMC4zLjctMTUuMS40LTEuNy44LTMuOSAzLTMuNlpNNDc2LjggMzg2LjZjMCAzLjMtLjQgNi40LS43IDkuNiA0MS43LjUgODMuMy40IDEyNSAuOCAyLjIgMCA0IC44IDYgMS42LS43IDEuNS0uMyAzLjgtMi4zIDQtOCAxLjQtMTYuNi42LTI0LjggMS0xNy4zLjYtMzQuNyAxLTUyIDEuNS0xNyAuMi0zNCAxLjItNTEgMS40LTMuNC40LTYuMS0yLjctNy4zLTUuNSAwLTQuNCAxLTkuMSAyLTEzLjUgMS40LTIuNCAzLTEuNiA1LS45Wk00MzkuOCAzOTIuMmMwIDQuOSAwIDEwLjgtMi4yIDE1LjItMy4zIDEuNS03LjIgMS44LTEwLjYgMi41bC03NyAxNGMtNC4yLjgtOC43IDIuMi0xMyAyLjEtMi42LS41LTMuMy0zLjctLjktNSAzLjItMS40IDctMS43IDEwLjQtMi42bDg3LjItMjAuMyAxLjMtNS43YzEuNi0uMiAzLjItLjIgNC44LS4yWiIgZmlsbD0iIzAwMCIvPjwvZz48ZyB0cmFuc2Zvcm09InRyYW5zbGF0ZSgtMTYxIC04MykiPjxwYXRoIGQ9Ik01MTkgNTcyLjdjMTIuMy4yIDI0LjUgMiAzNiA2LjVhOTIuNiA5Mi42IDAgMCAxIDQzLjggMzVjMS4yIDEuNS44IDMuNSAxIDUuNC03LjMuNS0xNC41IDAtMjEuNy43LjEgNy40IDAgMTQuNC0zLjggMjEtMi4xIDMuOC01LjYgNy4yLTEwLjMgNy4yLTQuNSAwLTguMi0zLjUtMTAuNC03LjFhNDQuMiA0NC4yIDAgMCAxLTQuNC0yMWMtMjUuNCAwLTUwLjguMi03Ni4yLjQtNy40LS4zLTE0LjYuNi0yMiAuNC03LjUtLjItMTQuMi44LTIxLjUtLjggMC0xLjYtLjUtNCAuNi01LjNhMTIzLjMgMTIzLjMgMCAwIDEgODguOS00Mi40WiIgZmlsbD0iIzAwMCIvPjxwYXRoIGQ9Ik01MDkgNTc5LjVjNy0uNiAxNC0uNSAyMSAwYTg5IDg5IDAgMCAxIDQ4LjcgMjAuOGMtMTEuMy40LTIyLjUuNi0zMy43LjYtMzEgMS4xLTYyIC44LTkzIDEuOCA2LjItNC4yIDEyLjItOC40IDE4LjktMTEuNyAxMS45LTYgMjQuOC0xMCAzOC0xMS41WiIgZmlsbD0iIzhGMkU0NSIvPjxwYXRoIGQ9Ik01NjkgNjA2LjRjNS4yIDAgMTAuNi0uNiAxNS43IDAgMi40IDIgNC4zIDQuOCA2LjMgNy4xLTUuOS42LTExLjkgMC0xNy43LjgtMS4yIDcuMS0uMyAxNi42LTMuNiAyMy40LTEuMiAyLjctMy4zIDQtNS43IDUuNi0yLjMtMS42LTQuNS0zLTUuNy01LjYtMy40LTYuOC0zLjMtMTUuNy00LTIzLjItNS44LS41LTExLjUgMC0xNy4zLS4xLTMyLjguMi02NS42LjItOTguNC41IDIuMi0yIDQuNi01LjYgNy41LTYuMiAxOC0uOCAzNi0uMyA1NC0xLjEgMTEtLjUgMjItLjEgMzMtLjYgMTItLjMgMjQtLjEgMzYtLjZaIiBmaWxsPSIjNkZBOTQyIi8+PC9nPjxnIHRyYW5zZm9ybT0idHJhbnNsYXRlKC0xNjEgLTgzKSI+PC9nPjxnIHRyYW5zZm9ybT0idHJhbnNsYXRlKC0xNjEgLTgzKSI+PC9nPjxnIHRyYW5zZm9ybT0idHJhbnNsYXRlKC0xNjEgLTgzKSI+PGcgZmlsbD0iIzAwMCI+PHBhdGggZD0iTTU1OCAyNDhjMzcuNyA1IDc0IDE5LjkgMTA0LjQgNDIuNyA0IDMuMyA4LjMgNi4yIDEyLjIgOS43QTIyMy42IDIyMy42IDAgMCAxIDc0OS43IDQzOGMxIDYuNyAyIDEzLjMgMS41IDIwLjItNC4xIDIuOS04LjIgMS42LTEzIDIuNS01LjguNy0xMC44IDMuMS0xNi4yIDUtMi44LjEtMi43LTItMy42LTQgNy41LTUuMyAxOC4yLTcgMjcuMy03LjhhMjE3LjggMjE3LjggMCAwIDAtNzMuMS0xNDcuNGMtNi02LjEtMTMtMTAuMi0xOS43LTE1LjQtMzIuNy0yMy03Mi0zNi41LTExMS45LTM4LjktMTIuOC0uMi0yNi4xLS42LTM4LjggMS4yYTIxOC4zIDIxOC4zIDAgMCAwLTE0MyA3OC42bC00LTEuNmMuNi0xLjkuNy0zLjYgMi01LjJBMjIzLjYgMjIzLjYgMCAwIDEgNTA0IDI0Ny4zbDEyLjUtMWMxNC0xIDI3LjcgMCA0MS41IDEuN1oiLz48cGF0aCBvcGFjaXR5PSIuMSIgZD0iTTU0MSAyNTIuMmM0MCAyLjQgNzkuMiAxNiAxMTIgMzkgNi42IDUgMTMuNyA5LjIgMTkuNSAxNS4zQTIxNy44IDIxNy44IDAgMCAxIDc0NS43IDQ1NGMtOSAuOS0xOS44IDIuNS0yNy4zIDcuOS0zIDIuMi02LjIgNC41LTkuOCA1LjgtMS41LjctMy4zLTEuMi0zLjItMi43LjMtMy41IDEuNS02LjkgMi0xMC40IDIuMi0xMy45LjYtMjguNC00LjYtNDEuNC01LjUuNC0xMC43LjctMTYtMS05LjgtMi45LTE3LjUtOS4yLTI0LjQtMTYuNS04LjUtOS0xNS41LTE5LjgtMjEuMi0zMC44LTkuNy0xOC43LTE2LjQtMzktMjAuOC01OS42YTE4MCAxODAgMCAwIDEtMzUgMTIuNGMtMzggMTAuMS03Ni4zIDE1LjUtMTE1LjQgMTguOC0xNSAxLTMwIDItNDUgMi0xMy43IDAtMjcuNC0uMS00MS0xLjctOC41LS42LTE2LjUtMi45LTI0LjgtNC43YTIxNy45IDIxNy45IDAgMCAxIDE0My03OC42YzEyLjctMS44IDI2LTEuNCAzOC44LTEuMloiLz48L2c+PC9nPjxnIHRyYW5zZm9ybT0idHJhbnNsYXRlKC0xNjEgLTgzKSI+PC9nPjwvZz48L3N2Zz4=",
+  berry: "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA3NjIgNzYyIiBmaWxsPSJub25lIiBzaGFwZS1yZW5kZXJpbmc9ImF1dG8iPjxtZXRhZGF0YSB4bWxuczpyZGY9Imh0dHA6Ly93d3cudzMub3JnLzE5OTkvMDIvMjItcmRmLXN5bnRheC1ucyMiIHhtbG5zOnhzaT0iaHR0cDovL3d3dy53My5vcmcvMjAwMS9YTUxTY2hlbWEtaW5zdGFuY2UiIHhtbG5zOmRjPSJodHRwOi8vcHVybC5vcmcvZGMvZWxlbWVudHMvMS4xLyIgeG1sbnM6ZGN0ZXJtcz0iaHR0cDovL3B1cmwub3JnL2RjL3Rlcm1zLyI+PHJkZjpSREY+PHJkZjpEZXNjcmlwdGlvbj48ZGM6dGl0bGU+QWR2ZW50dXJlcjwvZGM6dGl0bGU+PGRjOmNyZWF0b3I+TGlzYSBXaXNjaG9mc2t5PC9kYzpjcmVhdG9yPjxkYzpzb3VyY2UgeHNpOnR5cGU9ImRjdGVybXM6VVJJIj5odHRwczovL3d3dy5maWdtYS5jb20vY29tbXVuaXR5L2ZpbGUvMTE4NDU5NTE4NDEzNzg4MTc5NjwvZGM6c291cmNlPjxkY3Rlcm1zOmxpY2Vuc2UgeHNpOnR5cGU9ImRjdGVybXM6VVJJIj5odHRwczovL2NyZWF0aXZlY29tbW9ucy5vcmcvbGljZW5zZXMvYnkvNC4wLzwvZGN0ZXJtczpsaWNlbnNlPjxkYzpyaWdodHM+UmVtaXggb2Yg4oCeQWR2ZW50dXJlcuKAnSAoaHR0cHM6Ly93d3cuZmlnbWEuY29tL2NvbW11bml0eS9maWxlLzExODQ1OTUxODQxMzc4ODE3OTYpIGJ5IOKAnkxpc2EgV2lzY2hvZnNreeKAnSwgbGljZW5zZWQgdW5kZXIg4oCeQ0MgQlkgNC4w4oCdIChodHRwczovL2NyZWF0aXZlY29tbW9ucy5vcmcvbGljZW5zZXMvYnkvNC4wLyk8L2RjOnJpZ2h0cz48L3JkZjpEZXNjcmlwdGlvbj48L3JkZjpSREY+PC9tZXRhZGF0YT48bWFzayBpZD0idmlld2JveE1hc2siPjxyZWN0IHdpZHRoPSI3NjIiIGhlaWdodD0iNzYyIiByeD0iMCIgcnk9IjAiIHg9IjAiIHk9IjAiIGZpbGw9IiNmZmYiIC8+PC9tYXNrPjxnIG1hc2s9InVybCgjdmlld2JveE1hc2spIj48cmVjdCBmaWxsPSIjNWI4Y2ZmIiB3aWR0aD0iNzYyIiBoZWlnaHQ9Ijc2MiIgeD0iMCIgeT0iMCIgLz48cGF0aCBkPSJNMzk2IDE2NC44YTIyNC44IDIyNC44IDAgMCAxIDEwNC44IDQyLjRjNi4yIDQuOSAxMi41IDkuNCAxOCAxNWEyMjUuNCAyMjUuNCAwIDAgMSA3MS44IDE0OSA1OC41IDU4LjUgMCAwIDEgNTAuOSA0Mi4yIDcxIDcxIDAgMCAxLTI3LjYgNzYuNWMtMTEgNy43LTI0LjUgMTItMzggMTEuNy01IDAtMTAtMS42LTE1LTEuOC0xLjkgMi4yLTMuMyA0LjktNC44IDcuM0EyMjMuMyAyMjMuMyAwIDAgMSAzODkgNjA5LjhjLTExIC43LTIxLjkgMi0zMyAuN2EyMjMuNyAyMjMuNyAwIDAgMS0xNzguOC0zNDIuM0EyMjMuNCAyMjMuNCAwIDAgMSAzNTIgMTYzLjVjMTQuNi0xLjQgMjkuNC0uMyA0NCAxLjNaIiBmaWxsPSIjMDAwIi8+PHBhdGggZmlsbC1ydWxlPSJldmVub2RkIiBjbGlwLXJ1bGU9ImV2ZW5vZGQiIGQ9Ik00OTguOCAyMTMuMkEyMTYgMjE2IDAgMCAwIDM2MyAxNjljLTEzLS4yLTI2LjIgMS42LTM5IDRhMjE4IDIxOCAwIDAgMC0xMTMuNiAzNjUuNSAyMTguNSAyMTguNSAwIDAgMCAyNjAuNCA0MC4yYzM1LTE4LjggNjQuMi00Ny4zIDg0LjQtODEuNWwtMy0xLjZjLTIuOC0xLjQtNS43LTMtOC01LTIuMi0yLS4zLTUuOCAyLjctNC43IDEuNS43IDMgMS42IDQuNCAyLjRhNTUgNTUgMCAwIDAgNTkuNi0zLjYgNjQuNSA2NC41IDAgMCAwIDI1LTY5LjggNTMuMSA1My4xIDAgMCAwLTI0LTMxIDUyLjYgNTIuNiAwIDAgMC00Ny0yLjhjLTEuNi44LTMuNCAxLjUtNSAxLjMtMi41LS4yLTIuOC00LjItLjYtNS4yIDgtNCAxNi41LTUuNiAyNS40LTYuNGEyMTcgMjE3IDAgMCAwLTcyLTE0Ni40Yy00LjQtNC04LjctOC4xLTEzLjktMTEuM1ptMTA3LjYgMTk2LjJjMi0xLjIgMS4zLTUuMS0xLjQtNS0yIDAtNC4yLjgtNi4yIDEuNmwtMS40LjRhOTUuMSA5NS4xIDAgMCAwLTI1LjUgMTIuNGMtMi4yIDItMi4yIDQuNC4xIDYuMmE5MiA5MiAwIDAgMCA1LjIgMi44IDM2IDM2IDAgMCAxIDEzIDkuMmMtLjIgMS45LTIgMy40LTMuNCA0LjVsLS4yLjJjLTMuOSAzLTguOCA1LTEzLjYgNy0yLjUgMS00LjkgMi03LjEgMy4xLTEuNy44LTIuNiAyLjItMS42IDMuOSAxIDIgMy4yIDEuMSA1IC41bC42LS4yIDUuNC0yLjNjNS40LTIuMyAxMS00LjUgMTUuNC04IDIuNy0yLjEgNS4xLTUuMSA1LjQtOC43LS41LTMuNC0yLjctNS43LTUuMy03LjhhODMgODMgMCAwIDAtMTEuNi03LjJsLTEuMS0uNmM1LjQtMyAxMC44LTUuNiAxNi42LTcuN2w1LTEuN2E1MiA1MiAwIDAgMCA2LjctMi42WiIgZmlsbD0iIzllNTYyMiIvPjxnIHRyYW5zZm9ybT0idHJhbnNsYXRlKC0xNjEgLTgzKSI+PHBhdGggZD0iTTU1MC4zIDQyNC40YTY1LjcgNjUuNyAwIDAgMSA2OC4yIDQzLjNBNjUgNjUgMCAwIDEgNTk4IDU0MGE2NS40IDY1LjQgMCAxIDEtNDcuNy0xMTUuNloiIGZpbGw9IiMwMDAiLz48cGF0aCBkPSJNNTQ5LjMgNDMwLjNhNTkuNiA1OS42IDAgMSAxIDE1LjEgMTE4LjMgNTkuNiA1OS42IDAgMCAxLTE1LjEtMTE4LjNaIiBmaWxsPSIjZmZmIi8+PHBhdGggZD0iTTM4MS4yIDQ0N0E1NS4zIDU1LjMgMCAwIDEgNDQxIDQ5MmE1NSA1NSAwIDEgMS01OS44LTQ0LjhaIiBmaWxsPSIjMDAwIi8+PHBhdGggZD0iTTM3OC4yIDQ1My4zYTQ5LjEgNDkuMSAwIDAgMSA1Ny4yIDU3LjQgNDkuNCA0OS40IDAgMSAxLTU3LjEtNTcuNFoiIGZpbGw9IiNmZmYiLz48cGF0aCBkPSJNNTI3LjIgNDY2LjJhMjMuOCAyMy44IDAgMSAxIDUuNyA0Ny4xIDIzLjggMjMuOCAwIDAgMS01LjYtNDcuMVpNMzU4LjUgNDgwLjlhMjEuOCAyMS44IDAgMCAxIDI4IDE2LjVBMjEuNyAyMS43IDAgMCAxIDM2OSA1MjNhMjEuOSAyMS45IDAgMCAxLTI0LjYtMTQuMiAyMi4zIDIyLjMgMCAwIDEgMTQuMS0yOFoiIGZpbGw9IiMwMDAiLz48L2c+PGcgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoLTE2MSAtODMpIj48cGF0aCBkPSJNNjA3IDM5Ny42YzEuNS0uNCAzLjIuNiA0LjcgMSAwIDEuMi0uMSAyLjQtLjQgMy42LTEuNiAxLjUtMy42IDIuNi01LjQgMy44YTgwMy42IDgwMy42IDAgMCAxLTcwLjQgNDAuNkEyODkuOSAyODkuOSAwIDAgMSA1MDAgNDYyYTUwIDUwIDAgMCAxLTIxIDMuNWMtMy4zLS40LTYuMi0zLTYuMi02LjUgMC00LjIgMy04LjYgNS0xMi4xIDEuMy0yLjcgNC41LTMgNy00LjFsMTExLjctNDEuNWMzLjUtMS4yIDctMi44IDEwLjUtMy43Wk0zMzkgNDMyLjZsOTAgMThjMi4zLjQgNC42LjEgNi45LjUgMi40IDIuMyAzLjYgNi4yIDQuNSA5LjQgMS4yIDQtLjEgOC44LTQgMTEtNCAyLjYtOS44IDIuMS0xNC40IDEuOS04LjgtMS0xNy40LTMuOC0yNS43LTYuOGE0MTggNDE4IDAgMCAxLTU3LTI3Yy0xLjYtLjktMy42LTEuOS00LjgtMy41LS4zLTIuOSAxLjktNC4xIDQuNS0zLjVaIiBmaWxsPSIjMDAwIi8+PC9nPjxnIHRyYW5zZm9ybT0idHJhbnNsYXRlKC0xNjEgLTgzKSI+PHBhdGggZD0iTTUwNSA2MDkuNmM0LjcgMS4zIDkgNC43IDEyLjIgOC4yIDEuNCAxLjcgMy42IDMuOSAzIDYuMi0uNCAyLjUtMy43IDMtNSAuOGEyNy41IDI3LjUgMCAwIDAtOS40LTguNWMtMi4zLTEuNS02LjgtLjYtNi43LTQuMi41LTMgMy42LTIuOSA2LTIuNVpNNDk4IDYyM2M1IDEuNSA4LjQgNS44IDguOCAxMSAxLjMgMTMuMi05LjQgMjUuOC0yMS44IDI5LjItMTIuNCAzLjctMjguOC0xLTM1LTEzLjItMi41LTQuMi0zLjgtOS4yLTItMTQgMS44LTQgNS44LTUuNiAxMC02IDUtLjYgOS41IDEgMTMuOSAzLjUgMy44LTQgNy43LTcuNiAxMi45LTkuOCA0LTEuOCA5LTIgMTMuMi0uN1oiIGZpbGw9IiMwMDAiLz48cGF0aCBkPSJNNDk5IDYzMGMzLjIgMy41IDIuMiA5LjYuNCAxMy41YTI1LjUgMjUuNSAwIDAgMS0yNiAxNWMtNy4yLTEuMi0xNC4yLTQuMS0xOC4xLTEwLjgtMS40LTIuNi0zLjQtNi42LTItOS40IDIuMi0zLjggOC43LTMuMiAxMi4yLTEuOCAyLjguNyA1LjYgNCA4LjQgMy41IDMuNy0zLjUgNi41LTcuNCAxMS4yLTkuOCA0LjMtMi40IDkuNi0zLjMgMTMuOC0uMVoiIGZpbGw9IiM4RjJFNDUiLz48L2c+PGcgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoLTE2MSAtODMpIj48cGF0aCBkPSJNNjA0LjQgNTY4LjRjNC0yLjQgOS40IDAgMTEgNC4yIDEuOCA0LjQtMS44IDkuOS02LjUgMTAuMmE3LjggNy44IDAgMCAxLTgtNC44IDcuOCA3LjggMCAwIDEgMy41LTkuNloiIGZpbGw9IiMwMDAiLz48L2c+PGcgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoLTE2MSAtODMpIj48L2c+PGcgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoLTE2MSAtODMpIj48cGF0aCBkPSJNNTMzIDIyOS41YzE4LjktLjcgMzcuOC4zIDU2LjUgMi45IDE1LjIgMiAzMC4yIDQuMiA0NSA4IDExLjggMi43IDIzIDYuMyAzNCAxMSAxMS41IDUuMiAyMi43IDEwIDMzLjYgMTYuNSA2LjcgNC4xIDEzLjIgOC43IDE5LjMgMTMuNyAxNiAxMyAyOSAzMC42IDQwLjMgNDcuOCA5LjQgMTUgMTcuNiAzMC45IDI1IDQ3YTk2Mi43IDk2Mi43IDAgMCAxIDM5IDEwNGMxMCAzMi44IDE3LjIgNjcuMiAxOS4zIDEwMS42LjUgMTMuNy0uOCAyNy43LTQuMiA0MS00LjYgMTYuMi0xMSAzMS44LTE5LjMgNDYuNUE5NS42IDk1LjYgMCAwIDEgODEwIDY4NWMtMS43IDEuNy0zIDMuNy01LjcgMi43LTItLjgtMS4yLTQuMy0xLTUuOSAxLjUtNy4zIDIuMi0xNC41IDIuNS0yMkE4OS45IDg5LjkgMCAwIDEgNzk4IDY3OGMtNiAxMS4yLTEzLjYgMjEuNC0yMi41IDMwLjVhMzMzLjcgMzMzLjcgMCAwIDEtNzAuNCA1Mi42Yy0xNCA4LjQtMjguOCAxNS4yLTQzLjMgMjIuNy0xLjguOS0zLjcgMS01LS43LTEtMS41LS4zLTIuNi4yLTQuMWExNzMuNSAxNzMuNSAwIDAgMCAxMy44LTQ4IDE1Ny4yIDE1Ny4yIDAgMCAxLTMzIDU1LjljLTEuNiAyLTQuNiAzLTYgLjIgMC0zLjIgMS44LTYuNSAyLjctOS42IDEwLTMwLjMgMTYtNjEuNyAxOC42LTkzLjUgMS4xLTkuNiAxLjQtMTkuMyAyLjMtMjkgMS43LTMxLjIgMy42LTYyLjcgMy4zLTk0IDAtMTAgLjItMjAtLjYtMzBhNjE1IDYxNSAwIDAgMC05LTg3LjIgNTkwLjcgNTkwLjcgMCAwIDEtMTc2LjQtNjMuNSAzNTcuNCAzNTcuNCAwIDAgMS01NS42LTM3LjVjLTcuNi02LjQtMTQuOS0xMy4zLTIxLjMtMjAuOWEyOTUuNyAyOTUuNyAwIDAgMC01Mi41IDQ5LjVjLTEuNSAyLTEuNCA1LjItMiA3LjYtMi4yIDEzLjQtNC41IDI2LjgtNi41IDQwLjItNi4zIDQwLjItOS44IDgxLTkuNiAxMjEuOC4yIDQuMi0uNCA4LjYgMS40IDEyLjRhMjE4LjkgMjE4LjkgMCAwIDAgMTI4LjggMTIyLjFjMi4yLjcgMy42IDEuOCA1LjIgMy41LTMuMyA0LjYtOC44IDcuNy0xMy4yIDExLjRhNDA5LjUgNDA5LjUgMCAwIDAtNTggNTdjLTIgMi0zLjIgNS4xLTUuNCA2LjgtOSAuMi0xOC0yLTI3LTIuNy0xMC40LS42LTIwLjgtMi4xLTMxLjItMyAyLjQgOCA2LjMgMTUuNSA5LjUgMjMuMiAxLjcgMi42LTIuNSA2LjMtNSA1YTc1IDc1IDAgMCAxLTIzLTE4Yy0xMi4yLTE0LTIyLjktMzAuMi0yOS40LTQ3LjdhMTk0LjkgMTk0LjkgMCAwIDEtMTEuNS00N2MtLjctNy4zLTEuNy0xNC42LTEuOC0yMmE1MDEuMiA1MDEuMiAwIDAgMSAxMC0xMTAuOGMzLjctMjAuNyA4LjYtNDEgMTQtNjEuNC43LTMgMi41LTYuOCAxLjQtOS44YTE0NiAxNDYgMCAwIDEtNC41LTIyIDEyMiAxMjIgMCAwIDEgMi4yLTM0LjUgMTM2IDEzNiAwIDAgMSAxMS0yOS44IDM4NCAzODQgMCAwIDEgMzMuNi01My4zYzcuMy05LjYgMTUtMTkuMSAyMy40LTI3LjcgOS4yLTkgMTkuNi0xNi43IDMwLjQtMjMuNiAxMS4yLTcuNiAyNi05LjQgMzguOS0xMi4xIDUuNS0xIDEwLjctMyAxNi00LjYgNC0uOCA3LjItMy43IDEwLjktNS42IDExLjUtNi42IDI0LTExLjEgMzcuMS0xMy43IDE0LjUtMi42IDI5LjMtMy40IDQ0LTMuNloiIGZpbGw9IiMwMDAiLz48cGF0aCBkPSJNNTU3IDIzNS4yYzIwLjUgMSA0MC44IDMuNyA2MSA3LjQgMTEuMyAyLjMgMjIuNiA1LjMgMzMuNyA4LjdhMzE5IDMxOSAwIDAgMSAzNy44IDE2LjIgMTUwIDE1MCAwIDAgMSA0MS4yIDMwLjhjMjQuNiAyNi42IDQyIDU5LjcgNTYuMSA5Mi45YTk2NCA5NjQgMCAwIDEgMzMuMyA5MC43QTQ2My42IDQ2My42IDAgMCAxIDgzNyA1NThjMi44IDIxLjMgMy43IDQ1LTIuNCA2NS44QTIyNi4zIDIyNi4zIDAgMCAxIDgxNiA2NjhjLTEuNyAzLTMuOCA2LTYgOC43IDEuMy0xMS4yIDEuNi0yMi41IDEuNS0zMy43LS44LTguNy43LTE3LjMuOC0yNiAxLTguNyAxLTE3LjMuNy0yNiAuMS0yLjgtMy41LTUtNC44LTEuOC0uOSA0LjcgMCAxMC0uNSAxNC44LTEgMTQtMS4yIDI5LTQuMyA0Mi44LTQuNCAyMi41LTE3LjQgNDMtMzMuNCA1OS4yYTM0Mi4zIDM0Mi4zIDAgMCAxLTcxIDUyYy0xMS4yIDYuNS0yMi44IDEyLTM0LjMgMTcuOGEyMTIuNiAyMTIuNiAwIDAgMCAxNC44LTcyLjhjMC0xLjctLjYtMy0xLjEtNC42bC0zLjUuNGMtLjkgMS0xLjIgMi0xLjQgMy4yYTE5Ni4xIDE5Ni4xIDAgMCAxLTE2LjUgNDcuMWMtNC40IDkuMS05LjggMTcuNC0xNS43IDI1LjUgMS44LTYuOCA0LTEzLjUgNS44LTIwLjQgOS40LTM0IDEyLjMtNzEgMTQuNC0xMDYuMi44LTcuMy43LTE0LjcgMS4yLTIyIDEtMTMuMyAxLjEtMjYuNiAxLjUtNDAgLjEtMjUuNC41LTUxLjItMS4zLTc2LjUtLjktMTMuMi0yLjQtMjYuMy0zLjktMzkuNGwtMy44LTI1LjRjOS44IDEuOCAxOS44IDMgMjkuOCAzLjggMy41LjMgNy40IDEgMTAuOC40IDIuNi0xLjcgMi00LjgtMS01LjQtMzIuOC0xLjktNjYtOC44LTk3LjYtMThhNjE2LjMgNjE2LjMgMCAwIDEtOTgtMzcuOWMtMTkuNS05LjctMzktMjAuNS01Ni44LTMzLTE4LjQtMTIuNy0zNy43LTI4LjEtNTAtNDctMS40LTIuMi0zLTEuNi01LjItMS4yLS44IDQuOCAyLjYgNy4yIDUgMTAuOS00LjQgMy42LTkgNy0xMy4zIDEwLjZhMjcxLjIgMjcxLjIgMCAwIDAtNjEuNSA3MC41Yy0uNyAxLjQtMS43IDMtMS43IDQuNi0uNCAyLjMgMy40IDMuNSA0LjUgMS40IDQuNS04LjQgMTAtMTYgMTUuNy0yMy44QTc3MS44IDc3MS44IDAgMCAwIDMxOS44IDU1MmMuMiAzOS42IDQuNyA3OS4zIDEyIDExOC4yLjYgMi41IDIuNiAyIDQuNiAyLjQuNy0xLjkgMS0zLjUuNi01LjUtMy45LTIxLjgtNy4zLTQ0LTktNjYuMS0xLjUtMTEuOC0xLjYtMjMuOC0yLjMtMzUuNkEyMjUuNSAyMjUuNSAwIDAgMCA0NTEgNjgwLjJjLTEwLjcgOC4zLTIxIDE2LjgtMzAuOSAyNmEzOTMuNyAzOTMuNyAwIDAgMC0zOC40IDQyLjNjLTMuOC0uMi03LjUtLjYtMTEuMy0xLjItMTEuOC0xLjYtMjMuNy0yLjItMzUuNS0zLjYtNC0uMS05LjMtMS45LTEyLjguMy0zIDItMS44IDYtLjkgOC44IDIuMSA1LjUgNC43IDEwLjggNyAxNi4yYTk3LjcgOTcuNyAwIDAgMS0yNy0yNy4yYy04LjItMTEuMy0xNS0yMy42LTE5LjQtMzYuOGExOTAuNyAxOTAuNyAwIDAgMS05LjEtMzYuMmMtMi0xNC41LTMtMjkuMS0yLjYtNDMuOC0uNC05LjcuOS0xOS4zIDEuMi0yOSAxLjUtMTkuOCA0LjEtMzkuNSA3LjktNTkgNC4zLTIzLjIgOS40LTQ2LjIgMTUuMy02OSAuNi0yLjggMi4yLTYgMS4yLTguOGExMTIuOCAxMTIuOCAwIDAgMS01LTMxLjJjLjMtMTAuMiAxLjMtMjAuMiA0LjMtMzAgNS4yLTE3LjEgMTQuNC0zMyAyMy45LTQ4YTM2NSAzNjUgMCAwIDEgMzYuOS00OS4xQTE2Ny44IDE2Ny44IDAgMCAxIDM4OSAyNzRjMTIuOS04LjYgMzAtOS41IDQ0LjYtMTMuNy0zLjQgMy40LTYuOSA2LjYtMTAuNCA5LjctMSAxLTIuOCAyLjQtMi42IDQtLjQgMi4yIDIuNyAzIDQuMiAxLjcgNS00LjQgOS44LTguOSAxNC42LTEzLjQgNy02LjYgMTYuMS0xMS4zIDI0LjctMTUuMyAxMy02IDI2LjctOSA0MS0xMC40IDE3LjMtMS4zIDM0LjUtMi4yIDUyLTEuNVoiIGZpbGw9IiNlNWQ3YTMiLz48L2c+PGcgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoLTE2MSAtODMpIj48L2c+PC9nPjwvc3ZnPg==",
+  sky: "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA3NjIgNzYyIiBmaWxsPSJub25lIiBzaGFwZS1yZW5kZXJpbmc9ImF1dG8iPjxtZXRhZGF0YSB4bWxuczpyZGY9Imh0dHA6Ly93d3cudzMub3JnLzE5OTkvMDIvMjItcmRmLXN5bnRheC1ucyMiIHhtbG5zOnhzaT0iaHR0cDovL3d3dy53My5vcmcvMjAwMS9YTUxTY2hlbWEtaW5zdGFuY2UiIHhtbG5zOmRjPSJodHRwOi8vcHVybC5vcmcvZGMvZWxlbWVudHMvMS4xLyIgeG1sbnM6ZGN0ZXJtcz0iaHR0cDovL3B1cmwub3JnL2RjL3Rlcm1zLyI+PHJkZjpSREY+PHJkZjpEZXNjcmlwdGlvbj48ZGM6dGl0bGU+QWR2ZW50dXJlcjwvZGM6dGl0bGU+PGRjOmNyZWF0b3I+TGlzYSBXaXNjaG9mc2t5PC9kYzpjcmVhdG9yPjxkYzpzb3VyY2UgeHNpOnR5cGU9ImRjdGVybXM6VVJJIj5odHRwczovL3d3dy5maWdtYS5jb20vY29tbXVuaXR5L2ZpbGUvMTE4NDU5NTE4NDEzNzg4MTc5NjwvZGM6c291cmNlPjxkY3Rlcm1zOmxpY2Vuc2UgeHNpOnR5cGU9ImRjdGVybXM6VVJJIj5odHRwczovL2NyZWF0aXZlY29tbW9ucy5vcmcvbGljZW5zZXMvYnkvNC4wLzwvZGN0ZXJtczpsaWNlbnNlPjxkYzpyaWdodHM+UmVtaXggb2Yg4oCeQWR2ZW50dXJlcuKAnSAoaHR0cHM6Ly93d3cuZmlnbWEuY29tL2NvbW11bml0eS9maWxlLzExODQ1OTUxODQxMzc4ODE3OTYpIGJ5IOKAnkxpc2EgV2lzY2hvZnNreeKAnSwgbGljZW5zZWQgdW5kZXIg4oCeQ0MgQlkgNC4w4oCdIChodHRwczovL2NyZWF0aXZlY29tbW9ucy5vcmcvbGljZW5zZXMvYnkvNC4wLyk8L2RjOnJpZ2h0cz48L3JkZjpEZXNjcmlwdGlvbj48L3JkZjpSREY+PC9tZXRhZGF0YT48bWFzayBpZD0idmlld2JveE1hc2siPjxyZWN0IHdpZHRoPSI3NjIiIGhlaWdodD0iNzYyIiByeD0iMCIgcnk9IjAiIHg9IjAiIHk9IjAiIGZpbGw9IiNmZmYiIC8+PC9tYXNrPjxnIG1hc2s9InVybCgjdmlld2JveE1hc2spIj48cmVjdCBmaWxsPSIjOGE2YmZmIiB3aWR0aD0iNzYyIiBoZWlnaHQ9Ijc2MiIgeD0iMCIgeT0iMCIgLz48cGF0aCBkPSJNMzk2IDE2NC44YTIyNC44IDIyNC44IDAgMCAxIDEwNC44IDQyLjRjNi4yIDQuOSAxMi41IDkuNCAxOCAxNWEyMjUuNCAyMjUuNCAwIDAgMSA3MS44IDE0OSA1OC41IDU4LjUgMCAwIDEgNTAuOSA0Mi4yIDcxIDcxIDAgMCAxLTI3LjYgNzYuNWMtMTEgNy43LTI0LjUgMTItMzggMTEuNy01IDAtMTAtMS42LTE1LTEuOC0xLjkgMi4yLTMuMyA0LjktNC44IDcuM0EyMjMuMyAyMjMuMyAwIDAgMSAzODkgNjA5LjhjLTExIC43LTIxLjkgMi0zMyAuN2EyMjMuNyAyMjMuNyAwIDAgMS0xNzguOC0zNDIuM0EyMjMuNCAyMjMuNCAwIDAgMSAzNTIgMTYzLjVjMTQuNi0xLjQgMjkuNC0uMyA0NCAxLjNaIiBmaWxsPSIjMDAwIi8+PHBhdGggZmlsbC1ydWxlPSJldmVub2RkIiBjbGlwLXJ1bGU9ImV2ZW5vZGQiIGQ9Ik00OTguOCAyMTMuMkEyMTYgMjE2IDAgMCAwIDM2MyAxNjljLTEzLS4yLTI2LjIgMS42LTM5IDRhMjE4IDIxOCAwIDAgMC0xMTMuNiAzNjUuNSAyMTguNSAyMTguNSAwIDAgMCAyNjAuNCA0MC4yYzM1LTE4LjggNjQuMi00Ny4zIDg0LjQtODEuNWwtMy0xLjZjLTIuOC0xLjQtNS43LTMtOC01LTIuMi0yLS4zLTUuOCAyLjctNC43IDEuNS43IDMgMS42IDQuNCAyLjRhNTUgNTUgMCAwIDAgNTkuNi0zLjYgNjQuNSA2NC41IDAgMCAwIDI1LTY5LjggNTMuMSA1My4xIDAgMCAwLTI0LTMxIDUyLjYgNTIuNiAwIDAgMC00Ny0yLjhjLTEuNi44LTMuNCAxLjUtNSAxLjMtMi41LS4yLTIuOC00LjItLjYtNS4yIDgtNCAxNi41LTUuNiAyNS40LTYuNGEyMTcgMjE3IDAgMCAwLTcyLTE0Ni40Yy00LjQtNC04LjctOC4xLTEzLjktMTEuM1ptMTA3LjYgMTk2LjJjMi0xLjIgMS4zLTUuMS0xLjQtNS0yIDAtNC4yLjgtNi4yIDEuNmwtMS40LjRhOTUuMSA5NS4xIDAgMCAwLTI1LjUgMTIuNGMtMi4yIDItMi4yIDQuNC4xIDYuMmE5MiA5MiAwIDAgMCA1LjIgMi44IDM2IDM2IDAgMCAxIDEzIDkuMmMtLjIgMS45LTIgMy40LTMuNCA0LjVsLS4yLjJjLTMuOSAzLTguOCA1LTEzLjYgNy0yLjUgMS00LjkgMi03LjEgMy4xLTEuNy44LTIuNiAyLjItMS42IDMuOSAxIDIgMy4yIDEuMSA1IC41bC42LS4yIDUuNC0yLjNjNS40LTIuMyAxMS00LjUgMTUuNC04IDIuNy0yLjEgNS4xLTUuMSA1LjQtOC43LS41LTMuNC0yLjctNS43LTUuMy03LjhhODMgODMgMCAwIDAtMTEuNi03LjJsLTEuMS0uNmM1LjQtMyAxMC44LTUuNiAxNi42LTcuN2w1LTEuN2E1MiA1MiAwIDAgMCA2LjctMi42WiIgZmlsbD0iIzllNTYyMiIvPjxnIHRyYW5zZm9ybT0idHJhbnNsYXRlKC0xNjEgLTgzKSI+PHBhdGggZD0iTTYxNy4yIDQ2OC44YzEuMiAxLjQgMi40IDIuNCAyLjkgNC4yYTY1LjUgNjUuNSAwIDAgMS03OSA3OS42IDY1LjIgNjUuMiAwIDAgMS00OS03MS42Yy42LTMuNCAxLjgtNy4yIDUuNy04IDguNi0xLjYgMTcuNS0xLjQgMjYuMi0yLjRhOTk5IDk5OSAwIDAgMSA3My0yYzYuOC0uNCAxMy41LjQgMjAuMi4yWiIgZmlsbD0iIzAwMCIvPjxwYXRoIGQ9Im02MDcgNDc0LjMgNy41LjNhNTkgNTkgMCAwIDEtMzcuMiA3MC42IDU5LjMgNTkuMyAwIDAgMS03OS02NmMxLjgtLjcgMy43LTEuMyA1LjctMS40IDE2LjktMS40IDMzLjgtMi40IDUwLjgtMy0uNSA1LjItLjIgMTAuNCAyIDE1LjRhMjYuNyAyNi43IDAgMCAwIDE4LjcgMTVjNC45LjkgOS45LjYgMTQuNi0xLjEgOC4yLTIuOCAxNC4zLTEwIDE2LjQtMTguMyAxLTMuOS43LTcuNi42LTExLjVaIiBmaWxsPSIjZmZmIi8+PHBhdGggZD0iTTQzMiA0ODAuN2MyLS4zIDMuOC4zIDUuOC43YTU1IDU1IDAgMSAxLTEwNiAxOC42YzYuNS0zLjMgMTMuMS0zLjggMjAuNC01LjUgMjAuNS00LjIgNDEuMS04LjEgNjEuOC0xMS4zIDYtMSAxMi0yIDE4LTIuNVoiIGZpbGw9IiMwMDAiLz48cGF0aCBkPSJNNDMzLjcgNDg2YTU0LjcgNTQuNyAwIDAgMSAyLjYgMTYgNDkuNiA0OS42IDAgMCAxLTU0LjMgNDguOSA0OS43IDQ5LjcgMCAwIDEtNDQuNC00Ny4zYzE0LjQtMy42IDI5LjEtNi4yIDQzLjctOWEyNC43IDI0LjcgMCAwIDAgMTAuMSAxNiAyNCAyNCAwIDAgMCAzMC0yLjMgMjUgMjUgMCAwIDAgNy4yLTIxLjdsNS4xLS41WiIgZmlsbD0iI2ZmZiIvPjwvZz48ZyB0cmFuc2Zvcm09InRyYW5zbGF0ZSgtMTYxIC04MykiPjxwYXRoIGQ9Ik01NDUgMzc4LjVjMjQuNyAxIDQ4IDkgNjkuNSAyMSAyLjIgMS4zIDQuOSAyLjUgNi44IDQuMyAxLjMgMi40LS40IDUuMS0zLjIgNC4yYTIzNC4yIDIzNC4yIDAgMCAwLTUxLTEyYy0yMC40LTIuNC00MC0zLjctNjAuMy0uMS0zLjIuNC02LjkgMi4xLTEwIDEuNi0yLjctMS43LTEuMy02LjEgMS4yLTcuNGE3OC42IDc4LjYgMCAwIDEgNDctMTEuNlpNNDA4IDM5N2MzLjUuNiA2LjYgMS44IDkuNiAzLjdhNTQgNTQgMCAwIDAtLjMgMy42Yy0yLjcuOC01LjUgMS4xLTguMiAxLjRhMTUyIDE1MiAwIDAgMC0zOC45IDkuNyAxNDAuNiAxNDAuNiAwIDAgMC0zNS4xIDE4LjdjLTIuOSAyLTQuMiA0LjgtOC4xIDQuNGwtMS41LTIuNmMuOS0xLjYgMS42LTMuMiAyLjctNC43YTkwIDkwIDAgMCAxIDM4LjYtMjkuM2MxMi43LTUuMiAyNy42LTggNDEuMi01WiIgZmlsbD0iIzAwMCIvPjwvZz48ZyB0cmFuc2Zvcm09InRyYW5zbGF0ZSgtMTYxIC04MykiPjxwYXRoIGQ9Ik01MjIuOCA1NjNjMTEgMS40IDIxLjkgNyAyNy4yIDE3YTMxLjQgMzEuNCAwIDAgMSAzLjMgMjEuMiA1My42IDUzLjYgMCAwIDEtMTQuNSAyNy42IDc3IDc3IDAgMCAxLTQ0LjggMjMgOTIuNyA5Mi43IDAgMCAxLTQyLjktMyA3Ny40IDc3LjQgMCAwIDEtMjMuOC0xMyA2Mi4yIDYyLjIgMCAwIDEtMTkuNS0yNS42QTMzIDMzIDAgMCAxIDQwNiA1OTNhMjEgMjEgMCAwIDEgMTIuOC0xNS4zIDM3IDM3IDAgMCAxIDIxLjItMS44YzkgMS4yIDE2LjcgNSAyNC43IDkuMWE3MS42IDcxLjYgMCAwIDEgNTguMS0yMloiIGZpbGw9IiMwMDAiLz48cGF0aCBkPSJNNTE4IDU2OC41YzguOC40IDE3LjQgMy4zIDIzLjcgOS43LTMgMy43LTYuOSA2LjMtMTEgOC41LTEuNy45LTMuNyAxLjctNSAzLTIuNSAzLTMuNyA4LjItNi43IDEwLjUtMy42LTEuMi02LjgtMy45LTEwLTUuOGExNzUuNCAxNzUuNCAwIDAgMS00NCA0LjVjLTExIC4zLTIyLS42LTMzLTIuNC0xLjgtLjMtNC0xLTUuOC0uNC0yLjIgMS41LTQgMy42LTUuOCA1LjRsLTUuNS04LjUtMi43LTEuMmMyLjctNiA4LjQtOS42IDE0LjgtMTAuNGE1NCA1NCAwIDAgMSAzNCA4LjZjMiAxIDMuNiAyLjMgNS44LjkgMi44LTIuMiA1LjEtNSA4LTcuMSAxMi05LjYgMjcuNy0xNiA0My4yLTE1LjJaIiBmaWxsPSIjZmZmIi8+PHBhdGggZD0iTTU0NS4zIDU4My4zYTI5LjIgMjkuMiAwIDAgMSAyLjIgMTcuN2MtMiA5LjUtNyAxNy44LTEzLjkgMjQuNmE3NS4yIDc1LjIgMCAwIDEtNDEuNiAyMC43IDg4LjggODguOCAwIDAgMS0zNC0xLjcgNzAuNiA3MC42IDAgMCAxLTM3LjYtMjQgMzguOCAzOC44IDAgMCAxLTkuMy0yM2MyLjYgMi43IDMuOCA2LjMgNi4zIDkgNC4yIDMuMyA3LjctMi4xIDEwLjUtNC43YTIxOC42IDIxOC42IDAgMCAwIDgwLjItMS4yYzMuNyAxLjUgOC40IDYgMTIuNyA1IDYtMi4zIDYtMTEuOSAxMi4zLTEzLjZhNDIuNyA0Mi43IDAgMCAwIDEyLjItOC44WiIgZmlsbD0iIzhGMkU0NSIvPjwvZz48ZyB0cmFuc2Zvcm09InRyYW5zbGF0ZSgtMTYxIC04MykiPjwvZz48ZyB0cmFuc2Zvcm09InRyYW5zbGF0ZSgtMTYxIC04MykiPjxwYXRoIGZpbGwtcnVsZT0iZXZlbm9kZCIgY2xpcC1ydWxlPSJldmVub2RkIiBkPSJNNTc3IDQxNi4xYTc5LjkgNzkuOSAwIDAgMSAzOSAxNDEgNzkuNiA3OS42IDAgMCAxLTkyLjUgNi40IDgwIDgwIDAgMCAxLTM4LjItNjkuM2MtNS01LjMtMTAuNy05LjYtMTguMy05LjctNy44LjEtMTQuMyA1LjctMTcuMiAxMi42LjcgNi43IDEuNSAxMy4zLjYgMjBhNjkuOCA2OS44IDAgMCAxLTEzNS44IDE1LjMgNjkuNyA2OS43IDAgMCAxIDIxLTc1LjcgNzEgNzEgMCAwIDEgNDYuNC0xNi44IDY5LjggNjkuOCAwIDAgMSA2NSA0Ny40YzQuOS01LjcgMTEuMy0xMCAxOS0xMCA3LjQtLjMgMTQuMiAyLjYgMTkuNyA3LjMgMS43LTguNyAzLjgtMTcgOC0yNWE4MCA4MCAwIDAgMSA4My4zLTQzLjVabS0yNS41IDcuOGE3Mi40IDcyLjQgMCAwIDEgODUuOSA4MCA3Mi43IDcyLjcgMCAxIDEtODUuOS04MFptLTE0Ny40IDI4YTYyLjYgNjIuNiAwIDEgMC0zNy45IDExOC45YzE1LjUgMy40IDMyLjEgMS4zIDQ1LjktNi43YTYzLjMgNjMuMyAwIDAgMCAzMC00MS45IDYyLjcgNjIuNyAwIDAgMC0zOC03MC40WiIgZmlsbD0iIzAwMCIvPjwvZz48ZyB0cmFuc2Zvcm09InRyYW5zbGF0ZSgtMTYxIC04MykiPjxnIGZpbGw9IiMwMDAiPjxwYXRoIGQ9Ik00NTMuMiAyMjEuNmMyLjItLjMgNS0xIDcgLjIgMS4yIDEuNCAxLjQgMy4yLjIgNC43LTEuOCAyLjEtNC4yIDMuOC02LjQgNS41YTc1LjggNzUuOCAwIDAgMC05LjMgOSAzODcuOCAzODcuOCAwIDAgMSAxMjkuMy03LjdjMjkuMSAzLjIgNTkuMiA5LjYgODYgMjEuNyAxNC41IDYuNiAyOSAxNS4zIDM5LjkgMjcuMWE1MiA1MiAwIDAgMSAxNC43IDMxLjhjNCAuOCA4IDEuNiAxMS41IDRBNTEgNTEgMCAwIDEgNzQzIDM0MGExNTkgMTU5IDAgMCAxIDExLjMgNDQuN2MxLjQgMTQuMiAyLjIgMjguNCAxLjQgNDIuNy0uOCA5LjUtMS4zIDE5LTMgMjguNS0uMiAxLjMtLjMgMi41LTEuOCAzLTYuNy43LTE0LjQuNy0yMC43IDMuMi05IDMuNS0xNy42IDcuMi0yNS43IDEyLjMtMS4zLjctMyAyLTQuNSAxLjdhMyAzIDAgMCAxLTIuMy00LjVjMi41LTUuNCA1LjctMTAuNSA4LjctMTUuOC02IDIuNy0xMi4xIDUuMS0xNy43IDguNi0xLjctMS4yLTMuNC0yLjEtMy42LTQuNS0uOC0xMC40LS42LTIxLTEuNi0zMS40LTEuNC0xLjMtMy0yLjQtNC42LTMuNWExNjcgMTY3IDAgMCAxLTE4LjEtMTMuOWMtMS42LTEuNC0zLTMtNC01YTIzOC42IDIzOC42IDAgMCAxLTIwLTc0LjhjLTcuOSAwLTE1LjUtLjYtMjMuMy0xLjYgMiAxLjggNC44IDMuNSA1LjYgNi4yLS42IDIuNC0yLjUgMy00LjUgMy45YTEzOSAxMzkgMCAwIDEtNTEuNiA4LjNjLTI4LjItLjMtNTYuNC02LjUtODIuNC0xNy4zIDMuNSA0IDcgNy45IDExLjIgMTEuMyAxLjUgMS40IDMuNiAyLjkgNC40IDQuOC0uNCAyLjgtMi40IDQuMi01LjIgMy45LTE3LjUtMS42LTM0LjYtNS01Mi04LjMgMCA1LjkgMS4zIDExLjYgMS42IDE3LjUtLjUgMi0zIDIuNC00LjYgMS40LTEuNS0xLTIuOC0yLjItNC0zLjQtOS04LjYtMTcuNy0xNy0yNS40LTI2LjYtMS40LTEuNS0yLjctMy43LTQuOC0zLjktNy41LTEtMTUuMi0yLjMtMjIuOC0yLjUtNC0uMy04LjEgMi41LTExLjcgNC4xLTQgMi4yLTguNyAzLjktMTIuMiA2LjgtMy44IDQuNi03IDkuOS0xMC4zIDE0LjlhMyAzIDAgMCAxLTEuOCAxLjQgNDAuNyA0MC43IDAgMCAxLTIyLjQtMTFBNzQgNzQgMCAwIDEgMzAzIDMxMGMtLjYtMi0xLjMtNC45LjktNi4yIDEuOC0xLjIgNC41LjMgNi4zIDEgNi40IDMuMSAxMi4zIDYuNiAxOS4zIDguM2EzMiAzMiAwIDAgMS0yLTE4LjkgNjUuOCA2NS44IDAgMCAxIDI0LjQtNDAuM2MzLTIuMyA2LjQtNSAxMC02LjIgMi45LTEgNS4yIDEuNiA0LjYgNC4zLTEuMyA1LjMtMy42IDEwLjMtNSAxNS42YTE4NSAxODUgMCAwIDEgNDAtMjkuMiAxODIgMTgyIDAgMCAxIDUxLjctMTYuOFoiLz48cGF0aCBkPSJNNzEyLjMgNDcyLjNjMi4yLTEuMiA0LjcgMS4zIDMuNyAzLjUtMS42IDEuOC00IDMtNi4xIDQuMS02LjEgMy4zLTEyIDYuOC0xNy45IDEwLjRsLTIuNy0xLjFjLjItMS4zIDAtMi45IDEuMS0zLjggMy0yLjYgNy00LjQgMTAuNC02LjYgMy45LTIuMSA3LjYtNC42IDExLjUtNi41WiIvPjwvZz48cGF0aCBkPSJNNDUwLjEgMjI4Yy01LjIgNC44LTEwIDkuNS0xMy44IDE1LjQtLjggMS4yLTEgMi40LS43IDMuOCAxLjkgMS44IDMuNyAxIDYgLjYgNDAuNS0xMC41IDgzLjctMTMgMTI1LjQtOS41IDI5LjUgMi44IDU5LjkgOC44IDg3LjIgMjAuNWExMjcuOCAxMjcuOCAwIDAgMSAzOC4xIDIzLjlBNTEgNTEgMCAwIDEgNzA4IDMwOWMuNyAyLjkuMSA2LjcgMS43IDkuMyAxLjQgMi40IDQgMS42IDYuMyAyIDUgLjIgOS44IDQgMTMgNy43YTc3IDc3IDAgMCAxIDEzLjUgMjcuNWMzLjkgMTMuMSA2IDI2LjkgNyA0MC41IDEgMTkuMy43IDM4LjctMi4xIDU3LjktNi42LjgtMTIuOS45LTE5LjIgMy4yLTcuNCAxLjgtMTQuMyA1LjktMjEuMiA5LjEgMi0zLjcgNC40LTcuNCA2LTExLjNhNiA2IDAgMCAwIDAtNC44Yy0yLTEuNi00LTEtNi4xLS4yLTUuNSAyLjItMTAuOCA0LjctMTYgNy4zLTEtMTAuMi0uOS0yMS0xLjgtMzEuMS0yLjQtMy02LjItNC43LTkuMi03LTUuOC00LjEtMTIuMy04LjMtMTcuMS0xMy41YTI5MiAyOTIgMCAwIDEtMTUtNDIuNiAxNzEuNyAxNzEuNyAwIDAgMS01LjctMzVjLTEtMS40LTMuNC0yLTUtMi05LS4zLTE4LjMtLjQtMjctMi4zLTIuNC0uNS00LjUtLjgtNi4xLTIuNi0zLjUtMy4yLTYuMy03LjQtMTAuMi0xMC0zLS42LTQuNCAyLjMtMi42IDQuNiA2LjMgNi44IDEyLjkgMTMuMyAxOS45IDE5LjMtMTUgNS43LTMyIDcuNi00OC4xIDcuNi0zMC0uNy02MC4xLTcuNi04Ny40LTIwLjMtMi40LTEtMy44LTEtNiAuNC0xLjMgMi41LjIgNCAxLjcgNiA0LjYgNS41IDkuOCAxMC43IDE0LjggMTUuOC0xNS0xLjUtMzAuMS00LjUtNDUtNy4yLTIuOS0uNS01LjktLjItNyAyLjktMSA0LjEgMCA5IC42IDEzLjItNy41LTcuNS0xNS4yLTE1LTIxLjktMjMuMi01LjMtNi40LTEwLjQtMTMtMTUuNC0xOS42LTEtMS4xLTIuNi0yLjktNC4yLTIuMy0yIC42LTIuMiAzLTEuMiA0LjYgMiAzIDQuNSA1LjkgNi42IDguOS02LTEuMy0xMi0xLjQtMTgtMi4yLTIuNC0uMi00LjQtLjctNi42LjQtNy40IDMuNC0xNC43IDcuMS0yMS44IDExLjEtNC4yIDQuMy03LjIgMTAuMS0xMC43IDE1LTYtMS4yLTExLjctNC4xLTE2LjItOC40YTY2LjcgNjYuNyAwIDAgMS0xNi4yLTI3LjJjNi43IDMuMSAxNC40IDcuNiAyMS45IDcuOCAyLjIgMCA1IC4yIDYuMy0yIDEuMi0xLjgtLjQtMy0xLjMtNC40LTMuNC00LjItMy40LTEwLjEtMy0xNS4zQTYyIDYyIDAgMCAxIDM2MCAyNTVjLTIgNi40LTQuNiAxMy4zLTUgMjAtLjIgMy4xIDMuMyA0LjIgNS4yIDIuMmExODUuMyAxODUuMyAwIDAgMSA0Mi4zLTMyLjhjMTUtOCAzMS0xMyA0Ny43LTE2LjRaIiBmaWxsPSIjNmE0ZTM1Ii8+PC9nPjxnIHRyYW5zZm9ybT0idHJhbnNsYXRlKC0xNjEgLTgzKSI+PC9nPjwvZz48L3N2Zz4=",
+  peach: "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA3NjIgNzYyIiBmaWxsPSJub25lIiBzaGFwZS1yZW5kZXJpbmc9ImF1dG8iPjxtZXRhZGF0YSB4bWxuczpyZGY9Imh0dHA6Ly93d3cudzMub3JnLzE5OTkvMDIvMjItcmRmLXN5bnRheC1ucyMiIHhtbG5zOnhzaT0iaHR0cDovL3d3dy53My5vcmcvMjAwMS9YTUxTY2hlbWEtaW5zdGFuY2UiIHhtbG5zOmRjPSJodHRwOi8vcHVybC5vcmcvZGMvZWxlbWVudHMvMS4xLyIgeG1sbnM6ZGN0ZXJtcz0iaHR0cDovL3B1cmwub3JnL2RjL3Rlcm1zLyI+PHJkZjpSREY+PHJkZjpEZXNjcmlwdGlvbj48ZGM6dGl0bGU+QWR2ZW50dXJlcjwvZGM6dGl0bGU+PGRjOmNyZWF0b3I+TGlzYSBXaXNjaG9mc2t5PC9kYzpjcmVhdG9yPjxkYzpzb3VyY2UgeHNpOnR5cGU9ImRjdGVybXM6VVJJIj5odHRwczovL3d3dy5maWdtYS5jb20vY29tbXVuaXR5L2ZpbGUvMTE4NDU5NTE4NDEzNzg4MTc5NjwvZGM6c291cmNlPjxkY3Rlcm1zOmxpY2Vuc2UgeHNpOnR5cGU9ImRjdGVybXM6VVJJIj5odHRwczovL2NyZWF0aXZlY29tbW9ucy5vcmcvbGljZW5zZXMvYnkvNC4wLzwvZGN0ZXJtczpsaWNlbnNlPjxkYzpyaWdodHM+UmVtaXggb2Yg4oCeQWR2ZW50dXJlcuKAnSAoaHR0cHM6Ly93d3cuZmlnbWEuY29tL2NvbW11bml0eS9maWxlLzExODQ1OTUxODQxMzc4ODE3OTYpIGJ5IOKAnkxpc2EgV2lzY2hvZnNreeKAnSwgbGljZW5zZWQgdW5kZXIg4oCeQ0MgQlkgNC4w4oCdIChodHRwczovL2NyZWF0aXZlY29tbW9ucy5vcmcvbGljZW5zZXMvYnkvNC4wLyk8L2RjOnJpZ2h0cz48L3JkZjpEZXNjcmlwdGlvbj48L3JkZjpSREY+PC9tZXRhZGF0YT48bWFzayBpZD0idmlld2JveE1hc2siPjxyZWN0IHdpZHRoPSI3NjIiIGhlaWdodD0iNzYyIiByeD0iMCIgcnk9IjAiIHg9IjAiIHk9IjAiIGZpbGw9IiNmZmYiIC8+PC9tYXNrPjxnIG1hc2s9InVybCgjdmlld2JveE1hc2spIj48cmVjdCBmaWxsPSIjNWI4Y2ZmIiB3aWR0aD0iNzYyIiBoZWlnaHQ9Ijc2MiIgeD0iMCIgeT0iMCIgLz48cGF0aCBkPSJNMzk2IDE2NC44YTIyNC44IDIyNC44IDAgMCAxIDEwNC44IDQyLjRjNi4yIDQuOSAxMi41IDkuNCAxOCAxNWEyMjUuNCAyMjUuNCAwIDAgMSA3MS44IDE0OSA1OC41IDU4LjUgMCAwIDEgNTAuOSA0Mi4yIDcxIDcxIDAgMCAxLTI3LjYgNzYuNWMtMTEgNy43LTI0LjUgMTItMzggMTEuNy01IDAtMTAtMS42LTE1LTEuOC0xLjkgMi4yLTMuMyA0LjktNC44IDcuM0EyMjMuMyAyMjMuMyAwIDAgMSAzODkgNjA5LjhjLTExIC43LTIxLjkgMi0zMyAuN2EyMjMuNyAyMjMuNyAwIDAgMS0xNzguOC0zNDIuM0EyMjMuNCAyMjMuNCAwIDAgMSAzNTIgMTYzLjVjMTQuNi0xLjQgMjkuNC0uMyA0NCAxLjNaIiBmaWxsPSIjMDAwIi8+PHBhdGggZmlsbC1ydWxlPSJldmVub2RkIiBjbGlwLXJ1bGU9ImV2ZW5vZGQiIGQ9Ik00OTguOCAyMTMuMkEyMTYgMjE2IDAgMCAwIDM2MyAxNjljLTEzLS4yLTI2LjIgMS42LTM5IDRhMjE4IDIxOCAwIDAgMC0xMTMuNiAzNjUuNSAyMTguNSAyMTguNSAwIDAgMCAyNjAuNCA0MC4yYzM1LTE4LjggNjQuMi00Ny4zIDg0LjQtODEuNWwtMy0xLjZjLTIuOC0xLjQtNS43LTMtOC01LTIuMi0yLS4zLTUuOCAyLjctNC43IDEuNS43IDMgMS42IDQuNCAyLjRhNTUgNTUgMCAwIDAgNTkuNi0zLjYgNjQuNSA2NC41IDAgMCAwIDI1LTY5LjggNTMuMSA1My4xIDAgMCAwLTI0LTMxIDUyLjYgNTIuNiAwIDAgMC00Ny0yLjhjLTEuNi44LTMuNCAxLjUtNSAxLjMtMi41LS4yLTIuOC00LjItLjYtNS4yIDgtNCAxNi41LTUuNiAyNS40LTYuNGEyMTcgMjE3IDAgMCAwLTcyLTE0Ni40Yy00LjQtNC04LjctOC4xLTEzLjktMTEuM1ptMTA3LjYgMTk2LjJjMi0xLjIgMS4zLTUuMS0xLjQtNS0yIDAtNC4yLjgtNi4yIDEuNmwtMS40LjRhOTUuMSA5NS4xIDAgMCAwLTI1LjUgMTIuNGMtMi4yIDItMi4yIDQuNC4xIDYuMmE5MiA5MiAwIDAgMCA1LjIgMi44IDM2IDM2IDAgMCAxIDEzIDkuMmMtLjIgMS45LTIgMy40LTMuNCA0LjVsLS4yLjJjLTMuOSAzLTguOCA1LTEzLjYgNy0yLjUgMS00LjkgMi03LjEgMy4xLTEuNy44LTIuNiAyLjItMS42IDMuOSAxIDIgMy4yIDEuMSA1IC41bC42LS4yIDUuNC0yLjNjNS40LTIuMyAxMS00LjUgMTUuNC04IDIuNy0yLjEgNS4xLTUuMSA1LjQtOC43LS41LTMuNC0yLjctNS43LTUuMy03LjhhODMgODMgMCAwIDAtMTEuNi03LjJsLTEuMS0uNmM1LjQtMyAxMC44LTUuNiAxNi42LTcuN2w1LTEuN2E1MiA1MiAwIDAgMCA2LjctMi42WiIgZmlsbD0iI2VjYWQ4MCIvPjxnIHRyYW5zZm9ybT0idHJhbnNsYXRlKC0xNjEgLTgzKSI+PHBhdGggZD0iTTU1MC4zIDQyNC40YTY1LjkgNjUuOSAwIDAgMSA2MiAzMC40QTY0LjkgNjQuOSAwIDAgMSA1OTggNTQwYTY1LjQgNjUuNCAwIDEgMS00Ny43LTExNS42WiIgZmlsbD0iIzAwMCIvPjxwYXRoIGQ9Ik01NDkuMiA0MzAuM2E1OS43IDU5LjcgMCAxIDEgMTUuMSAxMTguMyA1OS43IDU5LjcgMCAwIDEtMTUtMTE4LjNaIiBmaWxsPSIjZmZmIi8+PHBhdGggZD0iTTUyMS4yIDQ2Ny4zYTIyLjIgMjIuMiAwIDEgMSAxMC44IDQzIDIyLjIgMjIuMiAwIDAgMS0xMC44LTQzWk0zMzMgNDc4LjVjMTQuNC43IDI4LjggMS41IDQzIDMuOSAyMS4xIDMuNCA0Mi45IDkgNjIuMSAxOC40IDIuOSAxLjYgMi41IDMuMyAxLjYgNi4xLTIuNCAwLTQuNC0uMi02LjctMS0xMS4xLTMuNC0yMi41LTUuMy0zNC03LjItMTAuNC0xLjQtMjAuNi0zLjItMzEtMy43LTExLTEtMjEuOS0uNy0zMy0uNi0yLS4xLTUgLjYtNi42LS44LS43LTIuMS44LTQuNyAxLjMtNi44LS45LTEuNi0zLTMuNC0yLjQtNS40IDEtMi40IDMuNC0zIDUuNy0zWiIgZmlsbD0iIzAwMCIvPjwvZz48ZyB0cmFuc2Zvcm09InRyYW5zbGF0ZSgtMTYxIC04MykiPjxwYXRoIGQ9Ik01MzEgMzUzLjljMTcgMiAzNCA3LjQgNDguNiAxNi41YTU3IDU3IDAgMCAxIDE4LjMgMTYuOWMuOSAxLjIgMS4yIDMuNS0uMiA0LjMtMS4yIDEuMi0yLjkuNS00LjIgMGExNDMgMTQzIDAgMCAwLTU0LTE1Yy0xMy40LS45LTI4LjItMS00MSAzLjgtMyAxLTUuNiAzLTguNSAzLjgtMS40LjMtMi41LTEtMy0yLjJhMTggMTggMCAwIDEgLjMtMTQuOCAyMyAyMyAwIDAgMSAxMy4zLTEwLjdBNzIuNSA3Mi41IDAgMCAxIDUzMSAzNTRaTTQxNCA0MDhjOC4yIDIuNCAxNC42IDEwLjkgMTMuNiAxOS41LTEuOS42LTMuNiAxLTUuNi43YTEwOCAxMDggMCAwIDAtNDIuOCA1LjljLTE0IDQuNy0yOC41IDExLjYtMzkuNCAyMS44LTEuNCAxLjMtNC4zIDMtNS42LjctMS43LTIuMyAwLTQgMS40LTZhMTI4IDEyOCAwIDAgMSA0OS0zOWM4LjgtMy42IDIwLTYuNSAyOS40LTMuNVoiIGZpbGw9IiMwMDAiLz48L2c+PGcgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoLTE2MSAtODMpIj48cGF0aCBkPSJtNTI1IDU2My43IDEuMiAyLjNjLjQgMi43LTIgMy40LTMuOCA0LjRhMTg0IDE4NCAwIDAgMS04NS44IDE3Yy01LS42LTEwLjItLjctMTUtMi0yLjMtMS0yLjYtNC0uMy01LjIgMi43IDAgNS41LjkgOC4yIDEgNy4yIDEgMTQuMy43IDIxLjUuNyAyMi41LS44IDQ1LTYuOCA2NS43LTE1LjUgMi44LTEuMiA1LjItMi42IDguMy0yLjdaIiBmaWxsPSIjMDAwIi8+PC9nPjxnIHRyYW5zZm9ybT0idHJhbnNsYXRlKC0xNjEgLTgzKSI+PC9nPjxnIHRyYW5zZm9ybT0idHJhbnNsYXRlKC0xNjEgLTgzKSI+PC9nPjxnIHRyYW5zZm9ybT0idHJhbnNsYXRlKC0xNjEgLTgzKSI+PGcgZmlsbD0iIzAwMCI+PHBhdGggZD0iTTQ0MC4yIDE4OS4yYzEuOC0uMSAzLjYtMSA0LjcgMSAxLjYgMiAxLjEgMy40LS42IDVhNjIuMiA2Mi4yIDAgMCAwLTE4LjMgMjkuM2MzMC0xMy4xIDYzLjQtMTkuNiA5Ni0yMSA5LjQtLjcgMTguNi0uNyAyOCAwYTI4MSAyODEgMCAwIDEgODAuNSAxNC44YzE4LjUgNi41IDM3IDE1LjYgNTIgMjguM2E3Ny44IDc3LjggMCAwIDEgMjYuNSAzOS4xYzMuOC0uMiA3LjMtLjQgMTAuNyAxLjYgNy4zIDMuOCAxMi40IDEyIDE2IDE5LjFhMTgyLjQgMTgyLjQgMCAwIDEgMTQuNSA0Ni42YzMuMyAxNy4yIDQuOCAzNC42IDUuOCA1MiAuMSAxMyAuNiAyNi4xLS44IDM5LS40IDQuMy0uMyA4LjctMS4zIDEyLjktMSAzLTQuNCAyLjctNi45IDMtOC4zLjMtMTcuOCAxLjctMjUgNi4yLTEuMyAyLjUtMS41IDUuNi0yLjcgOC4yLTIgMi4zLTQuOCA0LTcuMiA1LjgtNi4zIDQuMy0xMi4zIDkuMS0xOC41IDEzLjUtMS44IDEuMS00LjEgMi43LTYgLjYtMS4zLTEuMi0xLjMtMi41LTEtNC4yIDMuMi0xOS42IDIuOS00MC4yIDIuMi02MCAuMS03LjgtLjktMTUuNC0xLjMtMjMuMmE1My43IDUzLjcgMCAwIDEtMTkuMy01QTc3LjkgNzcuOSAwIDAgMSA2MzQgMzY5Yy02LTExLTkuNC0yMy40LTguMi0zNkExMDEzLjUgMTAxMy41IDAgMCAxIDQ2NiAzNDYuMmMtMTAuOC0uMy0yMS41IDAtMzIuMi0xLTE0LjQtLjYtMjguNi0xLjgtNDIuOC00LTExLjItMS43LTIyLjYtNC0zMy4zLTgtNC45IDUtOCAxMC43LTExLjkgMTYuNS0yLjMgMy41LTQgNy40LTYuMyAxMC43LTEgMS42LTMuMiAxLjgtNC40LjMtMS4yLTIuMy0xLjYtNS4yLTIuMS03LjhhNjEuNiA2MS42IDAgMCAxIDQtMzdjLTIuNC00LjUtNC42LTktNS44LTE0YTYyIDYyIDAgMCAxIDYuNS00NC4zYzkuMy0xNy44IDI0LjktMzIuNSA0MS42LTQzLjRhMTgyLjIgMTgyLjIgMCAwIDEgNjEtMjVaIi8+PHBhdGggZD0iTTM0MC41IDMyMS4yYzMuMSA0LjMgNy4yIDcuMiAxMS44IDkuNy01IDYuNi05LjYgMTMuNS0xNCAyMC41LTEuMi05LTEuNS0xNy44IDEuMi0yNi42bDEtMy42Wk03MTguMiA0ODAuNmMyIDEuMSAxLjYgMy4zIDAgNC42LTggNi44LTE2LjQgMTMtMjUgMTktMS41IDEtMy4yIDItNC42LjItMS44LTEuNyAwLTMuMyAxLjMtNC41IDMuNy0zIDcuOC01LjUgMTEuNi04LjQgNC0yLjkgNy45LTYuMiAxMS44LTkuMiAxLjYtMSAzLTIuMyA1LTEuN1oiLz48L2c+PHBhdGggZD0iTTQzNiAxOTYuMWE2MyA2MyAwIDAgMC0xNS40IDI3Yy0uMyAyLTEuMyA0LjctLjIgNi41IDEuNS44IDMgMS4yIDQuNiAxLjcgNDEuOC0xOSA4OC41LTI0LjUgMTM0LTIxLjUgMjkgMi4yIDU4LjQgOC4zIDg1LjEgMjAuMSAxNS4yIDYuOCAzMC40IDE2IDQyIDI4YTYzLjcgNjMuNyAwIDAgMSAxOCAzM2wxLjggMS4zYzQuMS0uNyA3LjYtMS44IDExLjUuNCA2LjQgMy43IDEwLjggMTEuNSAxNCAxOGExOTguNyAxOTguNyAwIDAgMSAxNC40IDUwLjRjMiAxMi42IDMuNSAyNS4zIDQgMzggLjEgOCAuOSAxNiAuNiAyNC0uNCAxMC41LS42IDIxLTEuOCAzMS40LTcuOC4zLTE1LjIgMS0yMi42IDMuNy0yLjggMS02LjQgMi4yLTguNCA0LjUtMS41IDIuNy0yIDYtMyA5TDY5MyA0ODcuMmMxLjYtOS4zIDEuNC0xOC43IDIuMS0yOC4yLjUtOS40LS42LTE4LjYtLjctMjgtLjItNS40LS4yLTEwLjctLjgtMTYtLjUtNC43LS41LTktMi0xMy41LTUuNy0uOC0xMS4yLTEtMTYuNi0zLjJhNzAuNiA3MC42IDAgMCAxLTM3LTM0LjIgNTIgNTIgMCAwIDEtNS41LTM0LjdjLTIuNi0zLjQtNy4zLTIuMi0xMC45LTEuN0E5NjQuNSA5NjQuNSAwIDAgMSA0NDcgMzQwYy0xMC0uMS0yMC0uNS0zMC0xLjQtMTctMS41LTM0LjYtMy42LTUxLTguNmE1NyA1NyAwIDAgMS0xNy04IDQ3LjcgNDcuNyAwIDAgMS0xMi43LTQzYzMtMTYgMTIuNi0zMC41IDIzLjktNDEuOGExNjUgMTY1IDAgMCAxIDc1LjctNDFaIiBmaWxsPSIjYWZhZmFmIi8+PC9nPjxnIHRyYW5zZm9ybT0idHJhbnNsYXRlKC0xNjEgLTgzKSI+PC9nPjwvZz48L3N2Zz4=",
+  lime: "data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA3NjIgNzYyIiBmaWxsPSJub25lIiBzaGFwZS1yZW5kZXJpbmc9ImF1dG8iPjxtZXRhZGF0YSB4bWxuczpyZGY9Imh0dHA6Ly93d3cudzMub3JnLzE5OTkvMDIvMjItcmRmLXN5bnRheC1ucyMiIHhtbG5zOnhzaT0iaHR0cDovL3d3dy53My5vcmcvMjAwMS9YTUxTY2hlbWEtaW5zdGFuY2UiIHhtbG5zOmRjPSJodHRwOi8vcHVybC5vcmcvZGMvZWxlbWVudHMvMS4xLyIgeG1sbnM6ZGN0ZXJtcz0iaHR0cDovL3B1cmwub3JnL2RjL3Rlcm1zLyI+PHJkZjpSREY+PHJkZjpEZXNjcmlwdGlvbj48ZGM6dGl0bGU+QWR2ZW50dXJlcjwvZGM6dGl0bGU+PGRjOmNyZWF0b3I+TGlzYSBXaXNjaG9mc2t5PC9kYzpjcmVhdG9yPjxkYzpzb3VyY2UgeHNpOnR5cGU9ImRjdGVybXM6VVJJIj5odHRwczovL3d3dy5maWdtYS5jb20vY29tbXVuaXR5L2ZpbGUvMTE4NDU5NTE4NDEzNzg4MTc5NjwvZGM6c291cmNlPjxkY3Rlcm1zOmxpY2Vuc2UgeHNpOnR5cGU9ImRjdGVybXM6VVJJIj5odHRwczovL2NyZWF0aXZlY29tbW9ucy5vcmcvbGljZW5zZXMvYnkvNC4wLzwvZGN0ZXJtczpsaWNlbnNlPjxkYzpyaWdodHM+UmVtaXggb2Yg4oCeQWR2ZW50dXJlcuKAnSAoaHR0cHM6Ly93d3cuZmlnbWEuY29tL2NvbW11bml0eS9maWxlLzExODQ1OTUxODQxMzc4ODE3OTYpIGJ5IOKAnkxpc2EgV2lzY2hvZnNreeKAnSwgbGljZW5zZWQgdW5kZXIg4oCeQ0MgQlkgNC4w4oCdIChodHRwczovL2NyZWF0aXZlY29tbW9ucy5vcmcvbGljZW5zZXMvYnkvNC4wLyk8L2RjOnJpZ2h0cz48L3JkZjpEZXNjcmlwdGlvbj48L3JkZjpSREY+PC9tZXRhZGF0YT48bWFzayBpZD0idmlld2JveE1hc2siPjxyZWN0IHdpZHRoPSI3NjIiIGhlaWdodD0iNzYyIiByeD0iMCIgcnk9IjAiIHg9IjAiIHk9IjAiIGZpbGw9IiNmZmYiIC8+PC9tYXNrPjxnIG1hc2s9InVybCgjdmlld2JveE1hc2spIj48cmVjdCBmaWxsPSIjM2RkYzg0IiB3aWR0aD0iNzYyIiBoZWlnaHQ9Ijc2MiIgeD0iMCIgeT0iMCIgLz48cGF0aCBkPSJNMzk2IDE2NC44YTIyNC44IDIyNC44IDAgMCAxIDEwNC44IDQyLjRjNi4yIDQuOSAxMi41IDkuNCAxOCAxNWEyMjUuNCAyMjUuNCAwIDAgMSA3MS44IDE0OSA1OC41IDU4LjUgMCAwIDEgNTAuOSA0Mi4yIDcxIDcxIDAgMCAxLTI3LjYgNzYuNWMtMTEgNy43LTI0LjUgMTItMzggMTEuNy01IDAtMTAtMS42LTE1LTEuOC0xLjkgMi4yLTMuMyA0LjktNC44IDcuM0EyMjMuMyAyMjMuMyAwIDAgMSAzODkgNjA5LjhjLTExIC43LTIxLjkgMi0zMyAuN2EyMjMuNyAyMjMuNyAwIDAgMS0xNzguOC0zNDIuM0EyMjMuNCAyMjMuNCAwIDAgMSAzNTIgMTYzLjVjMTQuNi0xLjQgMjkuNC0uMyA0NCAxLjNaIiBmaWxsPSIjMDAwIi8+PHBhdGggZmlsbC1ydWxlPSJldmVub2RkIiBjbGlwLXJ1bGU9ImV2ZW5vZGQiIGQ9Ik00OTguOCAyMTMuMkEyMTYgMjE2IDAgMCAwIDM2MyAxNjljLTEzLS4yLTI2LjIgMS42LTM5IDRhMjE4IDIxOCAwIDAgMC0xMTMuNiAzNjUuNSAyMTguNSAyMTguNSAwIDAgMCAyNjAuNCA0MC4yYzM1LTE4LjggNjQuMi00Ny4zIDg0LjQtODEuNWwtMy0xLjZjLTIuOC0xLjQtNS43LTMtOC01LTIuMi0yLS4zLTUuOCAyLjctNC43IDEuNS43IDMgMS42IDQuNCAyLjRhNTUgNTUgMCAwIDAgNTkuNi0zLjYgNjQuNSA2NC41IDAgMCAwIDI1LTY5LjggNTMuMSA1My4xIDAgMCAwLTI0LTMxIDUyLjYgNTIuNiAwIDAgMC00Ny0yLjhjLTEuNi44LTMuNCAxLjUtNSAxLjMtMi41LS4yLTIuOC00LjItLjYtNS4yIDgtNCAxNi41LTUuNiAyNS40LTYuNGEyMTcgMjE3IDAgMCAwLTcyLTE0Ni40Yy00LjQtNC04LjctOC4xLTEzLjktMTEuM1ptMTA3LjYgMTk2LjJjMi0xLjIgMS4zLTUuMS0xLjQtNS0yIDAtNC4yLjgtNi4yIDEuNmwtMS40LjRhOTUuMSA5NS4xIDAgMCAwLTI1LjUgMTIuNGMtMi4yIDItMi4yIDQuNC4xIDYuMmE5MiA5MiAwIDAgMCA1LjIgMi44IDM2IDM2IDAgMCAxIDEzIDkuMmMtLjIgMS45LTIgMy40LTMuNCA0LjVsLS4yLjJjLTMuOSAzLTguOCA1LTEzLjYgNy0yLjUgMS00LjkgMi03LjEgMy4xLTEuNy44LTIuNiAyLjItMS42IDMuOSAxIDIgMy4yIDEuMSA1IC41bC42LS4yIDUuNC0yLjNjNS40LTIuMyAxMS00LjUgMTUuNC04IDIuNy0yLjEgNS4xLTUuMSA1LjQtOC43LS41LTMuNC0yLjctNS43LTUuMy03LjhhODMgODMgMCAwIDAtMTEuNi03LjJsLTEuMS0uNmM1LjQtMyAxMC44LTUuNiAxNi42LTcuN2w1LTEuN2E1MiA1MiAwIDAgMCA2LjctMi42WiIgZmlsbD0iI2YyZDNiMSIvPjxnIHRyYW5zZm9ybT0idHJhbnNsYXRlKC0xNjEgLTgzKSI+PHBhdGggZD0iTTU2MS45IDQyMy4zYzEuOC40IDEuOSAxLjkgMiAzLjUgMCA2LjctMSAxMy40LS44IDIwLjEgOC4zLjYgMTYgMiAyNCA0LjUgMy4yLTcuMSA2LTE0LjQgOC44LTIxLjYgMS0xLjggMS41LTQuMSA0LTMuOCAyLjQuMyAyLjYgMyAxLjggNC44bC05IDIyLjZhNjkuOSA2OS45IDAgMCAxIDE4LjEgMTAuOGM1LTQuNiA5LjctOS40IDE0LjctMTMuOCAxLjYtMS42IDMuMy0xIDUuMy0xLjEtLjIgMiAuMyAzLjYtMS40IDUuMS00LjcgNC44LTkuNyA5LjMtMTQuNiAxMy45YTMwIDMwIDAgMCAxIDYuNyAxNi43Yy43IDkuOS00LjggMTguMi0xMiAyNC40YTc4LjYgNzguNiAwIDAgMS00MC41IDE2LjFjLTE2LjYgMS45LTMzLjguOS00OS41LTVBNTYuNCA1Ni40IDAgMCAxIDQ5NSA1MDRjLTUtNi40LTcuOC0xNC43LTUuNy0yMi44IDIuNC05LjkgOS45LTE3LjMgMTguMy0yMi40IDE0LjgtOSAzMi40LTEyLjEgNDkuNS0xMi4xLjItNi42LjUtMTMuMiAxLjEtMTkuNyAwLTIgMS4yLTQuMyAzLjYtMy43Wk0zNzIgNDQxLjRjMi0uMiAyLjYgMi4yIDMuMSAzLjYgMS4yIDUgMS4zIDEwLjIgMi4yIDE1LjNhOTkgOTkgMCAwIDEgMjUuNy43YzEwLjkgMiAyMiA2IDMwLjEgMTMuOSA1IDQuNiA4LjUgMTEuMiA4LjMgMTguMWEyNyAyNyAwIDAgMS0xMCAxOC41IDY1IDY1IDAgMCAxLTMzIDEzLjcgODQgODQgMCAwIDEtNDcuMy02LjNjLTguNS00LjEtMTctMTEuMi0xOS4yLTIwLjgtMS4zLTUuMiAwLTEwIDItMTQuOC0zLjktMy41LTcuNy03LTExLjUtMTAuNy0uOC0xLTIuNC0yLjItMi0zLjYgMC0yLjYgMy41LTMgNS0xLjQgNCAzLjUgNy43IDcuNCAxMS43IDEwLjkgMy40LTMuNiA3LTYuNiAxMS4xLTkuMmwtOC4yLTE4LjRjLTEuMS0yLjItLjktNC40LS43LTYuOCAxLjIuMiAyLjYuMyAzLjguOCAxLjIgMS4yIDEuOCAzIDIuNiA0LjUgMi41IDUuNyA1LjEgMTEuNCA3LjUgMTcuMiA2LTIuNiAxMi00LjMgMTguMy01LjYtLjQtNS40LTEuNy0xMC42LTItMTYgMC0xLjYuNC00LjEgMi41LTMuNloiIGZpbGw9IiMwMDAiLz48cGF0aCBkPSJNNTM5LjUgNDUzLjdhMTAzIDEwMyAwIDAgMSA0NC4yIDIuNmM5LjUgMyAxOS4yIDcuNSAyNiAxNSA0LjMgNSA3IDExLjEgNiAxNy43LTEuMSA3LjItNS44IDEzLTExLjQgMTcuM2E3My41IDczLjUgMCAwIDEtMzEuMSAxMi44IDEwMS42IDEwMS42IDAgMCAxLTQ3LjctMi42Yy05LjQtMy0xOS03LjgtMjUuNS0xNS41LTQuMy01LTYuOS0xMi40LTQuOS0xOSAxLjYtNi42IDYuNy0xMiAxMi0xNmE3NiA3NiAwIDAgMSAzMi40LTEyLjNaTTM3MS41IDQ2N2MxNS42LTMgMzMtMS44IDQ3LjQgNSA2LjQgMyAxMy40IDguMiAxNS44IDE1LjEgMiA1LjcuMyAxMS44LTMuMyAxNi4zYTQzLjUgNDMuNSAwIDAgMS0xOC42IDEyLjMgODAuNSA4MC41IDAgMCAxLTM5LjggMy44Yy05LTEuMy0xOC40LTQuMy0yNi05LjYtNS4xLTQtOS41LTktOS44LTE1LjktLjItNi42IDMuOS0xMiA4LjctMTYuMWE1OS40IDU5LjQgMCAwIDEgMjUuNi0xMVoiIGZpbGw9IiNmZmYiLz48cGF0aCBkPSJNNTkyLjIgNDY5LjJjMi4yLTEuNiA0LjctLjMgNiAxLjcgMS44IDMgMi4xIDYuNiAyLjUgMTAuMS40IDUuMi44IDEwLjctLjMgMTUuOS0uMyAxLjMtMSAyLjYtMiAzLjUtMyAxLjQtNi45LTEuMy03LjYtNC4yLTItNi4yLTItMTMuMi0xLjQtMTkuNy40LTIuMy42LTUuOSAyLjgtNy4zWk00MTMuMyA0NzYuM2E0IDQgMCAwIDEgNiAyLjRjMS44IDUuMSAxLjkgMTEgMiAxNi4zLS4xIDMuMS0uNCA4LTMuOCA5LjUtMi42IDEtNC42LTEuNC01LjQtMy42YTQ1LjEgNDUuMSAwIDAgMS0xLjUtMTdjLjItMi4zLjQtNi4yIDIuNy03LjZaIiBmaWxsPSIjMDAwIi8+PC9nPjxnIHRyYW5zZm9ybT0idHJhbnNsYXRlKC0xNjEgLTgzKSI+PHBhdGggZD0iTTQ1MiAzOTUuOWMuNyA0LjYtMS41IDkuMy00LjIgMTNhNDMuOCA0My44IDAgMCAxLTEyLjggMTFjLTcuNyA0LjQtMTYgNy44LTI0LjIgMTAuOWE0MjMuNSA0MjMuNSAwIDAgMS03My41IDE5LjVjLTMuNC41LTcgMS41LTEwLjQgMS0yLS44LTItMi43LTEuMS00LjQgMi4zLTEuOCA1LjUtMi44IDguMi00IDM2LTE0LjYgNzEuOS0yOS40IDEwNy44LTQ0LjEgMy4zLTEuMyA2LjYtMy40IDEwLjItM1pNNDc5IDM5NmwxNDggMjIuOGMyLjYuNCA1LjMuNSA3LjggMS40IDIuNCAxLjEgMS43IDUtMSA1LjItOS42IDEtMTkuMSAxLjgtMjguOCAyLTE1LjQgMC0zMC42LjMtNDYtMS4yLTIwLjktMS42LTQyLjItNC42LTYyLjItMTEtNy0yLjUtMTUtNS41LTIwLjMtMTAuNy0xLjgtMi00LTQuMy0zLjItNy4xIDEuMi0yLjIgMy42LTEuNiA1LjctMS40WiIgZmlsbD0iIzAwMCIvPjwvZz48ZyB0cmFuc2Zvcm09InRyYW5zbGF0ZSgtMTYxIC04MykiPjxwYXRoIGQ9Im01MjUgNTYzLjcgMS4yIDIuM2MuNCAyLjctMiAzLjQtMy44IDQuNGExODQgMTg0IDAgMCAxLTg1LjggMTdjLTUtLjYtMTAuMi0uNy0xNS0yLTIuMy0xLTIuNi00LS4zLTUuMiAyLjcgMCA1LjUuOSA4LjIgMSA3LjIgMSAxNC4zLjcgMjEuNS43IDIyLjUtLjggNDUtNi44IDY1LjctMTUuNSAyLjgtMS4yIDUuMi0yLjYgOC4zLTIuN1oiIGZpbGw9IiMwMDAiLz48L2c+PGcgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoLTE2MSAtODMpIj48L2c+PGcgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoLTE2MSAtODMpIj48cGF0aCBkPSJNNTY5IDQxNi4zYzEwLjctLjMgMjEuNCAwIDMyLS4yIDE0LS43IDI4LS40IDQyLS42IDMuOS4yIDktLjEgMTIuMiAyLjQgMi40IDEuNiAyLjIgNS41IDIuNCA4LS4xIDQuNC0uMyA5LjUtMi40IDEzLjQtNSAyLTExLjQgMS4yLTE2LjggMS45LjQgMTIuMyAxLjcgMjQuNiAxLjMgMzYuOC0uNyAxNC0zLjcgMjgtMTAuMyA0MC40LTguMSAxMy0yMCAyNC4zLTMzLjYgMzEuNWE3NyA3NyAwIDAgMS0zMy4zIDcuN2MtNi4zLjItMTIuMS41LTE4LjMtLjgtOS40LTItMTguOC00LjQtMjctMTBBODEuNiA4MS42IDAgMCAxIDQ5MiA1MTZhMTkzLjEgMTkzLjEgMCAwIDEtMTMuMy00My45Yy0uNS0yLjMtMi40LTMuNS00LjMtNC40LTYuNy0zLTE1LS42LTE4LjggNS42LS44IDIuNC0xIDUtMS4yIDcuNi0uNiA3LjYtMi4yIDE1LjMtMy45IDIyLjgtMy4xIDEzLjYtOSAyNi4zLTE2LjggMzcuOGE1MC44IDUwLjggMCAwIDEtMTYuMiAxNC44IDc1LjYgNzUuNiAwIDAgMS0zNC40IDEwLjNjLTcuMi0uMi0xNC4yLS40LTIxLjEtMi41LTUuNS0xLjMtMTAuNS00LjgtMTUuMi04YTU3LjcgNTcuNyAwIDAgMS0xNS4zLTE2LjdjLTUuMy04LjMtOS4zLTE3LjMtMTIuMi0yNi43YTk3LjUgOTcuNSAwIDAgMS01LjItMjguN2MtNC42LjctOS40IDIuMi0xNCAyLTQuNC0uOS01LjMtNy42LTUuNS0xMS4xLjEtMi40LS4xLTYuOCAyLjctNy43IDIxLjYtOS44IDQ0LjQtMTcgNjcuNS0yMi40IDE3LTMuNyAzNC44LTguMyA1Mi4zLTYuNyAxMS4yIDEgMjIuOCA0IDMxLjcgMTEgMy4yIDIuNSA1LjUgNyA5LjQgNy43IDcgMS44IDE0LjUtMS4zIDIwLjktNCAzLjYtMTAgMTAtMTcuMyAxOS0yMi44YTg5LjMgODkuMyAwIDAgMSAyMC44LTguM2MxNi43LTQgMzMuMS00LjYgNTAuMi01LjVaIiBmaWxsPSIjMDAwIi8+PHBhdGggZD0iTTMwNy4xIDQ3OC4yYzEuMi0xLjIgMy40IDAgMi40IDEuNi0xLjIgMS4yLTMuNCAwLTIuNC0xLjZaIiBmaWxsPSIjMDAwIi8+PGVsbGlwc2UgY3g9IjYwNSIgY3k9IjQ1Ny41IiByeD0iMTQiIHJ5PSIxMC41IiBmaWxsPSIjZmZmIi8+PGVsbGlwc2UgY3g9IjQxMSIgY3k9IjQ3Ni4xIiByeD0iMTEiIHJ5PSI4LjEiIGZpbGw9IiNmZmYiLz48L2c+PGcgdHJhbnNmb3JtPSJ0cmFuc2xhdGUoLTE2MSAtODMpIj48cGF0aCBkPSJNODE3IDE1Ny4xYzEwLjUgMS4xIDIyIDIuNyAzMS44IDcuMiAzIDEuNCAzLjcgNS4zLjEgNi41LTkuMSAxLjctMTcuOSAyLjgtMjYuNSA2LjZhNzQuMiA3NC4yIDAgMCAwLTE1LjQgOS4yYzkuMy0uMiAxOC40IDEuMiAyNy41IDIuNyAxNS40IDMuMyAzMS41IDggNDUgMTYuMiAyLjUgMS4zIDMuOCA0LjYgNSA3YTE4MSAxODEgMCAwIDEgMTYgNTQuNWMxIDE3IC44IDM1LjYtNiA1MS41YTQxLjIgNDEuMiAwIDAgMS0xNS42IDE5LjRjLTEuNCAxLjItMy4yLS43LTQtMS44YTE0OC43IDE0OC43IDAgMCAwLTQ2LTQxIDE2MS45IDE2MS45IDAgMCAwLTc3LjItMjMuNiAxNDMgMTQzIDAgMCAxIDM1LjggMTggMTY5IDE2OSAwIDAgMSAyNS40IDIzLjdjMS43IDIgMS4zIDMuMi40IDUuNC0yIC4xLTMuMiAwLTQuOC0xLTYuOS00LjQtMTQtOC40LTIxLjYtMTEuNC0xOC03LjctMzguNi0xMi42LTU4LjItOC4zIDguMSAxNiAxNC42IDMyLjcgMTkuOCA1MCA4LjMgMjcuOCAxNCA1NyAxNC43IDg2LjEgMCA3LS40IDE0LjEtMS4zIDIxLS41IDItMSA2LTMuOSA1LjVhNTQgNTQgMCAwIDAtMzMuNSA0LjhjLjMgMjMtMTEgNDYuMi0yNiA2My4xLTEuNyAyLTMuMyAyLjktNS45IDItMi41LTIuMS4yLTUuMy42LTggMS02LjMgMS4yLTEzIDEuNi0xOS40LS4xLTggLjctMTYgLjItMjQtLjMtNyAwLTE0LS41LTIxLS43LTE0LjYtMS4zLTI5LjUtNC00My45LS4yLTEuMi0xLjUtMS42LTIuNC0yLjJBOTEgOTEgMCAwIDEgNjcxIDM5OWExNTYuOSAxNTYuOSAwIDAgMS0yOC43LTM2LjEgMTgxIDE4MSAwIDAgMS0xMC42IDUyLjljLS43IDEuNS0xLjIgNC0yLjkgNS00IC42LTguOC0xLjktMTIuOC0yLjktNC4xLTEuNC05LTItMTIuOC00LS42LTIuOC0uMy02LS4yLTguOSAxLTE5LjQuNC0zOC44LTMtNTgtMS43LTktMy4xLTE4LjMtNS42LTI3LjIuNiAxNi40LS4zIDMzLTIuMiA0OS4yLTEuNSAxMC0zLjggMjAtNi42IDI5LjgtLjcgMi43LTEuNSA1LjUtMi45IDgtLjkgMS41LTEuOSAyLTMuNyAxLjZhNTA1IDUwNSAwIDAgMC0xNjAtOS4yYy0yLjIuNC0zLjEtMS42LTQtMy4yYTEwMy43IDEwMy43IDAgMCAxLTcuNi01OC4zYy0yLjggOC00LjEgMTYuOS01LjIgMjUuMy0xLjUgMTEuMi4yIDIzIDIuNSAzNCAuMyAxLjUuMiAzIDAgNC41LTE4IDMuNC0zOC4xIDguOC01MyAyMC4yLTEuMiAxLTIuOS41LTMuOC0uNmE3My42IDczLjYgMCAwIDEtMjAtMzguOGMtNC44IDguNC02LjUgMTktOS41IDI4LjItLjkgMi4yLTQuMyAyLjgtNS42LjdhMjUgMjUgMCAwIDEtMi4yLTguMyA2OC44IDY4LjggMCAwIDEgMTYtNTAuMmMyLjItMTcuOCA3LjgtMzQgMTYuOS00OS42YTE5My40IDE5My40IDAgMCAwLTQ2LjYgMTAuOCAyMDcuNyAyMDcuNyAwIDAgMC02MC42IDMxLjRjLTEwLjIgNy4yLTE4LjcgMTUuOS0yNi42IDI1LjQtMS41IDEuOC0zLjIgMi01LjEuNy0uOS0zLjMtLjgtNy0uOC0xMC40YTIxMS40IDIxMS40IDAgMCAxIDEyLjgtNzEuNCAxNjUgMTY1IDAgMCAxIDM2LTU4YzctNyAxNS0xMi41IDIzLjYtMTcuMmE3MyA3MyAwIDAgMC0zOC4yLTEuMmMtMS44LjQtMy4xIDEtNC40LS43LTEuMi0yLjIuNC0zLjcgMS45LTVhNjEuOSA2MS45IDAgMCAxIDIyLjQtMTEuNmMxNS00LjUgMzAuNi01IDQ2LTMuOGExNjkgMTY5IDAgMCAxIDcxLjQgMjMuNiA4OSA4OSAwIDAgMSAzNC45IDM2LjFBMjIzLjUgMjIzLjUgMCAwIDEgNTExIDIxMi40YzIzLjUtMy4yIDQ3LjUtMy40IDcxIDBhMjM0LjcgMjM0LjcgMCAwIDEgOTEuMSAzMS42IDEyMy45IDEyMy45IDAgMCAxIDM5LjUtNTEuNGMxMy45LTExIDI5LjUtMjEgNDYuMy0yNi43YTE0NSAxNDUgMCAwIDEgNTgtOC44WiIgZmlsbD0iIzAwMCIvPjxnIGZpbGw9IiNkYmEzYmUiPjxwYXRoIGQ9Ik04MjAgMTYzLjJjNi41LjUgMTIuNyAyIDE5IDMuNWE5NC43IDk0LjcgMCAwIDAtMTguOCA1LjYgNzcgNzcgMCAwIDAtMjEuMyAxNC41Yy00LjQgMS4zLTkuMyAxLTEzLjggMi4yLTIuNiAxLjYtMi4zIDQuOC45IDUuNCAxMS0xIDIxLjMtMy4yIDMyLTEuNSA5LjcuOCAxOS40IDIuNSAyOC44IDUuMmExMjcgMTI3IDAgMCAxIDI1IDkuMWMyLjQgMS40IDQuOCAyLjMgNiA1IDIuNiA0LjcgNC42IDkuOCA2LjYgMTQuOGEyMDAgMjAwIDAgMCAwLTY3LjQtMTkuMmMtMjQuOC0yLjItNTAuOC0xLjItNzQuMiA4LTMuNCAxLjQtNy4zIDIuNy0xMCA1LjItMS4zIDIuOCAxLjMgNS4zIDQgMy44IDE1LjctOCAzMi44LTExIDUwLjItMTIuMiAzMy42LTEuMyA2OC40IDUuNSA5OC4yIDIxLjIgMS4xLjcgMi4yIDEgMi41IDIuMyAzLjUgMTEuMiA2LjcgMjMuMiA3LjMgMzQuOSAxIDkgMCAxNy44LS44IDI2LjgtMS44IDEyLjYtNS41IDI1LTE1LjMgMzMuOWExNTcuMyAxNTcuMyAwIDAgMC00Mi43LTM4LjkgMTc3IDE3NyAwIDAgMC02Ny43LTI1LjYgMTEyLjIgMTEyLjIgMCAwIDAtMzIuNS0uMmMtMiAuNS00LjQgMi42LTIuOCA0LjggMSAxLjkgMi44IDIgNC44IDIuMyA1LjQuOCAxMC43IDIuMyAxNS44IDQuMWExMjQuNSAxMjQuNSAwIDAgMSA0MS45IDI1LjUgMjE0IDIxNCAwIDAgMC0yMy41LTkgOTIuNSA5Mi41IDAgMCAwLTQ2LjQtMi4xYy0yLjQtNC42LTYuMS03LjktOS4xLTEyLjEtMi4zLTMuNS01LjUtNS44LTguMy04LjlhMTkwLjkgMTkwLjkgMCAwIDAtMzAuMS0yNC41IDk0LjggOTQuOCAwIDAgMSAyMC0zMi45YzExLjUtMTMuMiAyNi0yNCA0MS0zM2ExMzguOCAxMzguOCAwIDAgMSA4MC43LTE4Wk0yODAgMTk3LjdjMTAuNC0xLjIgMjAuMi0uMSAzMC41IDFhMTUzLjkgMTUzLjkgMCAwIDEgNzUuMiAzMS42IDY4LjIgNjguMiAwIDAgMSAyMC4yIDI2LjJjLTI0LjcgNC41LTQ1IDIxLTU5IDQxLjNhMTg5IDE4OSAwIDAgMC01Ni44IDEyLjMgMjE1LjYgMjE1LjYgMCAwIDAtNjAuOSAzMy4xIDE1Ni4zIDE1Ni4zIDAgMCAwLTIwIDE5LjJjMC00LjMuMS04LjYuNi0xMi45LjktNy44IDEtMTUgMy0yMi45IDIuMy0yLjUgNS4yLTQuNyA3LjktNi45IDIyLjUtMTcuNiA1MC0yOC45IDc4LjMtMzIuMiA4LjQtLjggMTYuNy0uNyAyNS0uMyAzLjEtLjEgMi44LTIuNCAyLjctNC43LTMuNS0xLjMtNy0xLjUtMTAuNy0xLjYtMTcuNC0uMi0zNSAyLjktNTEuNSA4LjZhMTU3IDE1NyAwIDAgMC01MC4xIDI4YzYtMjYuOSAxNy4zLTUyLjggMzUuMi03NCA5LTExIDIwLjItMjAgMzMuMi0yNS43IDIuMy0xIDQuNS0xLjggMy43LTUtMS44LTEuOC01LTItNy40LTIuOWE3MS43IDcxLjcgMCAwIDAtMzEtMy44YzkuNi01LjIgMjEuMS03LjYgMzEuOS04LjRaIi8+PHBhdGggZD0iTTYyOC44IDIyOS40YzMzIDExLjUgNjQuMiAzMSA4Ni40IDU4LjQgNSA1LjkgOC4zIDEyLjUgMTEuNiAxOS4zIDkgMTguNiAxNS42IDM4LjUgMjAuNiA1OC40IDQuNCAxNy4zIDcuNiAzNC44IDkuMSA1Mi41IDEgMTIgMS43IDI1LS42IDM2LjhhNjIuMyA2Mi4zIDAgMCAwLTMxLjYgNC4yYy0uNi0yLjctMS01LjUtMi04LjEtMS4yLTIuNi01LjItMi01IDEuMS40IDUgMS44IDkuOSAxLjYgMTVhOTEuMyA5MS4zIDAgMCAxLTE5LjUgNTEuMmMuOS01LjMuOS0xMC44IDEuMS0xNi4xLjMtMTcuNC4zLTM0LjgtLjYtNTItMS4yLTEzLjMtMS4yLTI3LjQtNC42LTQwLjMtMi40LTIuNi02LjQtMy43LTkuMi02YTE0NC43IDE0NC43IDAgMCAxLTM4LjMtNDIuN2MtMi0zLjMtNC4xLTYuNy01LjQtMTAuNC0uNi0zLjUtLjYtNy4xLTEuMS0xMC43LTMtMjItOS44LTQzLjQtMjAuMi02My0zLjUtNi40LTguMi0xMS42LTEzLTE3LTEuMi0xLjYtMi41LTEuMy00LjItMS40bC0xLjMgMi41YzEuNCAzLjkgNC40IDYuMSA3IDkuNCA1LjIgNiA4LjQgMTIuOSAxMS43IDIwIDYgMTMuNCAxMC40IDI3LjYgMTMgNDIgNS4zIDI3LjkgMSA1NS44LTcuOCA4Mi41LTYuMi0xLjYtMTIuMi0zLjYtMTguNC01LjRhMjUxLjggMjUxLjggMCAwIDAtNS44LTgxLjRjLTIuMi0xMS4yLTUuOC0yMi05LjgtMzIuNy0xLTIuNC0yLjctMS44LTQuOC0yLS41IDEuNS0xIDIuOS0uOCA0LjUuNiA1IC45IDEwLjEgMS40IDE1LjIgMS42IDE3LjIuMiAzMy44LTEuMiA1MS0xLjUgMTMtNC4zIDI1LjgtOC4xIDM4LjMtMzUuMi03LjItNzEtMTEuNC0xMDYuOS0xMS44YTE0MS4zIDE0MS4zIDAgMCAxLTMtNDIuNyAxNjIuOCAxNjIuOCAwIDAgMSAyMi41LTc0LjQgMTA5IDEwOSAwIDAgMSAxNC4yLTIwLjljLjctMSAyLjEtMi4zIDEuOS0zLjYgMC0yLjUtMy41LTMuMi01LTEuNGExMTEgMTExIDAgMCAwLTE2IDIzIDE2MyAxNjMgMCAwIDAtMjMuNCA3OS4zIDE0NCAxNDQgMCAwIDAgMy41IDQwLjdjLTYuMiAwLTEyLjUuMS0xOC43LjMtOS4yLjktMTguNCAxLTI3LjYgMi41YTk5LjUgOTkuNSAwIDAgMS03LjgtNTMuNWMxLjQtMTIuNiA0LjItMjUuMSA4LjItMzcuMi42LTIgMi4zLTQuOCAxLjItNi44LTEuNC0yLjEtNC40LTEuNC01LjMuOC0zLjQgNi44LTYuNCAxMy44LTkgMjEtNS44IDE2LjgtMTEuMyAzMy4yLTExLjUgNTEuMi0uMiA5LjQgMSAxOC41IDMgMjcuN2ExMzAuMSAxMzAuMSAwIDAgMC00OSAxOC45IDcwLjYgNzAuNiAwIDAgMS0xNy0zNi4xIDEwNiAxMDYgMCAwIDEgNS01MiAxMTAgMTEwIDAgMCAxIDM1LjgtNTAuNCA3NCA3NCAwIDAgMSAzNS45LTE1LjNjMi4zLS4zIDUuNi4yIDcuNC0xLjYuOS0yLjctLjMtMy41LTIuNC00LjlhMjEwLjQgMjEwLjQgMCAwIDEgNDcuNS0yNC45IDI0OSAyNDkgMCAwIDEgMTY2LjMtMVpNMzI2LjQgMzYyYy0uMSAzLjUuNCA3IDAgMTAuNS0xLjcgNC40LTQuMSA4LjYtNiAxMy0yIDQuMy0yLjkgOC45LTQuNSAxMy4zYTY1IDY1IDAgMCAxIDEwLjUtMzYuOFoiLz48L2c+PC9nPjxnIHRyYW5zZm9ybT0idHJhbnNsYXRlKC0xNjEgLTgzKSI+PC9nPjwvZz48L3N2Zz4=",
+};
+const AVATAR_KEYS = ["sunny", "mint", "berry", "sky", "peach", "lime"];
+
+/* ===================== 全局状态 ===================== */
+const APP = {
+  me: "u" + Math.random().toString(36).slice(2, 8),
+  room: "",
+  role: "",              // host | guest
+  mqs: [],               // 每个中转站一条连接，同时挂着，哪条通用哪条（同一房间的人总会落在同一个站）
+  seenMid: new Set(),    // 同一条消息从多个中转站重复到达时只处理一次
+  midSeq: 0,
+  topic: "",
+  peers: {},             // 房间里的其他成员：peerId -> {pc, ctl, sigOut, jo, paired, ...}
+  pfById: {},            // 每个成员的资料 peerId -> {name, avatar}
+  jo: 0,                 // 我的加入顺序（房主 1，之后进来的依次变大）
+  hostId: "",            // 当前房主 id（房主退出会自动转让给别人）
+  needTimers: {},        // 催对方补传文件的重试定时器
+  partials: {},          // 传了一半的歌：id -> {parts, received, ts}，断线后从断点续传
+  peerStat: {},          // 对方播放状态：peerId -> {st, trk, ts}，用来提示「缓冲中 / 卡住了」
+  latById: {},           // 每个成员的 RTT 延迟（毫秒），成员列表里显示
+  statAt: 0,             // 上一次上报播放状态的时间（节流用）
+  paired: false,         // 至少有一个人直连成功（多人房间里是「派生值」）
+  offset: null,          // 对方时钟 - 我的时钟（毫秒）
+  bestRtt: Infinity,
+  pingTimer: null,
+  helloTimer: null,
+  applyRemote: false,
+  applyTimer: null,
+  remoteBase: null,      // {pos, ts, playing} 漂移校正基准
+  lib: [],               // 我的列表（长期保存：自己加过、收到过的歌都在这里）
+  tracks: [],            // 一起听歌单（每次进房间从空开始，两端同步，删歌只影响本歌单）
+  alias: {},             // 对方的歌曲 id -> 我本地的同一首歌 id
+  curId: "",
+  stateVer: 0,
+  lastBy: "",
+  plVer: 0,
+  plBy: "",
+  pendingTarget: null,   // 远程要我切到某首还没传过来的歌
+  pendTs: 0,             // pendingTarget 的记录时间（用来防止歌单还没同步时乱下第一首）
+  pendApply: null,       // 音频还没就绪时暂存的 {pos, playing}
+  lastStateApplyTs: 0,
+  unread: 0,             // 未读消息条数（决定红点）
+  shuffle: false,        // 随机播放开关
+  shuffleSeed: 0,        // 随机种子（两端用同一个种子洗牌，才能同步）
+  shuffleVer: 0,
+  repeat: 0,             // 0 顺序（播完最后一首停），1 列表循环，2 单曲循环
+  mode: "",              // ""=首页 | solo=单机听歌 | duet=一起听歌
+  pf: { name: "", avatar: "" },       // 我的资料（localStorage）
+  pls: [],               // 自建歌单 [{id,name,ids}]（仅单机模式用，localStorage）
+  plCur: "",             // 当前打开的自建歌单 id
+  playQ: [],             // 单机连播队列（歌曲 id，按当前界面顺序）
+  playQOn: false,        // 这个队列是不是用户手动定过的（清空后不要自动回退成整个曲库）
+  chooseFor: "",         // 正在「加到哪个歌单」的那首歌 id
+  plQuery: "",           // 歌单搜索词
+  plLimit: 120,          // 长歌单分批渲染：当前已渲染到第几首
+  sel: null,             // 批量选择：null=未开，Set=已选歌曲 id
+  lrcSize: "m",          // 歌词字号：s|m|l（持久化）
+  plTab: "duet",         // 歌单筛选：duet|lib|all|pls|pl|fav|recent|unheard
+  plFilter: "all",       // 歌单附加筛选：all|cover|nocover|lrc|nolrc|long
+  favTag: "",            // 收藏页分组筛选：""=全部，"#none"=未分组，其它=标签名
+  shufflePlayed: new Set(),  // 随机播放本轮已经听过的 trackKey（本轮不重复）
+  fadeArmed: false,          // 下一次 playing 才做淡入（切歌时置 true，缓冲恢复时不再淡入）
+  played: {},            // 听过历史：trackKey → 最近播放时间戳（localStorage）
+  stat: { total: 0, plays: {}, days: {} },  // 听歌统计（本机）：总次数 / 每首次数 / 每日次数
+  reorder: false,        // 歌单排序模式（拖动 / 上下移动）
+  sendQueue: [],         // 传歌排队 [{t, pid}]（一次只传一首，不并发）
+  sending: false,        // 当前是否正在传某一首
+  sendPaused: false,     // 手动暂停传歌（当前这首歌停在中途，继续时接着传）
+  curSend: null,         // 当前正在传的 {t, pid}，用于歌单里的传输进度条
+  xferOpen: false,       // 传歌队列是否展开
+  shareCard: "",         // 最近生成的歌单分享卡片（dataURL）
+  shareKind: "",         // 分享卡片类型：pl=歌单，lrc=歌词海报
+  posterTpl: 0,          // 歌词海报模板：0 经典 | 1 胶片 | 2 极简
+  tg: { total: 0, streak: 0, last: "", days: {}, sessions: 0 },  // 一起听累计统计（本机）
+  tgSession: 0,          // 本次一起听秒数
+  tgRoom: "",            // 已经计过次数/重置计时的房间
+  tgSavedAt: 0,          // 上次写入统计的时间
+  sleepEnd: 0,           // 睡眠定时：到这个时间戳自动暂停
+  sleepMin: 0,           // 当前选的定时分钟数（0 = 关）
+  sleepAfterTrack: false,// 定时到点后：false=渐弱暂停，true=播完当前这首再停
+  sleepPending: false,   // 已到点、正在等当前这首播完
+  norm: 0,               // 音量均衡：0=关，0.6=轻度，1=标准
+  speed: 1,              // 倍速播放（两端同步，持久化）
+  hadPeer: false,        // 本房间曾经连上过人（用来判断「对方离线」）
+  offlineSince: 0,       // 对方掉线的起始时间
+  peerDead: false,       // 对方长时间无响应，已降级为单机播放
+  peerDeadAt: 0,         // 开始降级的时间
+  bgSince: 0,            // 进入后台的时间（回前台时统一补一次界面）
+  chatRecent: [],        // 最近两条聊天，显示在主界面聊天入口下方
+  chatMsgs: [],          // 本机聊天记录（持久化，最近 80 条）
+  notify: { vib: true, snd: true },  // 新消息震动/提示音开关（持久化）
+  needSent: new Set(),   // 已经催过对方补传的歌曲 id
+  peerTracks: [],        // 预留
+  lrcCache: {},          // 对方发来的歌词原文（本地还没这首歌时先存着）
+  lrcIdx: -1,            // 当前高亮到第几行歌词
+  hintTimer: null,
+  lastWakeTs: 0,         // 上次网络恢复检查时间（防抖）
+};
+
+const audio = $("#audio");
+audio.setAttribute("playsinline", "true");
+try { APP.posterTpl = Number(localStorage.getItem("duet_poster_tpl_v1")) || 0; } catch (e) {}
+
+/* 版本号：每次发版都必须改这一行，设置里会显示，也方便确认是否更新成功 */
+const APP_VER = "1.33.0";
+window.APP_VER = APP_VER;
+
+/* ===== 连接诊断：保留最近 120 条事件，出问题时可以导出给开发者看 ===== */
+const DIAG = {
+  items: [],
+  push(tag, text) {
+    const s = String(text || "");
+    const last = this.items[this.items.length - 1];
+    if (last && last.text === s && Date.now() - last.ts < 1200) return;
+    this.items.push({ ts: Date.now(), tag: tag, text: s });
+    if (this.items.length > 120) this.items.splice(0, this.items.length - 120);
+    /* 面板正开着就实时刷新，关着就只存档 */
+    try {
+      if (UI.sheetDiag && UI.sheetDiag.classList.contains("on")) this.render();
+    } catch (e) {}
+  },
+  stamp(ts) {
+    const d = new Date(ts), p = (n) => String(n).padStart(2, "0");
+    return p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+  },
+  text() {
+    const head = "一起听 v" + APP_VER + " · " + new Date().toLocaleString() +
+      " · " + (navigator.onLine ? "在线" : "离线") +
+      " · 中转 " + (APP.mqs || []).filter((m) => m.alive()).length + "/" + (APP.mqs || []).length +
+      " · 房间 " + (APP.room || "-") + " · 成员 " + memberCount();
+    return [head].concat(this.items.map((x) => this.stamp(x.ts) + " [" + x.tag + "] " + x.text)).join("\n");
+  },
+  render() {
+    if (UI.diagLog) UI.diagLog.textContent = this.text();
+  },
+};
+window.DIAG = DIAG;
+
+const UI = {
+  dotConn: $("#dotConn"),
+  txtConn: $("#txtConn"),
+  codeWrap: $("#codeWrap"),
+  roomCode: $("#roomCode"),
+  inpCode: $("#inpCode"),
+  cardHome: $("#cardHome"),
+  cardConn: $("#cardConn"),
+  cardPlayer: $("#cardPlayer"),
+  sheetList: $("#sheetList"),
+  sheetChat: $("#sheetChat"),
+  sheetMembers: $("#sheetMembers"),
+  memList: $("#memList"),
+  memCount: $("#memCount"),
+  whoRow: $("#whoRow"),
+  emojiFly: $("#emojiFly"),
+  sheetScan: $("#sheetScan"),
+  sheetProfile: $("#sheetProfile"),
+  sheetChoose: $("#sheetChoose"),
+  sheetQr: $("#sheetQr"),
+  sheetSound: $("#sheetSound"),
+  sheetLook: $("#sheetLook"),
+  sheetTpl: $("#sheetTpl"),
+  tplBody: $("#tplBody"),
+  sheetUpdate: $("#sheetUpdate"),
+  updUrl: $("#updUrl"),
+  lanHubUrl: $("#lanHubUrl"),
+  lanHubStatus: $("#lanHubStatus"),
+  lanHubStatusText: $("#lanHubStatusText"),
+  lanHubDot: $("#lanHubDot"),
+  updAuto: $("#updAuto"),
+  updDesc: $("#updDesc"),
+  updStatus: $("#updStatus"),
+  updVer: $("#updVer"),
+  updNotes: $("#updNotes"),
+  updSheetStatus: $("#updSheetStatus"),
+  updProg: $("#updProg"),
+  updProgBar: $("#updProgBar"),
+  updNow: $("#updNow"),
+  updLater: $("#updLater"),
+  sheetDiag: $("#sheetDiag"),
+  sheetNet: $("#sheetNet"),
+  netGrid: $("#netGrid"),
+  netTip: $("#netTip"),
+  btnNet: $("#btnNet"),
+  btnNetPing: $("#btnNetPing"),
+  btnNetDiag: $("#btnNetDiag"),
+  sheetInfo: $("#sheetInfo"),
+  infoBody: $("#infoBody"),
+  sheetQueue: $("#sheetQueue"),
+  queueList: $("#queueList"),
+  queueCount: $("#queueCount"),
+  queueNow: $("#queueNow"),
+  nextUp: $("#nextUp"),
+  netOffTip: $("#netOffTip"),
+  queueClear: $("#queueClear"),
+  sheetShare: $("#sheetShare"),
+  shareImg: $("#shareImg"),
+  btnShareCard: $("#btnShareCard"),
+  shareSave: $("#shareSave"),
+  togetherChip: $("#togetherChip"),
+  listenCard: $("#listenCard"),
+  sheetLrc: $("#sheetLrc"),
+  fadeChips: $("#fadeChips"),
+  chatQuick: $("#chatQuick"),
+  btnAlignLag: $("#btnAlignLag"),
+  diagLog: $("#diagLog"),
+  btnDiag: $("#btnDiag"),
+  upTip: $("#upTip"),
+  btnSettings: $("#btnSettings"),
+  btnResume: $("#btnResume"),
+  peerStat: $("#peerStat"),
+  peerStatText: $("#peerStatText"),
+  btnPeerSync: $("#btnPeerSync"),
+  peerMark: $("#peerMark"),
+  btnSelect: $("#btnSelect"),
+  selBar: $("#selBar"),
+  selCount: $("#selCount"),
+  selAdd: $("#selAdd"),
+  selDel: $("#selDel"),
+  selCancel: $("#selCancel"),
+  btnSortMenu: $("#btnSortMenu"),
+  sortMenu: $("#sortMenu"),
+  btnLrcSize: $("#btnLrcSize"),
+  updDot: $("#updDot"),
+  updStatusText: $("#updStatusText"),
+  offlineTip: $("#offlineTip"),
+  offlineText: $("#offlineText"),
+  xferBar: $("#xferBar"),
+  xferText: $("#xferText"),
+  btnXferPause: $("#btnXferPause"),
+  btnXferMore: $("#btnXferMore"),
+  xferList: $("#xferList"),
+  chatPeek: $("#chatPeek"),
+  chatPeekList: $("#chatPeekList"),
+  themeChips: $("#themeChips"),
+  bgBox: $("#bgBox"),
+  bgDesc: $("#bgDesc"),
+  btnBg: $("#btnBg"),
+  sndOn: $("#sndOn"),
+  sndCall: $("#sndCall"),
+  sndNotice: $("#sndNotice"),
+  homeAvatar: $("#homeAvatar"),
+  homeName: $("#homeName"),
+  meAvatar: $("#meAvatar"),
+  meName: $("#meName"),
+  whoPeers: $("#whoPeers"),
+  whoCount: $("#whoCount"),
+  profPreview: $("#profPreview"),
+  profName: $("#profName"),
+  avatarGrid: $("#avatarGrid"),
+  chooseList: $("#chooseList"),
+  listTitle: $("#listTitle"),
+  qrBox: $("#qrBox"),
+  qrTip: $("#qrTip"),
+  plSearch: $("#plSearch"),
+  plFilterCount: $("#plFilterCount"),
+  lobbyBox: $("#lobbyBox"),
+  lobbyList: $("#lobbyList"),
+  lobbyCount: $("#lobbyCount"),
+  topRoomCode: $("#topRoomCode"),
+  scanList: $("#scanList"),
+  scanTotal: $("#scanTotal"),
+  scanPick: $("#scanPick"),
+  mask: $("#mask"),
+  btnOpenList: $("#btnOpenList"),
+  btnOpenChat: $("#btnOpenChat"),
+  chatDot: $("#chatDot"),
+  listCount: $("#listCount"),
+  toast: $("#toast"),
+  dotPill: $("#dotPill"),
+  pillText: $("#pillText"),
+  playlist: $("#playlist"),
+  txtListText: $("#txtListText"),
+  tipFallback: $("#tipFallback"),
+  rowRetryConn: $("#rowRetryConn"),
+  tagRole: $("#tagRole"),
+  songName: $("#songName"),
+  seek: $("#seek"),
+  tCur: $("#tCur"),
+  bufTag: $("#bufTag"),
+  tDur: $("#tDur"),
+  btnPlay: $("#btnPlay"),
+  lagVal: $("#lagVal"),
+  clockVal: $("#clockVal"),
+  vol: $("#vol"),
+  btnSleep: $("#btnSleep"),
+  btnSpeed: $("#btnSpeed"),
+  speedChips: $("#speedChips"),
+  stage: $("#stage"),
+  stageCover: $("#stageCover"),
+  stagePh: $("#stagePh"),
+  stageName: $("#stageName"),
+  stageArtist: $("#stageArtist"),
+  stageLyr: $("#stageLyr"),
+  stagePeer: $("#stagePeer"),
+  stageSeek: $("#stageSeek"),
+  stageCur: $("#stageCur"),
+  stageDur: $("#stageDur"),
+  stagePlay: $("#stagePlay"),
+  stageSpeedRow: $("#stageSpeedRow"),
+  sndWifiOnly: $("#sndWifiOnly"),
+  lyrics: $("#lyrics"),
+  chatList: $("#chatList"),
+  chatInput: $("#chatInput"),
+  verLine: $("#verLine"),
+};
+
+if (UI.verLine) UI.verLine.textContent = "一起听 v" + APP_VER;
+
+function setConn(text, state) {
+  if (window.DIAG) DIAG.push("状态", text);
+  UI.txtConn.textContent = text;
+  UI.dotConn.className = "dot" + (state ? " " + state : "");
+}
+function show(el, yes) { el.classList.toggle("hidden", !yes); }
+
+/* 连接成功后切到主界面，连接页收起 */
+function enterMain() {
+  show(UI.cardConn, false);
+  show(UI.cardPlayer, true);
+  try { applyModeChrome(); } catch (e) {}   // 顶栏按钮文案按「房间内 / 首页」刷新
+  renderQuickBar();
+  if (APP.mode === "solo") { setPill("单机听歌", "ok"); return; }
+  setPill(APP.paired ? ("已连接 · " + memberCount() + " 人") : "等待其他人加入",
+    APP.paired ? "ok" : "warn blink");
+}
+function setPill(text, state) {
+  if (!UI.pillText) return;
+  UI.pillText.textContent = text;
+  UI.dotPill.className = "dot" + (state ? " " + state : "");
+}
+
+/* ===================== 首页：模式切换 ===================== */
+function applyModeChrome() {
+  document.body.classList.toggle("mode-solo", APP.mode === "solo");
+  document.body.classList.toggle("mode-duet", APP.mode === "duet");
+  if (UI.listTitle) UI.listTitle.textContent = APP.mode === "solo" ? "我的音乐" : "歌单";
+  syncTabs();
+  syncListCount();
+  renderProfile();
+  renderQuickBar();
+  renderPlayModeBtn();       // 进/回播放页时按当前 shuffle / repeat 复原按钮文案
+  if (APP.mode === "solo") setPill("单机听歌", "ok");
+  /* 房间里把左上角按钮写清楚是「退出」，别让人找不到退路 */
+  const _bh = $("#btnBackHome");
+  if (_bh) {
+    const inRoom = APP.mode === "duet" && !!APP.room;
+    _bh.textContent = inRoom ? "‹ 退出" : "‹ 首页";
+    _bh.title = inRoom ? "退出一起听房间" : "返回首页";
+    _bh.classList.toggle("danger", inRoom);
+  }
+}
+function syncTabs() {
+  document.querySelectorAll(".chip[data-tab]").forEach((el) => {
+    el.classList.toggle("on", el.getAttribute("data-tab") === APP.plTab);
+  });
+}
+function enterSolo() {
+  APP.autoRejoin = false;
+  /* 从首页回来时如果歌还在放，保留队列，别让「清空过队列」的状态又被填满 */
+  const keepQ = !!(APP.curId && audio.src && !audio.paused);
+  APP.mode = "solo";
+  APP.plTab = "all";
+  APP.plCur = "";
+  if (!keepQ) {
+    APP.playQ = [];
+    APP.playQOn = false;
+  }
+  APP.reorder = false;
+  APP.plQuery = "";
+  if (UI.plSearch) UI.plSearch.value = "";
+  APP.qQuery = "";
+  if ($("#qSearch")) $("#qSearch").value = "";
+  show(UI.cardHome, false);
+  show(UI.cardConn, false);
+  show($("#cardPls"), false);
+  show(UI.cardPlayer, true);
+  applyModeChrome();
+  renderPlaylist();
+  toast("单机听歌：点歌就听，按当前列表连播", 3200);
+  syncBackGuard();
+}
+function enterDuet() {
+  APP.autoRejoin = false;
+  /* 单机还在放就直接进房间的话，两边会一起响。进房间先把本机的声音收干净 */
+  if (audio.src) {
+    APP.wantPlaying = false;
+    try { cancelPendingNext(); } catch (e) {}
+    cancelFade();
+    try { audio.pause(); } catch (e) {}
+    try { applyVol(); } catch (e) {}
+  }
+  APP.mode = "duet";
+  APP.plTab = "duet";
+  APP.plCur = "";
+  APP.playQ = [];
+  APP.playQOn = false;
+  APP.reorder = false;
+  APP.plQuery = "";
+  if (UI.plSearch) UI.plSearch.value = "";
+  APP.qQuery = "";
+  if ($("#qSearch")) $("#qSearch").value = "";
+  resetSessionQueue();
+  show(UI.cardHome, false);
+  show(UI.cardConn, true);
+  show($("#cardPls"), false);
+  show(UI.cardPlayer, false);
+  show($("#rowGoListen"), false);
+  show($("#rowCancelJoin"), false);
+  applyModeChrome();
+  /* 每次进「一起听」都从干净状态开始：别把上一次的「重连中 / 第 N 次重试」
+     和按灰了的按钮带过来 */
+  resetConnButtons();
+  show(UI.rowRetryConn, false);
+  setConn("未连接", "");
+  enterList();
+  syncBackGuard();
+}
+function leaveDuet() {
+  /* 不再弹原生 confirm：安卓 WebView 里原生弹窗一出现，界面就像卡死了一样；
+     按钮本身就写着「退出」，点了就是要走，直接退。 */
+  dropRoom();
+  return true;
+}
+/* 建房 / 加入按钮只在「本次连接进行中」临时置灰，防止连点；
+   不管成功还是失败都必须放开，否则退房之后再建房就永远点不动了 */
+function resetConnButtons() {
+  const a = $("#btnCreate"), b = $("#btnJoin");
+  if (a) a.disabled = false;
+  if (b) b.disabled = false;
+}
+/* 真正清空房间：先跟其他人打个招呼，再拆连接 */
+function dropRoom() {
+  /* 散场先记一笔历史，这时候 peers / 队列 还在 */
+  try { duetSessionEnd(); } catch (e) {}
+  afRelease();
+  focusUnduck();
+  if (APP.room && APP.mqs.length) {
+    /* 房主走的时候顺便指定接任的人，剩下的人就不用猜了 */
+    const next = APP.role === "host" ? nextHostId() : "";
+    try { publish({ k: "bye", from: APP.me, next: next || undefined }); } catch (e) {}
+    if (APP.role === "host") {
+      try { publishRaw(LOBBY_TOPIC, JSON.stringify(lobbyPayload("bye"))); } catch (e) {}
+    }
+  }
+  Object.keys(APP.peers).forEach((id) => {
+    const p = APP.peers[id];
+    p.closing = true;
+    try { closePeerConn(p, true); } catch (e) {}
+  });
+  APP.peers = {};
+  APP.pfById = {};
+  APP.peerStat = {};
+  APP.latById = {};
+  APP._seenJoin = {};
+  APP.sendQueue = [];
+  APP.sending = false;
+  APP.sendPaused = false;
+  APP.curSend = null;
+  APP.xferOpen = false;
+  APP.tgRoom = "";
+  APP.tgSession = 0;
+  try { tgSave(); } catch (e) {}
+  APP.hadPeer = false;
+  APP.offlineSince = 0;
+  APP.roomSince = 0;
+  APP.chatRecent = [];
+  try { renderChatPeek(); renderXferBar(); renderOfflineTick(); } catch (e) {}
+  APP.needTimers = {};
+  APP.needSent.clear();
+  closeMqs();
+  try { closeLobbyClient(); } catch (e) {}
+  try { stopLobbyAd(); } catch (e) {}
+  clearInterval(APP.helloTimer);
+  clearInterval(APP.pingTimer);
+  APP.helloTimer = null;
+  APP.pingTimer = null;
+  APP.room = "";
+  /* 作废所有还在路上的「进房尝试」：它们的失败回调不许再动当前状态 */
+  APP.roomSeq = (APP.roomSeq || 0) + 1;
+  APP.autoRejoin = false;
+  try { clearTimeout(_autoRejoinTimer); } catch (e) {}
+  _autoRejoinTimer = null;
+  APP.duetJoinTs = 0;
+  APP.role = "";
+  APP.hostId = "";
+  APP.jo = 0;
+  APP.paired = false;
+  clearLastRoom();
+  show($("#rowGoListen"), false);
+  show($("#rowCancelJoin"), false);
+  show(UI.rowRetryConn, false);
+  /* 建房 / 加入按钮统一复位：以前只在失败时才放开，成功进过一次房之后
+     这两个按钮就永远是灰的 —— 退出房间后再想建房、加房，点了完全没反应。 */
+  resetConnButtons();
+  setConn("未连接", "");
+  setPill("未连接", "");
+  renderWho();
+  keepQueueToLib();          // 散场前把这次一起听的歌留一份到「我的歌曲」
+  resetSessionQueue();
+  try { renderDuetSaveTip(); } catch (e) {}
+  try { showDuetReport(); } catch (e) {}
+}
+
+/* 退出房间前：本机有文件（上传的 / 收到的 / 引用的）的歌，留一份到「我的歌曲」 */
+function keepQueueToLib() {
+  if (!APP.tracks.length || !APP.lib) return 0;
+  let n = 0;
+  APP.tracks.forEach((t) => {
+    if (!t || !t.id) return;
+    if (!(t.blob || t.url || t.ref)) return;
+    if (APP.lib.some((x) => x.id === t.id || trackKey(x) === trackKey(t))) return;
+    APP.lib.push(t);
+    try { saveTrack(t); } catch (e) {}
+    n++;
+  });
+  if (n) toast("已把本次一起听的 " + n + " 首存到「我的歌曲」");
+  return n;
+}
+function goHome() {
+  /* 单机听歌时回首页不该把歌掐掉：首页右下角有迷你播放条，点它能回去。
+     以前这里是无条件 audio.pause()，而且没清 wantPlaying——
+     于是「回首页 → 音乐停 → 再点播放」会撞上一个自相矛盾的状态，按钮像失灵。 */
+  const wasInRoom = APP.mode === "duet" && !!APP.room;
+  if (wasInRoom && !leaveDuet()) return;
+  /* 判据不能看 APP.mode —— 回首页本身就会把 mode 清空，第二次再回首页时它已经是 "" 了。
+     于是「播放中 → 回首页 → 进我的歌单 → 从歌单页退出」这一路，退出那一下被判成「没在播」，
+     音乐被无条件 pause、wantPlaying 被清、队列也被清空 —— 表现就是「从我的歌单页退出，歌就停了」。
+     现在只看「真的在放 / 正打算放」；从房间退出来的那种才必须停干净。 */
+  const keepPlaying = !wasInRoom && !!audio.src && (!audio.paused || !!APP.wantPlaying);
+  APP.mode = "";
+  if (!keepPlaying) {
+    APP.playQ = [];
+    APP.playQOn = false;
+    /* 退出房间 / 本来就没在播：停就停干净，别留下「已经暂停了但还说要播」的尾巴 */
+    APP.wantPlaying = false;
+    try { cancelPendingNext(); } catch (e) {}
+    cancelFade();
+    try { audio.pause(); } catch (e) {}
+    try { afRelease(); } catch (e) {}
+    try { applyVol(); } catch (e) {}
+  }
+  show(UI.cardHome, true);
+  show(UI.cardConn, false);
+  show($("#cardPls"), false);
+  show(UI.cardPlayer, false);
+  document.body.classList.remove("mode-solo", "mode-duet");
+  renderProfile();
+  try { renderMini(); } catch (e) {}
+  try { renderBotBar(); } catch (e) {}
+  try { mediaSync(); } catch (e) {}
+  syncBackGuard();
+}
+
+/* ===== 上次房间：刷新 / 被杀后台后自动回去 ===== */
+const ROOM_KEY = "duet_last_room_v1";
+function saveLastRoom() {
+  try {
+    if (!APP.room) return;
+    localStorage.setItem(ROOM_KEY, JSON.stringify({ room: APP.room, me: APP.me, ts: Date.now() }));
+  } catch (e) {}
+}
+function clearLastRoom() {
+  try { localStorage.removeItem(ROOM_KEY); } catch (e) {}
+}
+let _autoRejoinTimer = null;
+function abortAutoRejoin(msg) {
+  APP.autoRejoin = false;
+  clearTimeout(_autoRejoinTimer);
+  _autoRejoinTimer = null;
+  if (APP.mode !== "duet") return;
+  try { dropRoom(); } catch (e) {}
+  APP.mode = "";
+  APP.playQ = [];
+  APP.playQOn = false;
+  show(UI.cardHome, true);
+  show(UI.cardConn, false);
+  show($("#cardPls"), false);
+  show(UI.cardPlayer, false);
+  document.body.classList.remove("mode-solo", "mode-duet");
+  renderProfile();
+  syncBackGuard();
+  if (msg) toast(msg, 3600);
+}
+function tryAutoRejoin() {
+  if (APP.mode || APP.room) return;
+  /* 只有「页面刷新」才回到上次的房间。
+     App 从桌面图标冷启动（navigation 类型是 navigate）一律回首页——
+     否则上次的房间早就散了，用户会卡在一个进不去也退不出的等待界面里。 */
+  let navType = "";
+  try { navType = (performance.getEntriesByType("navigation")[0] || {}).type || ""; } catch (e) {}
+  if (navType !== "reload") { clearLastRoom(); return; }
+  let s = null;
+  try { s = JSON.parse(localStorage.getItem(ROOM_KEY) || "null"); } catch (e) {}
+  if (!s || !s.room || !s.me || Date.now() - Number(s.ts || 0) > 2 * 3600 * 1000) {
+    clearLastRoom();
+    return;
+  }
+  APP.me = String(s.me);      // 用回上次的身份，对方看到还是你
+  toast("正在回到上次的房间 " + s.room + "…", 2600);
+  enterDuet();
+  APP.autoRejoin = true;
+  UI.inpCode.value = s.room;
+  joinRoomByCode();
+  /* 兜底：10 秒还没进到房间（房间散了 / 连不上），自动退回首页，绝不把人困住 */
+  clearTimeout(_autoRejoinTimer);
+  _autoRejoinTimer = setTimeout(() => {
+    if (!APP.autoRejoin) return;
+    if (APP.paired) { APP.autoRejoin = false; return; }
+    abortAutoRejoin("上次的房间已经散了，已帮你回到首页");
+  }, 10000);
+}
+
+/* ===================== 个人资料（头像 + 用户名） ===================== */
+function defaultAvatar() {
+  const keys = AVATAR_KEYS.filter((k) => AVATARS[k]);
+  if (!keys.length) return "";
+  let h = 0;
+  for (let i = 0; i < APP.me.length; i++) h = (h * 31 + APP.me.charCodeAt(i)) >>> 0;
+  return AVATARS[keys[h % keys.length]];
+}
+function loadProfile() {
+  let p = null;
+  try { p = JSON.parse(localStorage.getItem("duet_profile_v1") || "null"); } catch (e) {}
+  APP.pf = {
+    name: (p && String(p.name || "").slice(0, 12)) || "",
+    avatar: (p && String(p.avatar || "")) || "",
+  };
+  if (!APP.pf.avatar) APP.pf.avatar = defaultAvatar();
+}
+function saveProfileStore() {
+  try {
+    localStorage.setItem("duet_profile_v1", JSON.stringify({
+      name: APP.pf.name || "", avatar: APP.pf.avatar || "",
+    }));
+  } catch (e) {}
+}
+function renderProfile() {
+  const myAva = APP.pf.avatar || defaultAvatar();
+  if (UI.homeAvatar) UI.homeAvatar.src = myAva;
+  if (UI.homeName) UI.homeName.textContent = APP.pf.name || "设置资料";
+  if (UI.meAvatar) UI.meAvatar.src = myAva;
+  if (UI.meName) UI.meName.textContent = APP.pf.name || "我";
+  renderWho();
+}
+/* 顶栏的成员行：我 + 房间里的另一个人（一起听固定 2 人）+ 人数 */
+function renderWho() {
+  if (!UI.whoPeers) return;
+  const ps = Object.keys(APP.peers).map((id) => APP.peers[id]);
+  const n = 1 + ps.length;
+  if (UI.whoCount) {
+    UI.whoCount.textContent = n + "/" + MAX_MEMBERS;
+    UI.whoCount.classList.toggle("full", n >= MAX_MEMBERS);
+  }
+  UI.whoPeers.innerHTML = ps.map((p) => {
+    const pf = peerPfOf(p.id);
+    const name = esc(pf.name || "对方");
+    const ava = esc(pf.avatar || defaultAvatar());   /* 对方可控字段，进属性前必须转义 */
+    const host = p.id === APP.hostId ? '<span class="tag" style="padding:1px 5px;font-size:10px">房主</span>' : "";
+    return '<div class="whoItem"><span>' + name + "</span>" + host +
+      '<img class="avatar" src="' + ava + '" alt="" /></div>';
+  }).join("");
+  if (sheetOn("members")) renderMembers();
+}
+function peerPfOf(id) { return (id && APP.pfById[id]) || { name: "", avatar: "" }; }
+function nameOf(id) {
+  if (id === APP.me) return APP.pf.name || "你";
+  return peerPfOf(id).name || "对方";
+}
+function peerOnline(p) {
+  if (!p || p.closing) return false;
+  return !!p.paired || (!!p.lastPong && Date.now() - p.lastPong < 12000);
+}
+function peerLat(id) {
+  const v = APP.latById[id];
+  return (typeof v === "number" && isFinite(v)) ? Math.max(0, Math.round(v)) : null;
+}
+/* 房间成员面板：房主/房员、在线状态、延迟；房主可以在这里移交 */
+function renderMembers() {
+  if (!UI.memList) return;
+  const n = memberCount();
+  if (UI.memCount) UI.memCount.textContent = n + "/" + MAX_MEMBERS;
+  if (UI.memTip) {
+    UI.memTip.textContent = n >= MAX_MEMBERS
+      ? "一来齐就满了（一起听只支持两个人）"
+      : "一起听只支持两个人：你 + 一位朋友。人来齐了别人就进不来了。";
+  }
+  const amHost = APP.hostId === APP.me;
+  const rows = [{
+    id: APP.me, me: true, name: APP.pf.name || "我", ava: APP.pf.avatar || defaultAvatar(),
+    host: amHost, online: true, lat: null,
+  }];
+  peerList().forEach((p) => {
+    rows.push({
+      id: p.id, me: false, name: peerPfOf(p.id).name || "对方",
+      ava: peerPfOf(p.id).avatar || defaultAvatar(),
+      host: p.id === APP.hostId, online: peerOnline(p), lat: peerLat(p.id),
+    });
+  });
+  UI.memList.innerHTML = rows.map((r) => {
+    const tagHost = r.host ? '<span class="memTag owner">房主</span>' : '<span class="memTag">房员</span>';
+    const tagMe = r.me ? '<span class="memTag me">我</span>' : "";
+    const lat = r.me ? "本机" : (r.lat == null ? "延迟 —" : "延迟 " + r.lat + "ms");
+    const btn = (!r.me && amHost)
+      ? '<button class="topBtn memBtn" data-xfer="' + esc(r.id) + '">移交房主</button>' : "";
+    return '<div class="memItem"><img class="avatar" src="' + esc(r.ava) + '" alt="" />' +
+      '<div class="memMain"><div class="memName">' + esc(r.name) + tagMe + tagHost + "</div>" +
+      '<div class="memMeta"><span class="memDot' + (r.online ? "" : " warn") + '"></span>' +
+      (r.online ? "在线" : "连接中") + ' · <span class="memLat">' + lat + "</span></div></div>" +
+      btn + "</div>";
+  }).join("");
+  renderTogetherCard();
+}
+function openMembers() { renderMembers(); openSheet("members"); }
+
+/* ===== 一起听计时 / 连续听歌徽章（只在本机累计，跨房间保留） ===== */
+const TOG_KEY = "duet_together_v1";
+function tgDay(ts) {
+  const d = new Date(ts || Date.now());
+  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+}
+function tgLoad() {
+  let o = null;
+  try { o = JSON.parse(localStorage.getItem(TOG_KEY) || "null"); } catch (e) {}
+  if (!o || typeof o !== "object") return;
+  const num = (v) => (typeof v === "number" && isFinite(v) && v >= 0 ? Math.floor(v) : 0);
+  APP.tg.total = num(o.total);
+  APP.tg.streak = num(o.streak);
+  APP.tg.sessions = num(o.sessions);
+  if (typeof o.last === "string") APP.tg.last = o.last;
+  if (o.days && typeof o.days === "object") {
+    const out = {};
+    Object.keys(o.days).forEach((k) => {
+      const v = num(o.days[k]);
+      if (v > 0) out[k] = v;
+    });
+    APP.tg.days = out;
+  }
+}
+function tgSave() {
+  try {
+    const days = APP.tg.days || {};
+    const keys = Object.keys(days).sort();
+    if (keys.length > 120) keys.slice(0, keys.length - 120).forEach((k) => { delete days[k]; });
+    APP.tgSavedAt = Date.now();
+    localStorage.setItem(TOG_KEY, JSON.stringify({
+      total: APP.tg.total || 0, streak: APP.tg.streak || 0, last: APP.tg.last || "",
+      days: days, sessions: APP.tg.sessions || 0,
+    }));
+  } catch (e) {}
+}
+function tgEnsureToday() {
+  const today = tgDay();
+  if (APP.tg.last === today) return;
+  const y = new Date();
+  y.setDate(y.getDate() - 1);
+  APP.tg.streak = APP.tg.last === tgDay(y) ? (APP.tg.streak || 0) + 1 : 1;
+  APP.tg.last = today;
+}
+function tgNewSession() {
+  if (!APP.room || APP.mode !== "duet") return;
+  if (APP.tgRoom === APP.room) return;
+  APP.tgRoom = APP.room;
+  APP.tgSession = 0;
+  APP.tg.sessions = (APP.tg.sessions || 0) + 1;
+  tgSave();
+}
+function fmtTogether(sec) {
+  sec = Math.max(0, Math.floor(sec || 0));
+  if (sec < 60) return sec + " 秒";
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60);
+  return h ? h + " 小时" + (m ? " " + m + " 分" : "") : m + " 分";
+}
+function tgBadges() {
+  const t = APP.tg || {};
+  const st = t.streak || 0;
+  return [
+    { n: "首听", on: (t.total || 0) >= 60 },
+    { n: "1 小时", on: (t.total || 0) >= 3600 },
+    { n: "10 小时", on: (t.total || 0) >= 36000 },
+    { n: "100 小时", on: (t.total || 0) >= 360000 },
+    { n: "连续 3 天", on: st >= 3 },
+    { n: "连续 7 天", on: st >= 7 },
+    { n: "连续 30 天", on: st >= 30 },
+  ];
+}
+function renderTogetherChip() {
+  if (!UI.togetherChip) return;
+  const inRoom = !!(APP.room && APP.mode === "duet");
+  UI.togetherChip.classList.toggle("hidden", !inRoom);
+  if (!inRoom) return;
+  UI.togetherChip.textContent = "🕒 一起听 " + fmtTogether(APP.tgSession);
+}
+function renderTogetherCard() {
+  if (!UI.listenCard) return;
+  if (APP.mode !== "duet") { UI.listenCard.classList.add("hidden"); return; }
+  UI.listenCard.classList.remove("hidden");
+  const badges = tgBadges().map((x) =>
+    '<span class="badgeChip' + (x.on ? " on" : "") + '">' + x.n + "</span>").join("");
+  UI.listenCard.innerHTML =
+    '<div class="listenNums">' +
+      "<div><b>" + fmtTogether(APP.tgSession) + "</b><span>本次一起听</span></div>" +
+      "<div><b>" + fmtTogether(APP.tg.total) + "</b><span>累计时长</span></div>" +
+      "<div><b>" + (APP.tg.streak || 0) + " 天</b><span>连续听歌</span></div>" +
+      "<div><b>" + (APP.tg.sessions || 0) + " 次</b><span>一起听次数</span></div>" +
+    "</div><div class=\"badgeRow\">" + badges + "</div>";
+}
+function tgTick() {
+  if (UI.togetherChip) UI.togetherChip.classList.toggle("hidden", !(APP.room && APP.mode === "duet"));
+  const on = !!(APP.room && APP.mode === "duet" && !audio.paused && !audio.ended &&
+    document.visibilityState === "visible");
+  if (!on) { renderTogetherChip(); return; }
+  tgEnsureToday();
+  APP.tgSession = (APP.tgSession || 0) + 1;
+  APP.tg.total = (APP.tg.total || 0) + 1;
+  const k = tgDay();
+  APP.tg.days[k] = (APP.tg.days[k] || 0) + 1;
+  if (Date.now() - (APP.tgSavedAt || 0) > 15000) tgSave();
+  renderTogetherChip();
+}
+tgLoad();
+setInterval(tgTick, 1000);
+window.addEventListener("pagehide", () => { try { tgSave(); } catch (e) {} });
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") { try { tgSave(); } catch (e) {} }
+});
+
+/* ===================== 一起听历史 + 共同歌单（v1.22.4） ===================== */
+const DUET_HIST_KEY = "duet_duet_hist_v1";
+function stripExt(n) { return String(n || "").replace(/\.[a-z0-9]{2,5}$/i, ""); }
+function duetHistLoad() {
+  let a = [];
+  try { a = JSON.parse(localStorage.getItem(DUET_HIST_KEY) || "[]"); } catch (e) {}
+  APP.duetHist = (Array.isArray(a) ? a : []).filter((x) => x && x.ts && Array.isArray(x.tracks)).slice(0, 30);
+}
+function duetHistSave() {
+  try { localStorage.setItem(DUET_HIST_KEY, JSON.stringify((APP.duetHist || []).slice(0, 30))); } catch (e) {}
+}
+/* 散场时记一笔：和谁、听了多久、听了哪些歌（只存歌名，不存音频） */
+function duetSessionEnd() {
+  /* 退出房间可能被多条路径触发，5 秒内同一场只记一次 */
+  if (!APP.room) return;
+  if (APP._duetHistAt && Date.now() - APP._duetHistAt < 5000) return;
+  APP._duetHistAt = Date.now();
+  const tracks = (APP.tracks || []).filter((t) => t && t.name);
+  if (!tracks.length) return;
+  const peers = Object.keys(APP.pfById || {})
+    .map((id) => String((APP.pfById[id] || {}).name || "").trim())
+    .filter(Boolean).slice(0, 4);
+  const dur = Math.max(0, Math.round((Date.now() - (APP.duetJoinTs || Date.now())) / 1000));
+  /* 没人来过、又是秒退的房间不算一次 */
+  if (!peers.length && dur < 120) return;
+  const rec = {
+    ts: Date.now(), room: APP.room || "", dur: dur, peers: peers,
+    tracks: tracks.slice(0, 200).map((t) => ({
+      n: String(t.name || "").slice(0, 80),
+      a: String(t.artist || "").slice(0, 60),
+    })),
+  };
+  APP.duetHist.unshift(rec);
+  if (APP.duetHist.length > 30) APP.duetHist.length = 30;
+  duetHistSave();
+  if (rec.tracks.length >= 2) APP.pendingDuet = rec;
+  /* v1.23.0：顺手攒一份本次房间的小报告，散场后弹出来 */
+  try {
+    const reqs = {};
+    tracks.forEach((t) => {
+      if (!t || !t.req) return;
+      const who = t.reqId === APP.me ? "我" : String(t.req).slice(0, 12);
+      reqs[who] = (reqs[who] || 0) + 1;
+    });
+    APP.lastDuetReport = {
+      ts: rec.ts, dur: dur, tracks: rec.tracks.length, peers: peers.slice(), reqs: reqs,
+      room: rec.room,
+    };
+  } catch (e) {}
+}
+/* 把历史里的歌名对回现在的曲库，存成歌单；能对上几首存几首 */
+function duetHistToPl(rec) {
+  if (!rec || !Array.isArray(rec.tracks)) return null;
+  const ids = [];
+  rec.tracks.forEach((x) => {
+    const nm = stripExt(x.n).toLowerCase();
+    const hit = APP.lib.find((t) => stripExt(t.name).toLowerCase() === nm &&
+      (!x.a || !t.artist || String(t.artist).toLowerCase() === String(x.a).toLowerCase())) ||
+      APP.lib.find((t) => stripExt(t.name).toLowerCase() === nm);
+    if (hit && ids.indexOf(hit.id) < 0) ids.push(hit.id);
+  });
+  if (!ids.length) return null;
+  const d = new Date(rec.ts || Date.now());
+  const pl = newPlaylist("一起听 · " + (d.getMonth() + 1) + "/" + d.getDate());
+  pl.ids = ids;
+  pl.intro = "一起听 " + fmtTogether(rec.dur || 0);
+  savePls();
+  return pl.id;
+}
+function renderDuetHist() {
+  const box = $("#duetHistBody");
+  if (!box) return;
+  const list = APP.duetHist || [];
+  if (!list.length) {
+    box.innerHTML = '<div class="plEmpty">还没有一起听的记录<br>一起听一次就会记在这里</div>';
+    return;
+  }
+  box.innerHTML = list.map((r, i) => {
+    const d = new Date(r.ts || Date.now());
+    const when = (d.getMonth() + 1) + "月" + d.getDate() + "日 " +
+      String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+    const peers = (r.peers || []).filter(Boolean).slice(0, 4).join("、") || "对方";
+    const tr = r.tracks || [];
+    const names = tr.slice(0, 5).map((x) => x.n).join(" / ");
+    return '<div class="dhItem"><div class="dhTop"><b>' + esc(when) + "</b><span>" + fmtTogether(r.dur || 0) + "</span></div>" +
+      '<div class="dhMeta">和 ' + esc(peers) + " · 房间 " + esc(r.room || "-") + " · " + tr.length + " 首</div>" +
+      '<div class="dhMeta">' + esc(names) + (tr.length > 5 ? " …" : "") + "</div>" +
+      '<div class="dhBtns"><button class="btn" data-dh="save" data-i="' + i + '">存成歌单</button>' +
+      '<button class="btn primary" data-dh="play" data-i="' + i + '">重播这次</button></div></div>';
+  }).join("");
+}
+function playDuetHist(i) {
+  const rec = APP.duetHist[i];
+  if (!rec) return;
+  if (APP.mode === "duet") { hint("正在一起听，先退出房间再重播历史歌单", 3500); return; }
+  const pid = duetHistToPl(rec);
+  if (!pid) { hint("这次听的歌现在不在曲库里，先把文件加回来", 4000); return; }
+  closeSheets();
+  if (APP.mode !== "solo") enterSolo();
+  openPlaylist(pid);
+  renderPlaylist();
+  const list = plsTracks(pid);
+  if (list.length) selectTrack(list[0].id, true);
+}
+function renderDuetSaveTip() {
+  const bar = $("#duetSaveTip");
+  if (!bar) return;
+  const rec = APP.pendingDuet;
+  if (!rec) { bar.classList.add("hidden"); return; }
+  const txt = $("#duetSaveTipText");
+  if (txt) txt.textContent = "上次一起听有 " + (rec.tracks || []).length + " 首歌，要不要存成共同歌单？";
+  bar.classList.remove("hidden");
+}
+APP.duetHist = APP.duetHist || [];
+APP.pendingDuet = null;
+duetHistLoad();
+(function initDuetHist() {
+  const c = $("#closeDuetHist");
+  if (c) c.onclick = () => closeSheets();
+  const box = $("#duetHistBody");
+  if (box) box.onclick = (e) => {
+    const b = e.target.closest("[data-dh]");
+    if (!b) return;
+    const i = Number(b.getAttribute("data-i")) || 0;
+    if (b.getAttribute("data-dh") === "play") playDuetHist(i);
+    else {
+      const pid = duetHistToPl(APP.duetHist[i]);
+      toast(pid ? "已存成歌单，在「歌单」里能找到" : "这些歌现在不在曲库里");
+    }
+  };
+  ["btnDuetHist", "btnDuetHist2"].forEach((id) => {
+    const b = $("#" + id);
+    if (b) b.onclick = () => { renderDuetHist(); openSheet("duetHist"); };
+  });
+  const yes = $("#duetSaveYes");
+  if (yes) yes.onclick = () => {
+    const pid = duetHistToPl(APP.pendingDuet);
+    APP.pendingDuet = null;
+    renderDuetSaveTip();
+    toast(pid ? "已存成共同歌单" : "这些歌现在不在曲库里");
+  };
+  const no = $("#duetSaveNo");
+  if (no) no.onclick = () => { APP.pendingDuet = null; renderDuetSaveTip(); };
+})();
+
+/* ===================== 歌手 / 专辑聚合交互（v1.23.0） ===================== */
+(function initGroupSheet() {
+  const c = $("#closeGroup");
+  if (c) c.onclick = () => closeSheets();
+  const chips = $("#grpChips");
+  if (chips) chips.onclick = (e) => {
+    const b = e.target.closest("[data-gk]");
+    if (!b) return;
+    _grpKind = b.getAttribute("data-gk") || "artist";
+    _grpOpen = "";
+    renderGroups();
+  };
+  const body = $("#grpBody");
+  if (body) body.onclick = (e) => {
+    const trow = e.target.closest("[data-gt]");
+    if (trow) { playGroupTrack(trow.getAttribute("data-gt")); return; }
+    const pb = e.target.closest("[data-gplay]");
+    if (pb) {
+      const ts = grpMap(_grpKind).get(pb.getAttribute("data-gplay")) || [];
+      if (ts[0]) playGroupTrack(ts[0].id);
+      return;
+    }
+    const row = e.target.closest("[data-grp]");
+    if (row) {
+      const k = row.getAttribute("data-grp");
+      _grpOpen = _grpOpen === k ? "" : k;
+      renderGroups();
+    }
+  };
+})();
+
+/* ===================== 房间结束小报告（v1.23.0） ===================== */
+function showDuetReport() {
+  const rep = APP.lastDuetReport;
+  if (!rep) return;
+  APP.lastDuetReport = null;
+  APP.repData = rep;
+  APP.repCard = "";
+  const box = $("#duetRepBody");
+  if (!box) return;
+  const reqs = rep.reqs || {};
+  const keys = Object.keys(reqs).sort((a, b) => reqs[b] - reqs[a]);
+  box.innerHTML =
+    '<div class="repHero"><div class="repBig">' + esc(fmtTogether(rep.dur)) + "</div>" +
+      '<div class="repSub">一起听了这么久</div></div>' +
+    '<div class="repGrid">' +
+      '<div class="repCell"><b>' + rep.tracks + "</b><span>首进了歌单</span></div>" +
+      '<div class="repCell"><b>' + (rep.peers.length + 1) + "</b><span>个人在场</span></div>" +
+    "</div>" +
+    (keys.length ? '<div class="repSec"><div class="repSecT">点歌分布</div><div class="repChips">' +
+      keys.map((k) => '<span class="repChip">' + esc(k) + " · " + reqs[k] + " 首</span>").join("") +
+      "</div></div>" : "") +
+    (rep.peers.length ? '<div class="repSec"><div class="repSecT">一起听的人</div><div class="repNames">' +
+      rep.peers.map(esc).join("、") + "</div></div>" : "");
+  const img = $("#duetRepImg");
+  if (img) { img.classList.add("hidden"); img.removeAttribute("src"); }
+  openSheet("duetRep");
+}
+function buildDuetRepCard(rep) {
+  const W = 720, H = 1000;
+  const cv = document.createElement("canvas");
+  cv.width = W; cv.height = H;
+  const g = cv.getContext("2d");
+  const gr = g.createLinearGradient(0, 0, W, H);
+  gr.addColorStop(0, "#202a46"); gr.addColorStop(1, "#0c0d13");
+  g.fillStyle = gr; g.fillRect(0, 0, W, H);
+  g.fillStyle = "rgba(91,140,255,.22)";
+  g.beginPath(); g.arc(360, 40, 320, 0, 7); g.fill();
+  g.textAlign = "center"; g.fillStyle = "#fff";
+  g.font = "600 34px sans-serif"; g.fillText("一起听 · 小报告", 360, 120);
+  g.font = "700 64px sans-serif"; g.fillText(fmtTogether(rep.dur), 360, 300);
+  g.fillStyle = "rgba(255,255,255,.55)"; g.font = "26px sans-serif";
+  g.fillText("一起听了这么久", 360, 348);
+  g.fillStyle = "rgba(255,255,255,.08)"; g.fillRect(90, 420, 540, 190);
+  g.fillStyle = "#fff"; g.font = "700 60px sans-serif";
+  g.fillText(String(rep.tracks), 240, 515);
+  g.fillText(String((rep.peers || []).length + 1), 480, 515);
+  g.fillStyle = "rgba(255,255,255,.5)"; g.font = "24px sans-serif";
+  g.fillText("首歌", 240, 560);
+  g.fillText("个人", 480, 560);
+  let y = 690;
+  const keys = Object.keys(rep.reqs || {}).sort((a, b) => rep.reqs[b] - rep.reqs[a]).slice(0, 5);
+  if (keys.length) {
+    g.fillStyle = "rgba(255,255,255,.5)"; g.font = "24px sans-serif"; g.fillText("点歌分布", 360, y); y += 46;
+    g.fillStyle = "#fff"; g.font = "600 28px sans-serif";
+    keys.forEach((k) => { g.fillText(k + " · " + rep.reqs[k] + " 首", 360, y); y += 40; });
+  }
+  if ((rep.peers || []).length) {
+    g.fillStyle = "rgba(255,255,255,.42)"; g.font = "22px sans-serif";
+    g.fillText("一起听的人：" + rep.peers.join("、"), 360, Math.min(y + 30, 930));
+  }
+  g.fillStyle = "rgba(255,255,255,.25)"; g.font = "20px sans-serif";
+  g.fillText("一起听 · 本地统计，不上传", 360, 960);
+  return cv.toDataURL("image/png");
+}
+function saveDuetRepCard() {
+  const rep = APP.repData;
+  if (!rep) return;
+  let url = APP.repCard;
+  if (!url) {
+    try { url = buildDuetRepCard(rep); APP.repCard = url; } catch (e) { toast("生成图片失败"); return; }
+    const img = $("#duetRepImg");
+    if (img) { img.src = url; img.classList.remove("hidden"); }
+  }
+  const d = new Date();
+  const name = "一起听-小报告-" + d.getFullYear() + String(d.getMonth() + 1).padStart(2, "0") +
+    String(d.getDate()).padStart(2, "0") + ".png";
+  try {
+    const bin = atob(url.split(",")[1] || "");
+    const u8 = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    const file = new File([new Blob([u8], { type: "image/png" })], name, { type: "image/png" });
+    if (navigator.canShare && navigator.share && navigator.canShare({ files: [file] })) {
+      navigator.share({ files: [file], title: "一起听 · 小报告" }).catch(() => {});
+      return;
+    }
+  } catch (e) {}
+  try {
+    const a = document.createElement("a");
+    a.href = url; a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    toast("已开始保存；看不到的话长按图片保存");
+  } catch (e) { toast("长按图片可以保存到相册"); }
+}
+(function initDuetRep() {
+  const c = $("#closeDuetRep"); if (c) c.onclick = () => closeSheets();
+  const ok = $("#duetRepOk"); if (ok) ok.onclick = () => closeSheets();
+  const sv = $("#duetRepSave"); if (sv) sv.onclick = () => saveDuetRepCard();
+})();
+
+/* ===================== 房间弹幕（v1.22.4） ===================== */
+const DANMU_KEY = "duet_danmu_v1";
+function danmuOn() { try { return localStorage.getItem(DANMU_KEY) === "1"; } catch (e) { return false; } }
+function paintDanmuBtn() { const b = $("#chatDanmuBtn"); if (b) b.classList.toggle("on", danmuOn()); }
+function floatDanmu(text, mine, name) {
+  if (APP.mode !== "duet") return;   /* 只有一起听的时候才飘 */
+  const box = $("#danmuFly");
+  const s = String(text || "").replace(/\s+/g, " ").trim().slice(0, 60);
+  if (!box || !s) return;
+  while (box.children.length >= 8) box.removeChild(box.firstChild);
+  const d = document.createElement("div");
+  d.className = "dm" + (mine ? " me" : "");
+  d.textContent = (mine ? "我：" : (name ? name + "：" : "")) + s;
+  d.style.top = (4 + Math.random() * 62).toFixed(1) + "%";
+  d.style.animationDuration = (6 + Math.random() * 3).toFixed(1) + "s";
+  box.appendChild(d);
+  setTimeout(() => { try { d.remove(); } catch (e) {} }, 10500);
+}
+(function initDanmu() {
+  paintDanmuBtn();
+  const b = $("#chatDanmuBtn");
+  if (b) b.onclick = () => {
+    const on = !danmuOn();
+    try { localStorage.setItem(DANMU_KEY, on ? "1" : "0"); } catch (e) {}
+    paintDanmuBtn();
+    toast(on ? (APP.mode === "duet" ? "弹幕屏已开，消息会飘在播放页上" : "弹幕屏已开，进房间后消息会飘屏") : "弹幕屏已关", 2800);
+  };
+})();
+
+/* ===================== 播放页布局 + 动态配色（v1.22.4） ===================== */
+const LAYOUT_KEY = "duet_layout_v1";
+function layoutOn() { try { return localStorage.getItem(LAYOUT_KEY) || "big"; } catch (e) { return "big"; } }
+function applyLayout(v) {
+  v = v === "big" || v === "immersive" || v === "std" ? v : "big";
+  document.body.classList.toggle("layoutBig", v === "big");
+  document.body.classList.toggle("layoutImmersive", v === "immersive");
+  try { localStorage.setItem(LAYOUT_KEY, v); } catch (e) {}
+  const box = $("#layoutChips");
+  if (box) box.querySelectorAll(".chip").forEach((c) => c.classList.toggle("on", c.getAttribute("data-layout") === v));
+}
+const DYN_KEY = "duet_dyn_color_v1";
+let _dynColor = "", _dynUrl = "";
+function dynOn() { try { return localStorage.getItem(DYN_KEY) === "1"; } catch (e) { return false; } }
+function hexRgb(h) {
+  const m = /^#?([0-9a-f]{6})$/i.exec(String(h || "").trim());
+  if (!m) return { r: 91, g: 140, b: 255 };
+  const n = parseInt(m[1], 16);
+  return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
+}
+function lightenHex(h, k) {
+  const c = hexRgb(h);
+  const f = (x) => Math.min(255, Math.round(x + (255 - x) * k)).toString(16).padStart(2, "0");
+  return "#" + f(c.r) + f(c.g) + f(c.b);
+}
+function applyDynColor() {
+  if (!dynOn() || !_dynColor) return;
+  const c = hexRgb(_dynColor);
+  document.body.style.setProperty("--accent", _dynColor);
+  document.body.style.setProperty("--accent2", lightenHex(_dynColor, 0.28));
+  document.body.style.setProperty("--accentRgb", c.r + "," + c.g + "," + c.b);
+}
+function applyDynFromCover(url) {
+  if (!dynOn() || !url) return;
+  if (_dynUrl === url) { applyDynColor(); return; }
+  _dynUrl = url;
+  const img = new Image();
+  img.onload = () => {
+    try {
+      const cv = document.createElement("canvas");
+      cv.width = 24;
+      cv.height = 24;
+      const g = cv.getContext("2d");
+      g.drawImage(img, 0, 0, 24, 24);
+      const d = g.getImageData(0, 0, 24, 24).data;
+      let r = 0, gg = 0, b = 0, n = 0, best = null, bestS = -1;
+      for (let i = 0; i < d.length; i += 4) {
+        const R = d[i], G = d[i + 1], B = d[i + 2], A = d[i + 3];
+        if (A < 200) continue;
+        const mx = Math.max(R, G, B), mn = Math.min(R, G, B);
+        const l = (mx + mn) / 2;
+        if (l < 40 || l > 235) continue;
+        r += R; gg += G; b += B; n++;
+        const sat = (mx - mn) * (1 - Math.abs(l - 128) / 128);
+        if (sat > bestS) { bestS = sat; best = [R, G, B]; }
+      }
+      /* 优先挑最鲜艳的一点，封面太素就用平均色 */
+      const col = best && bestS > 24 ? best : (n ? [r / n, gg / n, b / n] : null);
+      if (!col) return;
+      _dynColor = "#" + col.map((x) => Math.max(0, Math.min(255, Math.round(x))).toString(16).padStart(2, "0")).join("");
+      applyDynColor();
+    } catch (e) {}
+  };
+  img.src = url;
+}
+(function initLayoutDyn() {
+  applyLayout(layoutOn());
+  const box = $("#layoutChips");
+  if (box) box.onclick = (e) => {
+    const c = e.target.closest("[data-layout]");
+    if (!c) return;
+    applyLayout(c.getAttribute("data-layout"));
+    toast("播放页布局已切换", 2000);
+  };
+  const sw = $("#dynColorOn");
+  if (sw) {
+    sw.checked = dynOn();
+    sw.onchange = () => {
+      try { localStorage.setItem(DYN_KEY, sw.checked ? "1" : "0"); } catch (e) {}
+      if (sw.checked) {
+        const t = findTrack(APP.curId);
+        if (t && t.coverUrl) applyDynFromCover(t.coverUrl);
+        else toast("有封面的歌播放时会自动取色", 2600);
+      } else {
+        document.body.style.removeProperty("--accent");
+        document.body.style.removeProperty("--accent2");
+        document.body.style.removeProperty("--accentRgb");
+        try { lookApply(); } catch (e) {}
+      }
+    };
+  }
+})();
+
+
+/* v1.23.0：在播放页上半部向下拉，直接展开全屏播放页 */
+(function initPullStage() {
+  const card = document.getElementById("cardPlayer");
+  if (!card) return;
+  let y0 = 0, x0 = 0, on = false, armed = false, dy = 0;
+  card.addEventListener("touchstart", (e) => {
+    if (e.touches.length !== 1) return;
+    const st = document.getElementById("stage");
+    if (st && !st.classList.contains("hidden")) return;
+    const tg = e.target;
+    if (tg.closest("button,input,textarea,select,.ptabs,.seekWrap,.toolRow,.modeRow,.volRow,#quickBar,#chatPeek,#whoRow")) return;
+    const rc = card.getBoundingClientRect();
+    const y = e.touches[0].clientY;
+    /* 只认卡片最顶部这条 84px 的“把手区”，避开封面上的上下滑调音量 */
+    if (y - rc.top > 84) return;
+    y0 = y; x0 = e.touches[0].clientX; on = true; armed = false; dy = 0;
+  }, { passive: true });
+  card.addEventListener("touchmove", (e) => {
+    if (!on || e.touches.length !== 1) return;
+    dy = e.touches[0].clientY - y0;
+    const dx = Math.abs(e.touches[0].clientX - x0);
+    if (dy > 10 && dy > dx * 1.4) { armed = true; card.classList.add("pullDown"); }
+  }, { passive: true });
+  const finish = () => {
+    card.classList.remove("pullDown");
+    if (on && armed && dy >= 56) { try { openStage(); } catch (e) {} }
+    on = false; armed = false; dy = 0;
+  };
+  card.addEventListener("touchend", finish, { passive: true });
+  card.addEventListener("touchcancel", finish, { passive: true });
+})();
+
+function transferHost(id) {
+  if (APP.hostId !== APP.me || !id || id === APP.me || !APP.peers[id]) return;
+  const nm = nameOf(id);
+  APP.role = "guest";
+  APP.hostId = id;
+  UI.tagRole.textContent = "加入者";
+  stopLobbyAd();
+  renderWho();
+  addSys("你把房主移交给了 " + nm);
+  publish({ k: "role", from: APP.me, host: id, xfer: true });
+  toast("已把房主移交给 " + nm);
+  renderMembers();
+}
+function applyPeerProfile(pf, fromId) {
+  if (!pf || !fromId || fromId === APP.me) return false;
+  const n = String(pf.name != null ? pf.name : pf.n || "").slice(0, 12);
+  let a = String(pf.avatar != null ? pf.avatar : pf.a || "");
+  if (a && !/^data:image\//.test(a)) a = "";
+  const old = APP.pfById[fromId] || { name: "", avatar: "" };
+  if (n === old.name && a === old.avatar) return false;
+  APP.pfById[fromId] = { name: n, avatar: a };
+  renderWho();
+  return true;
+}
+function myPf() { return { n: APP.pf.name || "", a: APP.pf.avatar || "" }; }
+function helloMsg(extra) {
+  return Object.assign({
+    k: "hello", from: APP.me, role: APP.role, jo: APP.jo,
+    host: APP.hostId || "", tracks: [],
+  }, extra || {});
+}
+/* 资料单独发（头像可能是十几 KB 的图片，不能塞进每 1.5 秒一次的 hello） */
+function publishProfile(force) {
+  if (Date.now() - (APP.pfSentTs || 0) < (force ? 0 : 8000)) return;
+  APP.pfSentTs = Date.now();
+  publish({ k: "profile", from: APP.me, name: APP.pf.name || "", avatar: APP.pf.avatar || "" });
+}
+
+let _pendAvatar = "";
+function renderAvatarGrid() {
+  if (!UI.avatarGrid) return;
+  UI.avatarGrid.innerHTML = AVATAR_KEYS.map((k) => {
+    const src = AVATARS[k];
+    return src ? '<div class="avatarOpt" data-av="' + k + '"><img src="' + src + '" alt=""></div>' : "";
+  }).join("");
+}
+function markAvatarSel() {
+  document.querySelectorAll("#avatarGrid .avatarOpt").forEach((el) => {
+    const src = AVATARS[el.getAttribute("data-av")] || "";
+    el.classList.toggle("on", !!src && src === _pendAvatar);
+  });
+}
+function openProfileSheet() {
+  _pendAvatar = APP.pf.avatar || defaultAvatar();
+  if (UI.profPreview) UI.profPreview.src = _pendAvatar;
+  if (UI.profName) UI.profName.value = APP.pf.name || "";
+  renderAvatarGrid();
+  markAvatarSel();
+  openSheet("profile");
+}
+function saveProfileFromSheet() {
+  APP.pf.name = (UI.profName.value || "").trim().slice(0, 12);
+  APP.pf.avatar = _pendAvatar || defaultAvatar();
+  saveProfileStore();
+  renderProfile();
+  closeSheets();
+  toast("资料已保存");
+  if (APP.mode === "duet") publishProfile(true);
+}
+
+/* ===================== 自建歌单（单机模式） ===================== */
+function loadPls() {
+  let a = [];
+  try { a = JSON.parse(localStorage.getItem("duet_pls_v1") || "[]"); } catch (e) {}
+  APP.pls = (Array.isArray(a) ? a : []).filter((x) => x && x.id && x.name).map((x) => ({
+    id: String(x.id),
+    name: String(x.name).slice(0, 16),
+    ids: Array.isArray(x.ids) ? x.ids.filter((v) => typeof v === "string") : [],
+    cover: typeof x.cover === "string" ? x.cover : "",     // 歌单封面（压缩后的 dataURL）
+    intro: typeof x.intro === "string" ? x.intro.slice(0, 40) : "",
+  }));
+}
+function savePls() {
+  try { localStorage.setItem("duet_pls_v1", JSON.stringify(APP.pls)); } catch (e) {}
+}
+function plsTracks(pid) {
+  const p = APP.pls.find((x) => x.id === pid);
+  if (!p) return [];
+  return p.ids.map((id) => APP.lib.find((t) => t.id === id)).filter(Boolean);
+}
+function newPlaylist(name) {
+  const p = {
+    id: "p" + Math.random().toString(36).slice(2, 8),
+    name: String(name || "新歌单").slice(0, 16),
+    ids: [],
+  };
+  APP.pls.push(p);
+  savePls();
+  return p;
+}
+function createPlaylistAsk() {
+  const name = (prompt("给新歌单起个名字：", "新歌单" + (APP.pls.length + 1)) || "").trim();
+  if (!name) return null;
+  const p = newPlaylist(name);
+  toast("已新建歌单「" + p.name + "」");
+  return p;
+}
+function renamePlaylist(pid) {
+  const p = APP.pls.find((x) => x.id === pid);
+  if (!p) return;
+  const name = (prompt("歌单名：", p.name) || "").trim();
+  if (!name) return;
+  p.name = name.slice(0, 16);
+  const intro = prompt("歌单简介（可留空，最多 40 字）：", p.intro || "");
+  if (intro !== null) p.intro = String(intro).trim().slice(0, 40);
+  savePls();
+  renderPlaylist();
+  toast("已保存");
+}
+function deletePlaylist(pid) {
+  const p = APP.pls.find((x) => x.id === pid);
+  if (!p) return;
+  if (!confirm("删除歌单「" + p.name + "」？（只删歌单，歌曲还在全部音乐里）")) return;
+  APP.pls = APP.pls.filter((x) => x.id !== pid);
+  savePls();
+  if (APP.plCur === pid) { APP.plCur = ""; APP.plTab = "pls"; }
+  syncTabs();
+  renderPlaylist();
+  toast("已删除歌单");
+}
+function openPlaylist(pid) {
+  APP.plCur = pid;
+  APP.plTab = "pl";
+  APP.plQuery = "";
+  if (UI.plSearch) UI.plSearch.value = "";
+  syncTabs();
+  renderPlaylist();
+}
+function renderChooseList() {
+  if (!UI.chooseList) return;
+  const room = APP.chooseMode === "room";
+  const pick = APP.chooseMode === "pick";
+  const title = $("#chooseTitle");
+  const newBtn = $("#btnChooseNew");
+  if (newBtn) newBtn.textContent = pick ? "完成" : "＋ 新建歌单";
+  /* 只有「给某个歌单挑歌」时才显示整夹导入——别的模式没有明确的歌单目标 */
+  const folderRow = $("#rowChooseFolder");
+  if (folderRow) show(folderRow, pick);
+
+  /* 给某个歌单挑歌：列出全部音乐，点一下加进去、再点一下移出 */
+  if (pick) {
+    const p = APP.pls.find((x) => x.id === APP.pickPid);
+    if (title) title.textContent = p ? "把歌加进「" + p.name + "」" : "选择歌曲";
+    const songs = APP.lib.slice();
+    if (!songs.length) {
+      UI.chooseList.innerHTML = '<div class="plsEmpty">全部音乐还是空的，先去「添加歌曲 / 扫描文件」</div>';
+      return;
+    }
+    UI.chooseList.innerHTML = songs.map((t) => {
+      const has = !!(p && p.ids.indexOf(t.id) >= 0);
+      const meta = [];
+      if (t.dur) meta.push(fmtTime(t.dur));
+      if (has) meta.push("已在歌单");
+      if (t.missing) meta.push("文件已释放");
+      return '<div class="plsItem" data-sin="' + t.id + '">' +
+        '<div class="plIdx">' + (has ? "✓" : "♪") + "</div>" +
+        '<div class="plMain"><div class="plName">' + esc(t.name) + "</div>" +
+        '<div class="plMeta">' + esc(meta.join(" · ")) + "</div></div>" +
+        '<button class="miniBtn' + (has ? " fav on" : "") + '" data-sact="toggle">' +
+          (has ? "✓" : "＋") + "</button></div>";
+    }).join("");
+    return;
+  }
+
+  if (title) title.textContent = room ? "把哪个歌单导入一起听？" : "加到哪个歌单？";
+  if (!APP.pls.length) {
+    UI.chooseList.innerHTML = '<div class="plsEmpty">还没有自建歌单，点下面「新建歌单」</div>';
+    return;
+  }
+  const tid = APP.chooseFor;
+  UI.chooseList.innerHTML = APP.pls.map((p) => {
+    if (room) {
+      return '<div class="plsItem" data-crid="' + p.id + '">' +
+        '<div class="plIdx">🎵</div>' +
+        '<div class="plMain"><div class="plName">' + esc(p.name) + "</div>" +
+        '<div class="plMeta">' + plsTracks(p.id).length + " 首 · 点右侧导入房间</div></div>" +
+        '<button class="miniBtn" data-cact="room">导入</button></div>';
+    }
+    const has = tid && p.ids.indexOf(tid) >= 0;
+    return '<div class="plsItem" data-cpid="' + p.id + '">' +
+      '<div class="plIdx">🎵</div>' +
+      '<div class="plMain"><div class="plName">' + esc(p.name) + "</div>" +
+      '<div class="plMeta">' + p.ids.length + " 首" + (has ? " · 已加入" : "") + "</div></div>" +
+      '<button class="miniBtn' + (has ? " fav on" : "") + '" data-cact="toggle">' +
+        (has ? "✓" : "＋") + "</button></div>";
+  }).join("");
+}
+/* 一起听：把本机某个自建歌单整单导入房间队列 */
+function importPlaylistToRoom(pid) {
+  if (APP.mode !== "duet" || !APP.room) { toast("先在「一起听歌」里进到房间，再把歌单导入"); return; }
+  const p = APP.pls.find((x) => x.id === pid);
+  if (!p) return;
+  const list = plsTracks(pid);
+  if (!list.length) { toast("「" + p.name + "」还是空的"); return; }
+  let added = 0, skip = 0;
+  list.forEach((t) => {
+    if (findInQueue(t.id)) { skip++; return; }
+    const twin = APP.tracks.find((x) => trackKey(x) === trackKey(t));
+    if (twin) {
+      APP.alias[t.id] = twin.id;
+      if (!twin.url && (t.url || t.ref)) {
+        twin.blob = t.blob; twin.url = t.url; twin.ref = t.ref; twin.size = t.size;
+        twin.mine = t.mine; twin.owner = t.owner || twin.owner; twin.state = "local";
+        saveTrack(twin);
+      }
+      skip++;
+      return;
+    }
+    if (!t.blob && !t.url && !t.ref) { skip++; return; }
+    APP.tracks.push(t);
+    added++;
+  });
+  if (!added) { toast("这些歌都已经在房间里，或文件已释放"); return; }
+  APP.plVer++;
+  APP.plBy = APP.me;
+  syncQueueToPeer();
+  renderPlaylist();
+  syncListCount();
+  ensureBuffer();
+  closeSheets();
+  toast("已把「" + p.name + "」的 " + added + " 首导入房间" + (skip ? "（" + skip + " 首跳过）" : ""));
+}
+/* ===== 首页「我的歌单」：全局歌单入口，单机 / 一起听共用同一份数据 ===== */
+function renderPlsHome() {
+  const box = $("#plsHomeList");
+  if (!box) return;
+  const inRoom = APP.mode === "duet" && !!APP.room;
+  const tip = $("#plsHomeTip");
+  if (!APP.pls.length) {
+    box.innerHTML = '<div class="plEmpty">还没有歌单<br>点上面「📁 从文件夹建歌单」整夹导入，或右上角「＋ 新建」手动建</div>';
+    if (tip) tip.textContent = "建好之后：单机直接播，进「一起听」还能一键把整单给对方。";
+    return;
+  }
+  box.innerHTML = APP.pls.map((p) => {
+    const n = plsTracks(p.id).length;
+    return '<div class="plsItem" data-pid="' + p.id + '">' +
+      '<div class="plsCover">' + playlistCoverHtml(p) + "</div>" +
+      '<div class="plMain" data-hact="open"><div class="plName">' + esc(p.name) + "</div>" +
+      (p.intro ? '<div class="plsIntro">' + esc(p.intro) + "</div>" : "") +
+      '<div class="plMeta">' + (n ? n + " 首" : "空歌单") + "</div></div>" +
+      '<button class="miniBtn" data-hact="room" title="整单导入一起听">🎧</button>' +
+      '<button class="miniBtn" data-hact="play" title="单机播放这个歌单">▶</button>' +
+      '<button class="miniBtn" data-hact="add" title="给这个歌单加歌">＋</button>' +
+      '<button class="miniBtn del" data-hact="del" title="删除歌单">✕</button>' +
+      "</div>";
+  }).join("");
+  const wantCov = [];
+  APP.pls.forEach((p) => {
+    if (p.cover) return;
+    plsTracks(p.id).slice(0, 4).forEach((t) => { if (!t.coverUrl) wantCov.push(t); });
+  });
+  coverLazy(box, wantCov.slice(0, 12));
+  if (tip) {
+    tip.textContent = inRoom
+      ? "你在房间里：点 🎧 把整单导入一起听；点歌单名字进去还能单独挑歌加。"
+      : "点歌单进去可以继续加歌、改名；行尾 ▶ 单机播放，🎧 整单导入一起听。";
+  }
+}
+
+function openPlsHome() {
+  show($("#cardPls"), true);
+  show(UI.cardHome, false);
+  show(UI.cardConn, false);
+  show(UI.cardPlayer, false);
+  renderPlsHome();
+  try { syncBackGuard(); } catch (e) {}
+}
+
+/* 进单机并直接打开某个歌单（首页点歌单、点 ▶ 都走这里） */
+function openPlaylistInSolo(pid) {
+  const p = APP.pls.find((x) => x.id === pid);
+  if (!p) return;
+  if (APP.mode !== "solo") enterSolo();
+  show($("#cardPls"), false);
+  APP.plCur = pid;
+  APP.plTab = "pl";
+  APP.plQuery = "";
+  APP.plFilter = "all";
+  if (UI.plSearch) UI.plSearch.value = "";
+  syncTabs();
+  renderPlaylist();
+  closeSheets();
+}
+
+function playPlaylist(pid) {
+  const p = APP.pls.find((x) => x.id === pid);
+  if (!p) return;
+  const list = plsTracks(pid);
+  if (!list.length) { toast("「" + p.name + "」还是空的，先加几首歌"); return; }
+  openPlaylistInSolo(pid);
+  const first = list.find((t) => t.url || t.ref || t.blob) || list[0];
+  if (!first.url && !first.ref) {
+    hint("这个歌单里的歌文件还没到位：点一下那首歌重新选文件", 5000);
+    return;
+  }
+  selectTrack(first.id, true);
+}
+
+/* 给指定歌单挑歌（复用「选择歌单」那个弹层，换成歌曲列表） */
+function openPickForPl(pid) {
+  const p = APP.pls.find((x) => x.id === pid);
+  if (!p) return;
+  APP.chooseMode = "pick";
+  APP.pickPid = pid;
+  APP.chooseFor = "";
+  renderChooseList();
+  openSheet("choose");
+}
+
+function openRoomImport() {
+  if (APP.mode !== "duet" || !APP.room) { toast("先在「一起听歌」里进到房间，再把歌单导入"); return; }
+  if (!APP.pls.length) { toast("还没有自建歌单，先去「我的歌单」建一个"); return; }
+  APP.chooseMode = "room";
+  APP.chooseFor = "";
+  renderChooseList();
+  openSheet("choose");
+}
+function openChoose(id) {
+  APP.chooseMode = "song";
+  APP.chooseFor = id;
+  renderChooseList();
+  openSheet("choose");
+}
+function addToPlaylist(pid, tid) {
+  const p = APP.pls.find((x) => x.id === pid);
+  if (!p || !tid) return;
+  if (p.ids.indexOf(tid) >= 0) { toast("已经在「" + p.name + "」里了"); return; }
+  p.ids.push(tid);
+  savePls();
+  renderChooseList();
+  if (APP.plTab === "pl" && APP.plCur === pid) renderPlaylist();
+  const t = APP.lib.find((x) => x.id === tid);
+  toast("已加入「" + p.name + "」" + (t ? "：" + t.name : ""));
+}
+function removeFromPlaylist(pid, tid) {
+  const p = APP.pls.find((x) => x.id === pid);
+  if (!p) return;
+  const i = p.ids.indexOf(tid);
+  if (i < 0) return;
+  p.ids.splice(i, 1);
+  savePls();
+  renderPlaylist();
+  const t = APP.lib.find((x) => x.id === tid);
+  toast("已从歌单移出" + (t ? "：「" + t.name + "」" : ""));
+}
+
+/* ===================== v1.17.0 歌单导入导出 / 模板推荐 ===================== */
+/* 存一个文本文件：优先系统分享（安卓可发给微信/QQ），不行就走浏览器下载 */
+function saveTextFile(name, text, mime) {
+  const type = mime || "application/json";
+  try {
+    const blob = new Blob([text], { type: type });
+    const file = new File([blob], name, { type: type });
+    if (navigator.canShare && navigator.share && navigator.canShare({ files: [file] })) {
+      navigator.share({ files: [file], title: name }).catch(() => {});
+      return true;
+    }
+  } catch (e) {}
+  try {
+    const blob = new Blob([text], { type: type });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => { try { URL.revokeObjectURL(url); } catch (e) {} }, 5000);
+    return true;
+  } catch (e) {
+    toast("当前环境不能保存文件，可以换用系统分享");
+    return false;
+  }
+}
+function readFileText(f) {
+  return new Promise((res, rej) => {
+    if (f.text) { f.text().then(res).catch(rej); return; }
+    const fr = new FileReader();
+    fr.onload = () => res(String(fr.result || ""));
+    fr.onerror = rej;
+    fr.readAsText(f);
+  });
+}
+function plsStamp() {
+  const d = new Date();
+  return d.getFullYear() + String(d.getMonth() + 1).padStart(2, "0") + String(d.getDate()).padStart(2, "0");
+}
+function plsExportData() {
+  return APP.pls.map((p) => ({
+    name: p.name,
+    intro: p.intro || "",
+    cover: p.cover || "",
+    songs: plsTracks(p.id).map((t) => ({ name: t.name, dur: t.dur || 0 })),
+  }));
+}
+function exportPlaylists() {
+  if (!APP.pls.length) { toast("还没有自建歌单可以导出"); return; }
+  const payload = {
+    app: "duet-listen", type: "playlists", version: 1,
+    exportedAt: new Date().toISOString(),
+    playlists: plsExportData(),
+  };
+  if (saveTextFile("一起听-歌单-" + plsStamp() + ".json", JSON.stringify(payload, null, 1))) {
+    toast("已导出 " + APP.pls.length + " 个歌单");
+  }
+}
+/* 歌名归一化：去掉扩展名、空格并转小写，换设备后按歌名重新认歌 */
+function normPlName(s) {
+  return String(s || "").replace(/\.(mp3|m4a|flac|wav|ogg|aac|ape)$/i, "").replace(/\s+/g, "").toLowerCase();
+}
+const plsImportPicker = document.createElement("input");
+plsImportPicker.type = "file";
+plsImportPicker.accept = ".json,application/json";
+plsImportPicker.style.display = "none";
+document.body.appendChild(plsImportPicker);
+function importPlaylistsAsk() {
+  plsImportPicker.value = "";
+  plsImportPicker.click();
+}
+plsImportPicker.onchange = async () => {
+  const f = plsImportPicker.files && plsImportPicker.files[0];
+  if (!f) return;
+  try {
+    const obj = JSON.parse(await readFileText(f));
+    if (!obj || obj.type !== "playlists" || !Array.isArray(obj.playlists)) throw new Error("bad");
+    const byName = Object.create(null);
+    APP.lib.forEach((t) => {
+      const k = normPlName(t.name);
+      if (!k) return;
+      if (!byName[k]) byName[k] = [];
+      byName[k].push(t);
+    });
+    const stat = { pls: 0, songs: 0, miss: 0, dur: 0, ambig: 0 };
+    obj.playlists.forEach((raw) => {
+      if (!raw || typeof raw !== "object") return;
+      const name = String(raw.name || "导入歌单").trim().slice(0, 16) || "导入歌单";
+      let p = APP.pls.find((x) => x.name === name);
+      if (!p) {
+        p = { id: "p" + Math.random().toString(36).slice(2, 8), name: name, ids: [] };
+        APP.pls.push(p);
+        stat.pls++;
+      }
+      if (raw.intro && !p.intro) p.intro = String(raw.intro).trim().slice(0, 40);
+      if (raw.cover && !p.cover && /^data:image\//.test(raw.cover) && raw.cover.length < 200000) p.cover = raw.cover;
+      (Array.isArray(raw.songs) ? raw.songs : []).forEach((s) => {
+        const nm = typeof s === "string" ? s : (s && s.name);
+        const cand = byName[normPlName(nm)] || [];
+        let pick = null;
+        if (cand.length === 1) {
+          pick = cand[0];
+        } else if (cand.length > 1) {
+          /* 同名多版本（Live / Remix）：按时长 ±3 秒挑最接近的那首 */
+          const d = Number(s && s.dur) || 0;
+          let best = null, bestDiff = 99;
+          cand.forEach((t) => {
+            if (!d || !t.dur) return;
+            const diff = Math.abs(Number(t.dur) - d);
+            if (diff <= 3 && diff < bestDiff) { best = t; bestDiff = diff; }
+          });
+          pick = best || cand[0];
+          if (best) stat.dur++; else stat.ambig++;
+        }
+        if (!pick) { stat.miss++; return; }
+        if (p.ids.indexOf(pick.id) >= 0) return;
+        p.ids.push(pick.id);
+        stat.songs++;
+      });
+    });
+    savePls();
+    APP.plCur = "";
+    APP.plTab = "pls";
+    syncTabs();
+    renderPlaylist();
+    toast("导入 " + stat.pls + " 个歌单 · 匹配 " + stat.songs + " 首" +
+      (stat.dur ? " · " + stat.dur + " 首按时长对上" : "") +
+      (stat.ambig ? " · " + stat.ambig + " 首同名取了第一首" : "") +
+      (stat.miss ? " · " + stat.miss + " 首曲库里没有" : ""), 4500);
+  } catch (e) {
+    toast("导入失败：文件不是一起听导出的歌单备份", 3500);
+  }
+};
+
+/* 模板：按歌名 / 标签关键词、收藏和时长给曲库打分，凑一批生成新歌单 */
+const PLS_TPL = [
+  { key: "commute", name: "通勤路上", icon: "🚇", desc: "节奏平稳、3-5 分钟，地铁公交上刚刚好",
+    kw: /通勤|路上|city|drive|pop|流行/i, min: 120, max: 330, n: 15 },
+  { key: "night", name: "深夜电台", icon: "🌙", desc: "慢一点、安静一点，睡前和夜里听",
+    kw: /夜|月|雨|慢|眠|sleep|lofi|piano|钢琴|安静|轻音乐/i, max: 330, n: 15 },
+  { key: "study", name: "学习专注", icon: "📚", desc: "纯音乐和轻节奏，写作业不被打扰",
+    kw: /纯音乐|钢琴|轻音乐|instrumental|lofi|study|专注|ambient|雨/i, n: 15 },
+  { key: "party", name: "聚会暖场", icon: "🎉", desc: "热闹有节奏，一起听不冷场",
+    kw: /remix|dj|舞|嗨|party|rock|摇滚|电音|edm|live/i, fav: true, n: 15 },
+];
+function tplScore(t, def) {
+  let s = 0;
+  const text = (t.name || "") + " " + (t.tag || "");
+  if (def.kw.test(text)) s += 3;
+  if (def.fav && t.fav) s += 1.5;
+  const d = Number(t.dur) || 0;
+  if (d && def.min && d < def.min) s -= 1;
+  if (d && def.max && d > def.max) s -= 0.5;
+  return s;
+}
+function tplPick(def) {
+  const all = APP.lib.filter((t) => t && t.id);
+  const hit = all.map((t) => ({ t: t, s: tplScore(t, def) }))
+    .filter((x) => x.s > 0).sort((a, b) => b.s - a.s).map((x) => x.t);
+  const out = hit.slice(0, def.n);
+  if (out.length < def.n) {
+    const used = new Set(out.map((t) => t.id));
+    const rest = all.filter((t) => !used.has(t.id));
+    rest.sort(() => Math.random() - 0.5);
+    for (const t of rest) {
+      if (out.length >= def.n) break;
+      out.push(t);
+    }
+  }
+  return out;
+}
+function renderTplSheet() {
+  if (!UI.tplBody) return;
+  if (!APP.lib.length) {
+    UI.tplBody.innerHTML = '<div class="plEmpty">曲库还是空的<br>先回「全部音乐」添加歌曲，再来用模板</div>';
+    return;
+  }
+  UI.tplBody.innerHTML = PLS_TPL.map((d) => {
+    const n = tplPick(d).length;
+    return '<div class="tplCard" data-tpl="' + d.key + '">' +
+      '<div class="tplIcon">' + d.icon + "</div>" +
+      '<div class="tplMain"><div class="tplName">' + d.name + "</div>" +
+      '<div class="tplDesc">' + d.desc + "</div>" +
+      '<div class="tplMeta">可生成 ' + n + " 首</div></div>" +
+      '<button class="topBtn" data-tpl="' + d.key + '" style="flex:none">生成</button></div>';
+  }).join("") + '<p class="plsTip">模板会按歌曲名、标签、时长和收藏状态从你的曲库里挑歌，生成一个新的自建歌单，不会改动原来的歌单。</p>';
+}
+function openTplSheet() { openSheet("tpl"); }
+function makeFromTemplate(key) {
+  const def = PLS_TPL.find((d) => d.key === key);
+  if (!def) return;
+  const list = tplPick(def);
+  if (!list.length) { toast("曲库里还没有歌，先添加歌曲"); return; }
+  let name = def.name;
+  let i = 2;
+  while (APP.pls.some((p) => p.name === name) && i < 99) name = (def.name.slice(0, 12) + " " + i++).slice(0, 16);
+  const p = {
+    id: "p" + Math.random().toString(36).slice(2, 8),
+    name: name,
+    ids: list.map((t) => t.id),
+    intro: def.desc.slice(0, 40),
+  };
+  APP.pls.push(p);
+  savePls();
+  closeSheets();
+  APP.plCur = p.id;
+  APP.plTab = "pl";
+  APP.plQuery = "";
+  if (UI.plSearch) UI.plSearch.value = "";
+  syncTabs();
+  renderPlaylist();
+  toast("已生成「" + p.name + "」" + list.length + " 首");
+}
+
+/* 单机模式下的连播队列：点歌那一刻看到的列表就是队列 */
+function soloRecentTracks() {
+  const keys = recentKeys();
+  const rank = {};
+  keys.forEach((k, i) => { if (!(k in rank)) rank[k] = i; });
+  let list = APP.lib.filter((t) => trackKey(t) in rank);
+  list.sort((a, b) => {
+    const ra = rank[trackKey(a)];
+    const rb = rank[trackKey(b)];
+    return (ra == null ? 999 : ra) - (rb == null ? 999 : rb);
+  });
+  return list;
+}
+function playQueueList() {
+  if (APP.mode !== "solo") return APP.tracks;
+  let list;
+  if (APP.plTab === "pl" && APP.plCur) list = plsTracks(APP.plCur);
+  else if (APP.plTab === "fav") list = applyFavTag(APP.lib.filter((t) => t.fav));
+  else if (APP.plTab === "recent") list = soloRecentTracks();
+  else if (APP.plTab === "unheard") list = APP.lib.filter((t) => !isPlayed(t));
+  else list = APP.lib.slice();
+  const q = String(APP.plQuery || "").trim().toLowerCase();
+  if (q) list = list.filter((t) => matchQuery(t, q));
+  return list;
+}
+function activeTracks() {
+  if (APP.mode !== "solo") return APP.tracks;
+  const pq = APP.playQ || [];
+  /* 以前这里 map(findTrack)，每个 id 都把曲库线性扫一遍：
+     两千首的队列就是四百万次比较，滚一下列表、删一首歌都要几十毫秒。
+     先建一次 id 索引（O(n)），之后全部 O(1) 查。 */
+  let q = [];
+  if (pq.length) {
+    const idx = new Map();
+    const src = (APP.tracks || []).concat(APP.lib || []);
+    for (let i = 0; i < src.length; i++) { const t = src[i]; if (t && t.id && !idx.has(t.id)) idx.set(t.id, t); }
+    for (let i = 0; i < pq.length; i++) { const t = idx.get(pq[i]); if (t) q.push(t); }
+  }
+  if (q.length) return q;
+  /* 用户点了「清空后面的歌」：队列就是空的，别再退回整个曲库，否则清了像没清 */
+  if (APP.playQOn) return [];
+  return playQueueList();
+}
+
+/* ===================== 界面状态单一真相源（v1.31.0） =====================
+   以前「哪个弹层开着」只能去 DOM 上问 classList.contains("on")，三个后果：
+   ① 只能问「开没开」，问不出「开的是哪个」，想加「同时只开一个」得遍历二十多个节点；
+   ② .on 是在 rAF 里补的，openSheet 完同一帧去问得到 false（openQueue 那次就踩过）；
+   ③ openSheet 后同一帧又 closeSheets，rAF 仍会把 .on 补回来 —— 关掉的弹层会自己复活。
+   现在 UISTATE.sheet / UISTATE.menu 是唯一真相，DOM 上的 class 全由 applyChrome() 投影。 */
+const MENU_IDS = ["toolsMore", "plsMoreMenu", "queueMoreMenu", "sortMenu"];
+const UISTATE = { sheet: "", menu: "", el: null };
+let _maskHideTimer = null;
+
+function sheetElOf(which) {
+  return which === "chat" ? UI.sheetChat
+    : which === "members" ? UI.sheetMembers
+    : which === "scan" ? UI.sheetScan
+    : which === "qr" ? UI.sheetQr
+    : which === "profile" ? UI.sheetProfile
+    : which === "sound" ? UI.sheetSound
+    : which === "look" ? UI.sheetLook
+    : which === "update" ? UI.sheetUpdate
+    : which === "diag" ? UI.sheetDiag
+    : which === "net" ? UI.sheetNet
+    : which === "info" ? UI.sheetInfo
+    : which === "queue" ? UI.sheetQueue
+    : which === "share" ? UI.sheetShare
+    : which === "lrc" ? UI.sheetLrc
+    : which === "choose" ? UI.sheetChoose
+    : which === "tpl" ? UI.sheetTpl
+    : which === "perm" ? $("#sheetPerm")
+    : which === "smart" ? $("#sheetSmart")
+    : which === "report" ? $("#sheetReport")
+    : which === "duetHist" ? $("#sheetDuetHist")
+    : which === "group" ? $("#sheetGroup")
+    : which === "duetRep" ? $("#sheetDuetRep")
+    : which === "err" ? $("#sheetErr")
+    : which === "check" ? $("#sheetCheck")
+    : UI.sheetList;
+}
+/* 判断「某个弹层是否开着」只走这里，别再读 classList */
+function sheetOn(which) { return UISTATE.sheet === which; }
+/* 菜单投影：登记进 MENU_IDS 就自动获得「互斥 + 外点收 + 返回收」 */
+function applyMenus() {
+  for (let i = 0; i < MENU_IDS.length; i++) {
+    const el = $("#" + MENU_IDS[i]);
+    if (el) el.classList.toggle("hidden", UISTATE.menu !== MENU_IDS[i]);
+  }
+}
+/* 状态的唯一出口：改了状态只调它，别再各处 classList.add/remove */
+function applyChrome(anim) {
+  const cur = UISTATE.el;
+  const els = document.querySelectorAll(".sheet");
+  for (let i = 0; i < els.length; i++) if (els[i] !== cur) els[i].classList.remove("on");
+  applyMenus();
+  if (!cur) {
+    UI.mask.classList.remove("on");
+    clearTimeout(_maskHideTimer);
+    _maskHideTimer = setTimeout(() => {
+      if (UISTATE.el) return;              // 这 220ms 里又开了一层，别把遮罩藏了
+      UI.mask.classList.add("hidden");
+      if (!_inSheetOpen) syncBackGuard();
+    }, 220);
+    return;
+  }
+  clearTimeout(_maskHideTimer);
+  UI.mask.classList.remove("hidden");
+  if (!anim) { UI.mask.classList.add("on"); cur.classList.add("on"); return; }
+  requestAnimationFrame(() => {
+    if (UISTATE.el !== cur) return;        // 这一帧里已经关了/换了，别让它复活
+    UI.mask.classList.add("on");
+    cur.classList.add("on");
+  });
+}
+function openSheet(which) {
+  _inSheetOpen = true;
+  const el = sheetElOf(which);
+  if (!el) { _inSheetOpen = false; return; }
+  /* 不再先 closeSheets：那会排一个 220ms 后藏遮罩的定时器，把刚打开的遮罩一起藏掉 */
+  UISTATE.sheet = which;
+  UISTATE.el = el;
+  UISTATE.menu = "";
+  if (which === "list") renderPlaylist();
+  if (which === "diag") DIAG.render();
+  if (which === "net") renderNetPanel();
+  if (which === "look") renderLook();
+  if (which === "tpl") renderTplSheet();
+  applyChrome(true);
+  requestAnimationFrame(() => {
+    if (UISTATE.sheet !== which) return;
+    if (which === "queue") { try { renderQueue(); } catch (e) {} }
+    try { renderBotBar(); } catch (e) {}
+    try { renderMini(); } catch (e) {}
+  });
+  if (which === "chat") {
+    clearUnread();
+    try { chatAckSend(); } catch (e) {}
+    setTimeout(() => { try { UI.chatInput.focus(); } catch (e) {} }, 260);
+  }
+  _inSheetOpen = false;
+  syncBackGuard();
+}
+function closeSheets() {
+  UISTATE.sheet = "";
+  UISTATE.el = null;
+  UISTATE.menu = "";          /* 收起抽屉时「更多工具」「队列 ⋯」一起复位 */
+  applyChrome(false);
+  try { renderBotBar(); } catch (e) {}
+  try { renderMini(); } catch (e) {}
+}
+/* 消息红点：收到对方消息时亮起，打开消息界面后熄灭 */
+function markUnread() {
+  APP.unread = (APP.unread || 0) + 1;
+  show(UI.chatDot, true);
+}
+function clearUnread() {
+  APP.unread = 0;
+  show(UI.chatDot, false);
+}
+
+/* 主界面聊天入口下方露出最近两条消息，不用每次点开消息面板 */
+function renderChatPeek() {
+  if (!UI.chatPeek || !UI.chatPeekList) return;
+  if (APP.mode !== "duet" || !APP.chatRecent.length) {
+    UI.chatPeek.classList.add("hidden");
+    return;
+  }
+  UI.chatPeek.classList.remove("hidden");
+  UI.chatPeekList.innerHTML = APP.chatRecent.slice(-2).map((m) =>
+    '<div class="cpLine"><b>' + esc(m.name) + "：</b>" + esc(m.text) + "</div>").join("");
+}
+
+function syncListCount() {
+  const n = APP.mode === "solo" ? APP.lib.length : APP.tracks.length;
+  if (UI.listCount) UI.listCount.textContent = n;
+}
+
+/* 顶部轻提示，不占版面，任何时候都看得见 */
+let _toastTimer = null;
+function toast(text, ms) {
+  if (!UI.toast) return;
+  UI.toast.textContent = text;
+  UI.toast.classList.add("on");
+  clearTimeout(_toastTimer);
+  _toastTimer = setTimeout(() => UI.toast.classList.remove("on"), ms || 2600);
+}
+
+/* ===================== 歌单本地保存（浏览器自带数据库） =====================
+   刷新/关掉页面后歌单还在，不用每次重新添加。 */
+let _dbP = null;
+let _dbBroken = false;     // 浏览器不让用本地数据库（比如直接双击打开本地 html 时）
+let _dbWarned = false;
+function openDB() {
+  if (_dbP) return _dbP;
+  _dbP = new Promise((res, rej) => {
+    if (!window.indexedDB) { _dbBroken = true; rej(new Error("no indexedDB")); return; }
+    let req;
+    try { req = indexedDB.open("duetlisten", 2); } catch (e) { _dbBroken = true; rej(e); return; }
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains("tracks")) db.createObjectStore("tracks", { keyPath: "id" });
+      if (!db.objectStoreNames.contains("meta")) db.createObjectStore("meta", { keyPath: "k" });
+      if (!db.objectStoreNames.contains("covers")) db.createObjectStore("covers", { keyPath: "k" });
+    };
+    req.onsuccess = () => res(req.result);
+    req.onblocked = () => { _dbBroken = true; rej(new Error("db blocked")); };
+    req.onerror = () => { _dbBroken = true; rej(req.error); };
+  }).catch((e) => { _dbBroken = true; throw e; });
+  return _dbP;
+}
+function persistWarn() {
+  if (_dbWarned) return;
+  _dbWarned = true;
+  hint("这个打开方式不能自动保存歌单（浏览器禁用了本地数据库），歌单只在本次打开期间有效", 6000);
+}
+
+function dbDo(store, mode, fn) {
+  return openDB().then((db) => new Promise((res, rej) => {
+    const tx = db.transaction(store, mode);
+    try { fn(tx.objectStore(store)); } catch (e) { rej(e); return; }
+    tx.oncomplete = () => res();
+    tx.onerror = () => rej(tx.error);
+    tx.onabort = () => rej(tx.error);
+  })).catch((e) => {
+    if (_dbBroken) persistWarn();
+    throw e;
+  });
+}
+
+/* 存一首歌（只在文件真的变了时调用，避免反复写大文件） */
+let _quotaWarnAt = 0;
+function saveTrack(t) {
+  if (!t || !t.id) return;
+  /* 引用模式（安卓）只存文件位置不存音频；被释放过的歌只存歌名，等用户重新选文件 */
+  const ref = t.ref || null;
+  const keepBlob = ref ? null : (t.blob || null);
+  if (!keepBlob && !ref && !t.missing) return;
+  dbDo("tracks", "readwrite", (st) => st.put({
+    id: t.id, name: t.name, size: t.size, dur: t.dur, type: t.type,
+    blob: keepBlob, ref: ref, missing: !!t.missing,
+    mine: !!t.mine, owner: t.owner || "", lrc: t.lrc || null, lrcText: t.lrcText || "", fav: !!t.fav,
+    tag: t.tag || "", note: t.note || "",
+    artist: t.artist || "", album: t.album || "",
+    spd: Number(t.spd) || 0, ts: Date.now(),
+  })).catch((e) => {
+    /* 存储写满：明确告诉用户这首歌没存住，别让它在重启后无声消失 */
+    const quota = e && (e.name === "QuotaExceededError" || /quota|exceed|full/i.test(String(e.message || e)));
+    const now = Date.now();
+    if (now - _quotaWarnAt < 20000) return;
+    _quotaWarnAt = now;
+    hint(quota
+      ? "手机存储空间不够了：新加的歌没能保存，关掉 App 后会消失。先删掉一些不听的歌再试"
+      : "这首歌没能保存到本地，关掉 App 后可能消失", 6000);
+  });
+}
+/* 一条曲目的存盘记录（引用模式只存位置，不存音频本身） */
+function trackRec(t) {
+  const ref = t.ref || null;
+  const keepBlob = ref ? null : (t.blob || null);
+  if (!keepBlob && !ref && !t.missing) return null;
+  return {
+    id: t.id, name: t.name, size: t.size, dur: t.dur, type: t.type,
+    blob: keepBlob, ref: ref, missing: !!t.missing,
+    mine: !!t.mine, owner: t.owner || "", lrc: t.lrc || null, lrcText: t.lrcText || "",
+    fav: !!t.fav, tag: t.tag || "", note: t.note || "",
+    artist: t.artist || "", album: t.album || "",
+    spd: Number(t.spd) || 0, ts: Date.now(),
+  };
+}
+/* 批量入库：一次事务写完。
+   导入一整夹 200 首时，以前是 200 次「开事务 → put → 等提交」，
+   每首都要排一次队，手机上能明显感到加歌在拖。 */
+function saveTracksBatch(list) {
+  const rows = [];
+  (list || []).forEach((t) => { const r = trackRec(t); if (r) rows.push(r); });
+  if (!rows.length) return Promise.resolve(0);
+  return dbDo("tracks", "readwrite", (st) => { rows.forEach((r) => st.put(r)); })
+    .then(() => rows.length)
+    .catch((e) => {
+      const quota = e && (e.name === "QuotaExceededError" || /quota|exceed|full/i.test(String(e.message || e)));
+      const now = Date.now();
+      if (now - _quotaWarnAt >= 20000) {
+        _quotaWarnAt = now;
+        hint(quota
+          ? "手机存储空间不够了：这批歌没能保存，关掉 App 后会消失。先删掉一些不听的歌再试"
+          : "这批歌没能保存到本地，关掉 App 后可能消失", 6000);
+      }
+      return 0;
+    });
+}
+/* 接收完一首歌排队入库：一次只写一首，避免几首大文件同时压进 IndexedDB */
+function flushSaveLater() {
+  APP.saveLaterTimer = 0;
+  const q = APP.saveLater || [];
+  const t = q.shift();
+  if (!t) { try { saveOrder(); } catch (e) {} return; }
+  try { saveTrack(t); } catch (e) {}
+  if (q.length) APP.saveLaterTimer = setTimeout(flushSaveLater, 500);
+  else { try { saveOrder(); } catch (e) {} }
+}
+function dropTrackRec(id) {
+  dbDo("tracks", "readwrite", (st) => st.delete(id)).catch(() => {});
+}
+/* 只存顺序（很便宜，排序/删除时用） */
+function saveOrder() {
+  /* 顺序里也去一次重：万一哪条路径把同一首塞了两回，别把重复 id 写进数据库 */
+  const ids = [], seen = Object.create(null);
+  APP.lib.forEach((t) => {
+    if (!t || !t.id || seen[t.id]) return;
+    seen[t.id] = 1;
+    ids.push(t.id);
+  });
+  dbDo("meta", "readwrite", (st) => st.put({ k: "order", ids: ids })).catch(() => {});
+}
+
+function listBase() {
+  if (APP.mode === "solo") return APP.lib.length + " 首在我的音乐里";
+  return APP.tracks.length + " 首在一起听" + (APP.paired ? " · " + memberCount() + " 人已连接" : " · 等待其他人");
+}
+/* 临时提示：抽屉里的小字一起变，同时右上角弹一个轻提示，几秒后恢复常态文字 */
+function hint(text, ms) {
+  UI.txtListText.textContent = text;
+  toast(text, Math.min(ms || 3000, 4000));
+  clearTimeout(APP.hintTimer);
+  APP.hintTimer = setTimeout(() => { UI.txtListText.textContent = listBase(); }, ms || 3000);
+}
+
+/* 页面打开时把上次的歌单读回来
+   —— 启动时有两处会调用它，以前两处并跑，每首歌会被 push 两遍（"所有歌都被算了两遍"的根因）。
+   现在只跑一次（共享同一个 Promise），并且顺手做一次去重修复：历史数据里已经被写重复的，
+   这里合并成一条，并把多余的记录从数据库里删掉。 */
+let _restoreP = null;
+function restorePlaylist() {
+  if (!_restoreP) _restoreP = restorePlaylistOnce().catch(() => {});
+  return _restoreP;
+}
+async function restorePlaylistOnce() {
+  try {
+    const db = await openDB();
+    const recs = await new Promise((res, rej) => {
+      const tx = db.transaction("tracks", "readonly");
+      const rq = tx.objectStore("tracks").getAll();
+      rq.onsuccess = () => res(rq.result || []);
+      rq.onerror = () => rej(rq.error);
+    });
+    if (!recs.length) return;
+
+    const order = await new Promise((res) => {
+      const tx = db.transaction("meta", "readonly");
+      const rq = tx.objectStore("meta").get("order");
+      rq.onsuccess = () => res((rq.result && rq.result.ids) || []);
+      rq.onerror = () => res([]);
+    });
+
+    const byId = {};
+    recs.forEach((r) => {
+      if (!r || !r.id) return;
+      const t = {
+        id: r.id, name: r.name || "未命名歌曲", size: r.size || (r.blob ? r.blob.size : 0), dur: r.dur || 0,
+        type: r.type || "", blob: r.blob || null, ref: r.ref || null, missing: !!r.missing,
+        // 本机添加过的歌记在自己名下（否则重连后不会自动补传）
+        mine: !!r.mine, owner: r.mine ? APP.me : (r.owner || ""),
+        state: "local", pct: 0, sending: false,
+        lrc: Array.isArray(r.lrc) && r.lrc.length ? r.lrc : null,
+        lrcText: r.lrcText || "",
+        fav: !!r.fav,
+        tag: r.tag || "", note: r.note || "",
+        artist: r.artist || "", album: r.album || "",
+        spd: Number(r.spd) || 0,     // 这首歌自己的倍速（0 = 跟随全局）
+      };
+      if (t.blob) t.url = URL.createObjectURL(t.blob);
+      byId[r.id] = t;
+    });
+
+    /* 按保存的顺序摊平，同一个 id 只认一次（order 里也可能被写重复） */
+    const lib = [], usedId = Object.create(null), byKey = Object.create(null), dropIds = [];
+    APP.alias = APP.alias || {};
+    const playable = (t) => !!(t.url || t.blob || t.ref);
+    const take = (t) => {
+      if (!t || !t.id || usedId[t.id]) return;
+      usedId[t.id] = 1;
+      const k = trackKey(t);
+      const keep = byKey[k];
+      if (!keep) { byKey[k] = t; lib.push(t); return; }
+      /* 同名同大小：同一个文件被记了两条，合成一条，优先留能播的那条 */
+      if (!playable(keep) && playable(t)) {
+        const i = lib.indexOf(keep);
+        if (i >= 0) lib[i] = t;
+        byKey[k] = t;
+        dropIds.push(keep.id);
+        if (keep.id !== t.id) APP.alias[keep.id] = t.id;
+      } else {
+        dropIds.push(t.id);
+        if (t.id !== keep.id) APP.alias[t.id] = keep.id;
+      }
+    };
+    if (order && order.length) {
+      order.forEach((id) => take(byId[id]));
+      Object.keys(byId).forEach((id) => take(byId[id]));
+    } else {
+      recs.forEach((r) => take(byId[r.id]));
+    }
+    APP.lib = lib;
+
+    /* 内置三首示例歌已经下线：老版本存过的记录在这里清掉，别留一排点不了的行 */
+    const legacy = lib.filter((t) => /^bi[123]$/.test(t.id));
+    if (legacy.length) {
+      const gon = new Set(legacy.map((t) => t.id));
+      APP.lib = lib.filter((t) => !gon.has(t.id));
+      APP.tracks = APP.tracks.filter((t) => !gon.has(t.id));
+      gon.forEach((id) => { try { dbDo("tracks", "readwrite", (st) => st.delete(id)).catch(() => {}); } catch (e) {} });
+      saveOrder();
+    }
+
+    /* 真去重了就把多余的记录从库里删掉、把顺序重写一遍，下次打开不用再算 */
+    if (dropIds.length) {
+      dropIds.forEach((id) => {
+        if (!id || byId[id] === undefined) { /* 已被合并 */ }
+        try { dbDo("tracks", "readwrite", (st) => st.delete(id)).catch(() => {}); } catch (e) {}
+      });
+      saveOrder();
+    }
+
+    renderPlaylist();
+    UI.txtListText.textContent = listBase();
+    restoreProgress();
+  } catch (e) {}
+}
+
+/* ===================== 房间连接 ===================== */
+/* 新的一次一起听：一起听歌单从空开始（「我的列表」原样保留） */
+function resetSessionQueue() {
+  APP.tracks = [];
+  APP.plVer = 0;
+  APP.plBy = "";
+  APP.stateVer = 0;
+  APP.lastBy = "";
+  APP.alias = {};
+  APP.chatRecent = [];
+  APP.sendPaused = false;
+  APP.curSend = null;
+  renderChatPeek();
+  APP.pendingTarget = null;
+  APP.pendPlayId = "";
+  APP.needSent.clear();
+  APP.partials = {};
+  Object.keys(APP.needTimers).forEach((k) => clearTimeout(APP.needTimers[k]));
+  APP.needTimers = {};
+  stopCurrentAudio();
+  renderPlaylist();
+  syncListCount();
+}
+
+/* 现在只有本机一台中转：连不上基本就是这三件事之一，提示直接说清楚，别让人去「换个网络再试」 */
+function connFailText() {
+  return "连接失败：连不上本机服务器（电脑没开、服务没起，或两台设备不在同一个 Wi-Fi）";
+}
+
+async function createRoom() {
+  if (APP.room) return;
+  /* 每次建房 / 加入都开一个新「序号」。上一次连接尝试如果还在路上，
+     它失败时会把 APP.room 清空、按钮复位 —— 那会直接掐死刚建好的房间。
+     带上序号后，过期的回调一律不管事。 */
+  const joinSeq = (APP.roomSeq = (APP.roomSeq || 0) + 1);
+  APP.role = "host";
+  APP.hostId = APP.me;
+  APP.jo = 1;
+  APP.room = randCode();
+  APP.duetJoinTs = Date.now();
+  resetSessionQueue();
+  $("#btnCreate").disabled = true;
+  closeLobbyClient();
+  stopLobbyAd();
+  setConn("正在连接中转服务器…", "warn blink");
+  show($("#rowCancelJoin"), true);
+  try {
+    await joinRoomChannel(APP.room, joinSeq);
+  } catch (e) {
+    if (joinSeq !== APP.roomSeq) return;    // 已经退出 / 换房间：这次失败与现在无关
+    setConn(connFailText(), "err");
+    show($("#rowCancelJoin"), false);
+    $("#btnCreate").disabled = false;
+    APP.room = "";
+    return;
+  }
+  if (joinSeq !== APP.roomSeq) return;
+  $("#btnCreate").disabled = false;        // 进门了也要放开：不然退房后这个按钮永远是灰的
+  setConn("房间已创建，等待其他人加入…", "warn blink");
+  UI.roomCode.textContent = APP.room;
+  UI.inpCode.value = APP.room;
+  show(UI.codeWrap, true);
+  show($("#inviteRow"), true);
+  show($("#rowGoListen"), true);
+  UI.topRoomCode.textContent = APP.room;
+  startLobbyAd();
+  enterList();
+  saveLastRoom();
+  applyModeChrome();
+}
+
+async function joinRoomByCode() {
+  const code = UI.inpCode.value.trim().toUpperCase();
+  if (code.length < 4) {
+    setConn("请输入完整的房间号", "err");
+    return;
+  }
+  const joinSeq = (APP.roomSeq = (APP.roomSeq || 0) + 1);
+  APP.role = "guest";
+  APP.hostId = "";
+  APP.jo = 0;
+  APP.room = code;
+  APP.duetJoinTs = Date.now();
+  resetSessionQueue();
+  $("#btnJoin").disabled = true;
+  closeLobbyClient();
+  stopLobbyAd();
+  setConn("正在连接中转服务器…", "warn blink");
+  show($("#rowCancelJoin"), true);
+  try {
+    await joinRoomChannel(code, joinSeq);
+  } catch (e) {
+    if (joinSeq !== APP.roomSeq) return;
+    setConn(connFailText(), "err");
+    show($("#rowCancelJoin"), false);
+    $("#btnJoin").disabled = false;
+    APP.room = "";
+    return;
+  }
+  if (joinSeq !== APP.roomSeq) return;
+  $("#btnJoin").disabled = false;          // 进来后放开，退房还能再输号加入
+  setConn("已进入房间，正在寻找房间里的人…", "warn blink");
+  show(UI.codeWrap, false);
+  enterList();
+  saveLastRoom();
+  applyModeChrome();
+}
+
+function enterList() {
+  /* 还没连上，先留在连接页；连上后再切主界面 */
+  UI.tagRole.textContent = APP.role === "host" ? "房主" : "加入者";
+  UI.txtListText.textContent = "等待其他人加入…";
+  UI.topRoomCode.textContent = APP.room || "------";
+  renderWho();
+  renderPlaylist();
+  tgNewSession();
+}
+
+/* ===== 房间（一起听）=====
+   只有两个人：你 + 一位朋友。三个人以上时「谁在放、放到哪」这几路状态会互相打架
+   （后进来的人一开播就把两边的进度来回拉），所以从协议层直接卡死在 2 人：
+   第三个人的 hello 会被房间里所有人拒绝，他自己也会在发现房间已满时主动退出。 */
+const MAX_MEMBERS = 2;
+
+function peerList() { return Object.keys(APP.peers).map((id) => APP.peers[id]); }
+function memberCount() { return 1 + Object.keys(APP.peers).length; }
+
+/* 我在这间房算不算「坐定了」：已经有直连，或者进来超过 8 秒。 */
+function roomSettled() {
+  return peerList().some((p) => p.paired) || Date.now() - (APP.roomSince || 0) > 8000;
+}
+/* 满员冲突时该谁走：true = 我让位（我自己才是第三个人）
+   1) 双方都知道自己排第几个：进来得晚的让位；
+   2) 还不知道序号：已经有直连的那一方留下，刚进来还没连上的让位。 */
+function shouldYieldTo(m) {
+  const jo = Number(m && m.jo) || 0;
+  if (APP.jo > 0 && jo > 0) return APP.jo > jo;
+  if (peerList().some((p) => p.paired)) return false;
+  return Date.now() - (APP.roomSince || 0) < 8000;
+}
+/* 房间满了而我是多出来的那一个：退出并回首页 */
+function roomFullLeave() {
+  toast("一起听只支持两个人，这间已经满了", 5000);
+  clearInterval(APP.helloTimer);
+  APP.helloTimer = null;
+  dropRoom();
+  goHome();
+}
+
+/* 认识一个新成员（不建连接，只记人） */
+function ensurePeer(id, info) {
+  if (!id || id === APP.me) return null;
+  let p = APP.peers[id];
+  if (!p) {
+    p = APP.peers[id] = {
+      id: id, jo: 0, arrive: (APP.arriveSeq = (APP.arriveSeq || 0) + 1), role: "", paired: false,
+      pc: null, ctl: null,
+      sigOut: {}, iceBuf: [], myCands: [],
+      lastAnswer: null, lastOfferSdp: "",
+      offerTimer: null, retryTimer: null,
+      hbTimer: null, lastPong: 0, hbSeq: 0, tryCount: 0,
+      retryWait: 0, reconnecting: false, closing: false,
+      lastHelloReply: 0, renewSent: 0,
+    };
+    renderWho();
+  }
+  if (info) {
+    if (typeof info.jo === "number" && info.jo > 0) p.jo = p.jo ? Math.min(p.jo, info.jo) : info.jo;
+    if (info.role) p.role = info.role;
+  }
+  return p;
+}
+
+/* 对方主动退出：把人和连接一起清掉 */
+function dropPeerRecord(id) {
+  const p = APP.peers[id];
+  if (!p) return;
+  try { closePeerConn(p, true); } catch (e) {}
+  delete APP.peers[id];
+  delete APP.pfById[id];
+  delete APP.latById[id];
+  if (APP._seenJoin) delete APP._seenJoin[id];
+  if (APP.hostId === id) APP.hostId = "";
+  refreshPaired();
+  renderWho();
+}
+
+/* 至少有一条直连就当作「已连接」 */
+function refreshPaired() {
+  APP.paired = peerList().some((p) => p.paired);
+}
+
+/* 房主退出后：房间里最早进来的那个人接任 */
+function nextHostId() {
+  const ps = peerList();
+  if (!ps.length) return "";
+  ps.sort((a, b) => (a.arrive || 999) - (b.arrive || 999));
+  return ps[0].id;
+}
+function becomeHost() {
+  APP.role = "host";
+  APP.hostId = APP.me;
+  UI.tagRole.textContent = "房主";
+  startLobbyAd();
+  renderWho();
+  toast("你成了新房主，房间继续");
+  publish({ k: "role", from: APP.me, host: APP.me });
+}
+function followNewHost(id) {
+  APP.role = "guest";
+  APP.hostId = id;
+  UI.tagRole.textContent = "加入者";
+  stopLobbyAd();
+  renderWho();
+}
+function electHost(byId) {
+  if (!APP.room) return;
+  const nid = byId || nextHostId();
+  if (!nid) return;
+  if (nid === APP.me) becomeHost();
+  else followNewHost(nid);
+}
+
+/* 每条连接都用一个全新的 ClientId 后缀。
+   以前房间连接固定是 APP.me+"b"+i：退房后万一有旧连接没清干净、
+   或者重连迟到一步，新房间那条就会被服务器「同号顶掉」，两边互相踢，
+   表现就是一直重连、房间建不起来。加个序号后，旧连接顶不到新连接。 */
+let _mqSeq = 0;
+function mqTag() { return (++_mqSeq).toString(36); }
+
+async function joinRoomChannel(room, joinSeq) {
+  if (joinSeq == null) joinSeq = APP.roomSeq || 0;
+  APP.topic = TOPIC_PREFIX + room;
+  APP.seenMid = new Set();
+  APP.roomSince = Date.now();     // 什么时候进的房：满员时用它判断我是不是刚来的那个
+  closeMqs();
+
+  /* 每个中转站单独挂一条连接：电脑端常常只有其中一个能通，
+     两端都会在所有能通的站上收发，所以只要有一个公共站就能互相找到 */
+  brokerRanked().forEach((url, i) => {
+    const mq = new MqttWS([url], APP.me + "b" + i + "s" + mqTag(), onMqttMessage);
+    mq.topic = APP.topic;
+    mq.onOnline = () => {
+      if (!APP.paired) {
+        setPill("中转已连", "ok");
+        setConn("中转已连，等待其他人…", "ok");
+      } else {
+        setPill("已连接 · " + memberCount() + " 人", "ok");
+      }
+      publish(helloMsg());
+      /* 中转断过又连回来：只发 hello 的话，对方要等到下一轮 5 秒例行补发才知道我放到哪了，
+         中间断的这几秒进度会明显落后。这里立刻补一份当前进度（rc 标记 → 对方只补进度、
+         不会把同一首歌重新下载），断线期间队列有变化也一并补上。
+         多条中转会各自触发 onOnline，用时间戳节流成 5 秒最多一次。 */
+      if (APP.paired && Date.now() - (APP._reconnSyncTs || 0) > 5000) {
+        APP._reconnSyncTs = Date.now();
+        try { sendStateNow(null, true); } catch (e) {}
+        setTimeout(() => { try { syncQueueToPeer(); } catch (e) {} }, 900);
+      }
+    };
+    mq.onLost = () => {
+      if (!mqAnyConnected()) {
+        setPill("中转断开，重连中", "warn blink");
+        setConn("中转连接断开，正在重连…", "warn blink");
+      }
+      mq.connect().catch(() => {});
+    };
+    APP.mqs.push(mq);
+    /* 自己的 hub 立刻连；公共站晚 5 秒再连。
+       几路同时握手会互相抢带宽，TLS 慢的那条经常在这时候被判超时直接弃掉，
+       结果一端连了局域网、另一端只剩公共站，两边根本不在同一个服务器上。
+       晚 5 秒不影响体验：自建站正常时 1 秒内就连上了，公共站根本用不着。 */
+    if (url.indexOf("emqx.io") >= 0) {
+      setTimeout(() => {
+        if (APP.room === room && joinSeq === APP.roomSeq && !mq.connected) mq.connect().catch(() => {});
+      }, 5000);
+    } else {
+      mq.connect().catch(() => {});
+    }
+  });
+
+  /* 等到至少一条中转连上；全都不通就无限重试（指数退避）。
+     注意：退出房间 / 换房间时 APP.roomSeq 会 +1，这个循环必须当场结束，
+     否则它会一直重试，还会在失败回调里把新房间的 APP.room 清掉。 */
+  let n = 0;
+  let lastKick = Date.now();
+  while (!mqAnyConnected()) {
+    if (joinSeq !== APP.roomSeq || !APP.room || APP.room !== room) throw new Error("已取消");
+    if (Date.now() - lastKick > 8000) {
+      lastKick = Date.now();
+      n++;
+      setConn("中转服务器连不上，正在第 " + n + " 次重试…", "warn blink");
+      setPill("中转重试第 " + n + " 次", "warn blink");
+      show(UI.rowRetryConn, true);
+      APP.mqs.forEach((m) => { if (!m.connected) m.connect().catch(() => {}); });
+    }
+    await sleep(300);
+  }
+
+  publish(helloMsg());
+  /* 房间没满、或还有人没连上，就一直报到；别人进来时也能马上发现我。
+     5 秒一次足够（进房间那一刻和连上中转时都会立刻报一次），
+     以前 2.5 秒一次纯粹是在喂公共站的限速。 */
+  clearInterval(APP.helloTimer);
+  APP.helloTimer = setInterval(() => {
+    if (!APP.room) return;
+    if (memberCount() >= MAX_MEMBERS && peerList().every((p) => p.paired)) return;
+    publish(helloMsg());
+  }, 5000);
+
+  clearInterval(APP.pingTimer);
+  APP.pingTimer = setInterval(() => {
+    const seq = Math.floor(Math.random() * 1e6);
+    pingLogPush(seq);
+    publish({ k: "ping", from: APP.me, seq: seq, t1: Date.now() });
+  }, 6000);
+
+  show(UI.rowRetryConn, true);
+}
+
+function mqAnyConnected() { return APP.mqs.some((m) => m.alive()); }
+function mqKick() {
+  APP.mqs.forEach((m) => { if (!m.connected) m.connect().catch(() => {}); });
+}
+/* 换网 / 回前台：把「看着还连着、其实已经假死」的中转直接掐掉重连 */
+function mqRevive() {
+  APP.mqs.forEach((m) => {
+    if (m.connected && !m.alive()) {
+      m.connected = false;
+      try { m.ws.close(); } catch (e) {}
+      m.connect().catch(() => {});
+    } else if (!m.connected) {
+      m.connect().catch(() => {});
+    }
+  });
+}
+/* 换房间时把上一批中转连接全部关掉，避免越连越多 */
+function closeMqs() {
+  APP.mqs.forEach((m) => { try { m.dispose(); } catch (e) {} });
+  APP.mqs = [];
+}
+
+/* 心跳/播放状态这类「丢了下一轮还会再发」的消息，用 QoS0，丢了不重传；
+   信令和一次性通知用 QoS1，公共中转偶尔丢包也不会把 offer / ice 丢掉。 */
+const TELEMETRY_KINDS = { ping: 1, stat: 1 };
+/* 这几个必须两条连接都发：信令、进房报到、离场、满员拒绝。
+   体积小、次数少（一次连接建立也就十几条），多发一份换「某条连接假死也能通」。 */
+const DUAL_KINDS = {
+  hello: 1, offer: 1, answer: 1, ice: 1, ack: 1, renew: 1,
+  reject: 1, need: 1, req: 1, songUrl: 1, bye: 1, role: 1,
+};
+/* 这条连接属于哪台服务器：自己的 hub（局域网直连这台电脑）还是一个公共站 */
+function mqGroupOf(mq) {
+  const u = String((mq && mq.brokers && mq.brokers[0]) || "");
+  if (u.indexOf("emqx.io") >= 0) return "public";
+  return "hub";
+}
+
+function publish(obj, opt) {
+  if (!APP.mqs.length) return;
+  const msg = Object.assign({}, obj);
+  if (!msg.mid) msg.mid = APP.me + "-" + (APP.midSeq++).toString(36);
+  const s = JSON.stringify(msg);
+  const qos = TELEMETRY_KINDS[msg.k] ? 0 : 1;
+
+  /* 实测（.chk/mq_isolation.js）：broker-cn.emqx.io 和 broker.emqx.io 是同一个集群的两个入口 ——
+     往 cn 发的消息，只在 emqx.io 上订阅也能收到。所以「每个站各发一份」根本没换来冗余，
+     只是把同一条消息发了两遍：对端收两份再靠 mid 去重，上游带宽和公共站的限速压力都翻倍
+     （这正是「用着用着突然断一下」的一个来源）。非信令消息只发一条最健康的连接。 */
+  if (!DUAL_KINDS[msg.k]) {
+    /* 按「服务器」分组各发一份，而不是只发最快的那条连接。
+       原因：两端可能连的不是同一个站 —— 一端连上了本机服务器，另一端退回公共站，
+       或者干脆都退回了公共站。如果只发最快的那条，另一端就永远收不到状态，
+       表现是「配对成功了，但点播放对方毫无反应」。
+       同一组内部只发一份：两个 emqx 地址是同一集群，重复发只是白耗带宽。 */
+    const seen = Object.create(null);
+    const picked = [];
+    APP.mqs.forEach((mq) => {
+      const g = mqGroupOf(mq);
+      if (seen[g]) return;
+      if (!mq.alive() && !mq.connected) return;
+      seen[g] = 1;
+      picked.push(mq);
+    });
+    if (!picked.length && APP.mqs[0]) picked.push(APP.mqs[0]);
+    picked.forEach((mq) => mq.publish(APP.topic, s, qos));
+    return;
+  }
+  APP.mqs.forEach((mq) => mq.publish(APP.topic, s, qos));
+}
+
+function publishRaw(topic, payload) {
+  APP.mqs.forEach((mq) => mq.publish(topic, payload));
+}
+
+/* ===================== 消息分发 ===================== */
+function onMqttMessage(topic, payload) {
+  let m = null;
+  try { m = JSON.parse(new TextDecoder().decode(payload)); } catch (e) { return; }
+  if (!m || m.from === APP.me || !APP.room) return;
+  /* 点对点消息只给指定的人，其他人直接忽略（注意 move 操作里的 to 是序号，不能混） */
+  if (typeof m.to === "string" && m.to && m.to !== APP.me) return;
+  /* 多个中转站会把同一条消息各送一次，只处理第一次 */
+  if (m.mid) {
+    if (APP.seenMid.has(m.mid)) return;
+    APP.seenMid.add(m.mid);
+    if (APP.seenMid.size > 400) APP.seenMid.delete(APP.seenMid.values().next().value);
+  }
+
+  switch (m.k) {
+    case "hello": {
+      if (m.pf) applyPeerProfile(m.pf, m.from);
+      if (APP.mode === "duet") publishProfile(false);
+      /* 有人进来：房主补一份收藏清单，保证两边 ★ 一致 */
+      if (APP.role === "host") setTimeout(publishFavList, 600);
+
+      /* 满员了（一起听固定两个人）：坐定的那一位把新来的挡在门外；
+         如果才发现我自己才是多出来的第三个，就自己退出去，绝不硬挤 */
+      if (!APP.peers[m.from] && memberCount() >= MAX_MEMBERS) {
+        if (shouldYieldTo(m)) { roomFullLeave(); break; }
+        publish({ k: "reject", from: APP.me, to: m.from, reason: "full" });
+        break;
+      }
+      const p = ensurePeer(m.from, { jo: m.jo, role: m.role });
+      if (!p) break;
+      /* 保险：真挤成三个人时，多出来的那个人退出 */
+      if (memberCount() > MAX_MEMBERS) { roomFullLeave(); break; }
+      if (!APP._seenJoin) APP._seenJoin = Object.create(null);
+      if (!APP._seenJoin[m.from]) {
+        APP._seenJoin[m.from] = 1;
+        addSys(nameOf(m.from) + " 加入了房间");
+      }
+      if (m.host && !APP.hostId) APP.hostId = m.host;
+      /* 记下自己排第几个进来：还不知道就排在对方后面，已经知道了就取更早的那个 */
+      if (m.jo > 0) APP.jo = APP.jo > 0 ? Math.min(APP.jo, m.jo) : (m.jo + 1);
+
+      // 还没建连接就回一声，让对方也认识我（同一个对端最多 2 秒一次）
+      const now = Date.now();
+      if (!p.pc && now - (p.lastHelloReply || 0) > 2000) {
+        p.lastHelloReply = now;
+        publish(helloMsg({ to: p.id }));
+      }
+
+      /* 谁发起：id 大的那一端发 offer，永远不会两边同时发（没有 glare） */
+      if (APP.me > p.id) {
+        if (!p.pc || p.pc.connectionState === "failed" || p.pc.connectionState === "closed") {
+          if (!p.retryTimer) {
+            createPeer(p, true);
+            if (!p.paired) setConn("有新成员，正在建立直连…", "warn blink");
+          }
+        } else if (m.renew) {
+          tryRestartIce(p);
+        }
+      } else if (m.renew) {
+        // 我是被动端，等对方重新发 offer 就好
+      }
+      renderWho();
+      break;
+    }
+    case "offer": {
+      sendAck(m);
+      /* 满员时陌生人的 offer 不接：不然绕过 hello 也能硬塞进第三个人 */
+      if (!APP.peers[m.from] && memberCount() >= MAX_MEMBERS) {
+        if (shouldYieldTo(m)) { roomFullLeave(); break; }
+        publish({ k: "reject", from: APP.me, to: m.from, reason: "full" });
+        break;
+      }
+      const p = ensurePeer(m.from);
+      if (!p) break;
+      const fp = m.sdp && m.sdp.sdp;
+      if (!p.pc || p.pc.signalingState === "closed" || p.pc.connectionState === "failed") {
+        createPeer(p, false);
+        p.lastOfferSdp = fp || "";
+        acceptOffer(p, m);
+      } else if (p.paired && p.pc.signalingState === "stable") {
+        // 对方换网 / restartIce 后会发来新 offer，这里重新协商
+        if (fp && fp !== p.lastOfferSdp) {
+          p.lastOfferSdp = fp;
+          acceptOffer(p, m);
+        }
+      } else if (!p.paired && p.lastAnswer) {
+        // 之前协商的 answer 可能丢了，重发一次
+        sigSend(p, "answer", { k: "answer", sdp: p.lastAnswer });
+      }
+      break;
+    }
+    case "answer": {
+      const p = APP.peers[m.from];
+      if (p && p.pc && p.pc.signalingState === "have-local-offer") {
+        p.pc.setRemoteDescription(m.sdp)
+          .then(() => { flushIce(p); sigStop(p, "offer"); })
+          .catch(() => {});
+      }
+      sendAck(m);
+      break;
+    }
+    case "ack":
+      onSigAck(m);
+      break;
+    case "ice": {
+      const p = APP.peers[m.from];
+      if (!p || !p.pc) break;
+      /* 新格式是一包多条；老版本发的是单条 m.c，两种都认 */
+      const arr = Array.isArray(m.cs) ? m.cs : (m.c ? [m.c] : []);
+      if (!arr.length) break;
+      if (p.pc.remoteDescription && p.pc.remoteDescription.type) {
+        arr.forEach((c) => { try { p.pc.addIceCandidate(c).catch(() => {}); } catch (e) {} });
+      } else {
+        arr.forEach((c) => p.iceBuf.push(c));   /* 对方的 SDP 还没到，先攒着，设好远端描述后补上 */
+      }
+      break;
+    }
+    case "renew": {
+      const p = APP.peers[m.from];
+      if (p && APP.me > p.id) tryRestartIce(p);
+      break;
+    }
+    case "songUrl": {
+      /* 对方直连不通，把歌放到了班级网站上：这里直接拿这个地址播，不用再等 P2P */
+      const t = findTrack(localId(m.id));
+      if (!t || !m.url) break;
+      const abs = /^https?:/i.test(m.url) ? m.url : (duetSrvBase() + m.url);
+      if (!abs) break;
+      t.relayUrl = abs;
+      if (m.size) t.size = Number(m.size) || t.size;
+      if (!t.blob) {
+        if (t.url && t.id !== APP.curId) { try { URL.revokeObjectURL(t.url); } catch (e) {} }
+        t.url = abs;
+      }
+      t.state = "local";
+      t.pct = 0;
+      t.fail = false;
+      t.synthetic = false;
+      t.missing = false;
+      clearNeedFor(t.id);
+      if (window.DIAG) DIAG.push("中转", "「" + t.name + "」从服务器取到");
+      renderPlaylist();
+      ensureBuffer();
+      if (APP.pendPlayId === t.id) { APP.pendPlayId = ""; selectTrack(t.id, true, true); }
+      break;
+    }
+    case "reject": {
+      if (m.reason === "full") {
+        toast("一起听只支持两个人，这间已经满了", 5000);
+        clearInterval(APP.helloTimer);
+        APP.helloTimer = null;
+        dropRoom();
+        goHome();
+      }
+      break;
+    }
+    case "bye": {
+      const p = APP.peers[m.from];
+      const wasHost = (APP.hostId === m.from) || (p && p.role === "host");
+      const next = m.next || "";
+      addSys(nameOf(m.from) + " 离开了房间");
+      APP.hadPeer = false;
+      APP.offlineSince = 0;
+      dropPeerRecord(m.from);
+      if (memberCount() <= 1) {
+        setConn("其他人都离开了，还在等新的人加入…", "warn blink");
+        setPill("等待其他人加入", "warn blink");
+      }
+      if (wasHost) electHost(next);
+      refreshPaired();
+      renderWho();
+      break;
+    }
+    case "role": {
+      if (m.host) {
+        APP.hostId = m.host;
+        APP.role = (m.host === APP.me) ? "host" : "guest";
+        UI.tagRole.textContent = APP.role === "host" ? "房主" : "加入者";
+        if (APP.role === "host") startLobbyAd(); else stopLobbyAd();
+        renderWho();
+        addSys(nameOf(m.host) + " 成为房主");
+      }
+      break;
+    }
+    /* 房间里的实时表情飘屏 */
+    case "emoji":
+      if (m.e) floatEmoji(m.e, m.from);
+      break;
+    case "ping":
+      publish({ k: "pong", to: m.from, from: APP.me, seq: m.seq, t1: m.t1, t2: Date.now(), t3: Date.now() });
+      break;
+    case "pong":
+      onPong(m);
+      break;
+    case "state":
+      if (audio) applyPeerState(m);
+      break;
+    /* 对方每 3 秒报一次播放状态：用来区分「正在缓冲」和「卡住了」 */
+    case "stat":
+      if (m.from !== APP.me) {
+        APP.peerStat[m.from] = {
+          st: m.st || "idle", trk: m.trk || "", ts: Date.now(),
+          pos: Number(m.pos) || 0, dur: Number(m.dur) || 0,
+        };
+      }
+      break;
+    /* 对方切了倍速：跟随对方（本机长按试听不会被这条盖掉） */
+    case "speed":
+      if (m.from !== APP.me) setSpeed(m.v, true);
+      break;
+    /* 收藏状态：一起听时房间内共享，按共享歌单里的同一首歌对齐 */
+    case "fav": {
+      const q = findInQueue(localId(m.id)) || findInQueue(m.id);
+      if (!q || !!q.fav === !!m.on) break;
+      q.fav = !!m.on;
+      saveTrack(q);
+      renderPlaylist();
+      if (m.on) hint("对方收藏了「" + (q.name || m.name || "这首歌") + "」", 2000);
+      break;
+    }
+    case "fav_list": {
+      if (!Array.isArray(m.list)) break;
+      let changed = 0;
+      m.list.forEach((it) => {
+        if (!it || !it.id) return;
+        const q = findInQueue(localId(it.id)) || findInQueue(it.id);
+        if (q && !q.fav) { q.fav = true; saveTrack(q); changed++; }
+      });
+      if (changed) {
+        renderPlaylist();
+        hint("已同步房间里的 " + changed + " 首收藏", 2200);
+      }
+      break;
+    }
+    case "pl_op":
+      applyPlOp(m);
+      break;
+    case "pl_sync":
+      applyPlSync(m);
+      break;
+    case "need": {
+      // 有人没收到这首歌，我手上有就补传给他
+      const t = findTrack(localId(m.id));
+      /* 引用模式的歌没有 blob，但能现场从手机里读出来，也要能补传 */
+      if (!t || (!t.blob && !t.ref)) break;
+      const owner = t.owner || "";
+      // 原主人还在线的话让他自己发，别人不用抢
+      if (owner && owner !== APP.me && APP.peers[owner]) break;
+      if (t.sentTo) delete t.sentTo[m.from];   // 对方明确说没收到，就重新发一次
+      const pp = APP.peers[m.from];
+      /* 跟这个人没有可用的直连（打洞一直没通 / 他刚回来）：直接走服务器中转，
+         别让「need」在两台设备之间来回空转 */
+      if (!pp || !pp.pc || pp.pc.connectionState !== "connected") {
+        if (t.relayUrl) publish({ k: "songUrl", from: APP.me, id: t.id, url: t.relayUrl, size: t.size || 0, name: t.name });
+        else relayUpload(t, "need");
+        break;
+      }
+      queueTrackSend(t, m.from);
+      break;
+    }
+    case "lrc": {
+      if (!m.id || !m.text) break;
+      APP.lrcCache[m.id] = m.text;
+      let lt = findTrack(localId(m.id));
+      /* 两边这首歌 id 不一样（各自本地导入的同一个文件）：按名字+大小认领 */
+      if (!lt && m.name) {
+        const k = String(m.name) + "|" + (Number(m.size) || 0);
+        lt = APP.tracks.find((x) => trackKey(x) === k) || APP.lib.find((x) => trackKey(x) === k);
+      }
+      if (lt) {
+        const lines = m.plain ? [] : parseLrc(m.text);
+        lt.lrc = lines.length ? lines : null;
+        lt.lrcText = lines.length ? "" : String(m.text);
+        if (lt.id === APP.curId) renderLyrics();
+        saveTrack(lt);
+        hint("有人给「" + lt.name + "」加了歌词" + (lines.length ? "" : "（纯文本）"));
+      }
+      break;
+    }
+    case "mode":
+      if (m.ver && m.ver > APP.shuffleVer) {
+        APP.shuffleVer = m.ver;
+        APP.shuffle = !!m.on;
+        APP.shuffleSeed = Number(m.seed) || 1;
+        resetShuffleRound();
+        if (typeof m.repeat === "number") APP.repeat = clamp(m.repeat, 0, 2);
+        saveMode();
+        renderShuffleBtn();
+        renderRepeatBtn();
+        try { renderQueue(); } catch (e) {}
+        toast(modeText());
+      }
+      break;
+    case "shuffle":
+      if (m.ver && m.ver > APP.shuffleVer) {
+        APP.shuffleVer = m.ver;
+        APP.shuffle = !!m.on;
+        APP.shuffleSeed = Number(m.seed) || 1;
+        resetShuffleRound();
+        renderShuffleBtn();
+        try { renderQueue(); } catch (e) {}
+        toast(m.on ? "有人开启了随机播放" : "有人切回顺序播放");
+      }
+      break;
+    case "profile":
+      if (applyPeerProfile({ name: m.name, avatar: m.avatar }, m.from)) {
+        toast("有人更新了头像/名字");
+      }
+      break;
+    case "chat":
+      if ((typeof m.text === "string" && m.text) || (typeof m.img === "string" && m.img)) {
+        const rec = addChat(
+          typeof m.text === "string" ? m.text.slice(0, 200) : "",
+          false, m.from, m.quote || null,
+          { id: m.id, img: typeof m.img === "string" ? m.img : "", ts: m.ts }
+        );
+        if (!rec) break;
+        /* 停在消息界面时直接算已读并回执；否则亮红点 + 震动/提示音 */
+        if (sheetOn("chat") && !document.hidden) {
+          chatAckSend();
+        } else {
+          markUnread();
+          chatNotifyPing();
+        }
+      }
+      break;
+    case "chatRead":
+      chatApplyRead(m.ids);
+      break;
+    case "chatDel": {
+      const rec = chatById(String(m.id || ""));
+      if (rec && !rec.mine && !rec.del) chatMarkDel(rec);
+      break;
+    }
+  }
+}
+
+/* ===================== 弱网检测与降载（v1.14.0） ===================== */
+/* 最近 20 轮 ping 的应答情况：网络面板里用来算丢包率 */
+const PINGLOG = [];
+function pingLogPush(seq) {
+  PINGLOG.push({ seq: seq, ts: Date.now(), ok: false });
+  if (PINGLOG.length > 20) PINGLOG.shift();
+}
+function pingLogAck(seq) {
+  for (let i = PINGLOG.length - 1; i >= 0; i--) {
+    if (PINGLOG[i].seq === seq) { PINGLOG[i].ok = true; return; }
+  }
+}
+function pingLossRate() {
+  const now = Date.now();
+  const done = PINGLOG.filter((r) => r.ok || now - r.ts > 6000);
+  if (done.length < 3) return null;
+  return Math.round(done.filter((r) => !r.ok).length / done.length * 100);
+}
+const NETQ = { samples: [], slow: false, good: 0 };
+function netqEval() {
+  const conn = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+  const et = conn && conn.effectiveType ? String(conn.effectiveType) : "";
+  const badType = et === "slow-2g" || et === "2g";
+  if (badType) { netqSet(true); return; }
+  if (!NETQ.samples.length) { if (et === "3g" || et === "4g") netqSet(false); return; }
+  const arr = NETQ.samples.slice().sort((a, b) => a - b);
+  const med = arr[Math.floor(arr.length / 2)];
+  if (med > 350) { NETQ.good = 0; netqSet(true); return; }
+  if (med < 200) { NETQ.good++; if (NETQ.good >= 3) netqSet(false); }
+  else NETQ.good = 0;
+}
+function netqSet(slow) {
+  if (NETQ.slow === slow) return;
+  NETQ.slow = slow;
+  NETQ.good = 0;
+  NETQ.samples = [];
+  const el = $("#netWeak");
+  if (el) el.classList.toggle("hidden", !slow);
+  document.body.classList.toggle("net-slow", slow);
+  if (slow) hint("网络较差：已降低封面和歌词的加载频率", 4000);
+  else { try { scheduleCovers(activeTracks()); } catch (e) {} }
+}
+
+/* ===================== 时钟对表（NTP 思路） ===================== */
+function onPong(m) {
+  const t4 = Date.now();
+  pingLogAck(m.seq);
+  const rtt = (t4 - m.t1) - (m.t3 - m.t2);
+  if (rtt < -50) return;
+  if (m.from) APP.latById[m.from] = Math.max(0, rtt);
+  if (rtt >= 0 && rtt < 10000) {
+    NETQ.samples.push(rtt);
+    if (NETQ.samples.length > 8) NETQ.samples.shift();
+    netqEval();
+  }
+  if (rtt < APP.bestRtt) {
+    APP.bestRtt = rtt;
+    APP.offset = ((m.t2 - m.t1) + (m.t3 - t4)) / 2;
+  }
+  UI.clockVal.textContent = "对表 " + Math.round(APP.offset || 0) + "ms / 延迟 " + Math.round(rtt) + "ms";
+}
+
+/* ===================== WebRTC 点对点（每个成员一条独立连接） ===================== */
+function createPeer(p, initiator) {
+  if (!p) return;
+  closePeerConn(p, true);
+  p.closing = false;
+  p.paired = false;
+
+  /* 连续失败两次以上，或之前已经靠 TURN 才连上过，就用带中转的配置；
+     否则先用纯 STUN 快速尝试。 */
+  if ((p.tryCount || 0) >= 2) p.needTurn = true;
+  const pc = new RTCPeerConnection(p.needTurn ? ICE_TURN : ICE_STUN);
+  p.pc = pc;
+  p.myCands = [];
+
+  pc.onicecandidate = (e) => {
+    if (!e.candidate) return;
+    p.myCands.push(e.candidate);
+    if (p.myCands.length > 24) p.myCands.shift();
+    /* 候选攒 120ms 打成一包再发。一个连接常有十几条候选，以前一条一发、
+       还要往两个中转各推一份 + QoS1 重传，几十条小消息很容易撞上公共站限速。 */
+    clearTimeout(p.iceFlushT);
+    p.iceFlushT = setTimeout(() => {
+      if (p.pc !== pc || !p.myCands.length) return;
+      publish({ k: "ice", from: APP.me, to: p.id, cs: p.myCands.slice(-12) });
+    }, 120);
+  };
+
+  pc.onconnectionstatechange = () => {
+    if (p.pc !== pc) return;
+    const st = pc.connectionState;
+    if (st === "connected") {
+      p.tryCount = 0;
+      p.closing = false;
+      if (window.DIAG) DIAG.push("直连", "与 " + p.id.slice(-4) + " 已连通");
+      setConn("已直连成功（不经过服务器）", "ok");
+      setPill("已连接 · " + memberCount() + " 人", "ok");
+      show(UI.tipFallback, false);
+      pumpSendQueue();
+      ensureBuffer();
+    } else if (st === "disconnected") {
+      if (window.DIAG) DIAG.push("直连", "与 " + p.id.slice(-4) + " 连接不稳，尝试恢复");
+      setPill("直连不稳，正在恢复", "warn blink");
+      if (p.paired) {
+        // 先温和地重启 ICE，救不回来再整条重建
+        if (!tryRestartIce(p)) {
+          setTimeout(() => { if (p.pc === pc && pc.connectionState !== "connected") reconnectPeer(p); }, 3000);
+        }
+      }
+    } else if (st === "failed" || st === "closed") {
+      if (window.DIAG) DIAG.push("直连", "与 " + p.id.slice(-4) + " 连接断开");
+      if (p.closing) return;
+      if (p.paired) reconnectPeer(p);
+      else retryPair(p);
+    }
+  };
+
+  pc.oniceconnectionstatechange = () => {
+    if (p.pc !== pc) return;
+    if (pc.iceConnectionState === "failed") {
+      if (p.paired) { if (!tryRestartIce(p)) reconnectPeer(p); }
+      else retryPair(p);
+    }
+  };
+
+  pc.ondatachannel = (e) => {
+    const label = e.channel.label || "";
+    if (label.startsWith("file:")) {
+      receiveTrackChannel(e.channel, label.slice(5), p);
+    } else {
+      bindCtlChannel(p, e.channel);
+    }
+  };
+
+  if (initiator) {
+    bindCtlChannel(p, pc.createDataChannel("ctl", { ordered: true }));
+    pc.createOffer()
+      .then((o) => pc.setLocalDescription(o))
+      .then(() => {
+        if (p.pc === pc && pc.localDescription) {
+          sigSend(p, "offer", { k: "offer", sdp: pc.localDescription }, 8);
+        }
+      })
+      .catch(() => {});
+  }
+
+  /* 兜底看门狗：22 秒还没连上就换一轮重试，避免一直干等 */
+  clearTimeout(p.offerTimer);
+  p.offerTimer = setTimeout(() => {
+    if (p.pc !== pc || p.paired) return;
+    if (pc.connectionState === "connected") return;
+    retryPair(p);
+  }, 22000);
+}
+
+/* 拆掉某一个人的连接（保留成员记录，方便重连） */
+function closePeerConn(p, markClosing) {
+  if (!p) return;
+  if (markClosing) p.closing = true;
+  clearTimeout(p.offerTimer);
+  p.offerTimer = null;
+  clearTimeout(p.retryTimer);
+  p.retryTimer = null;
+  stopCtlHeartbeat(p);
+  sigStopAll(p);
+
+  const dc0 = p.ctl;
+  p.ctl = null;
+  try { if (dc0) dc0.close(); } catch (e) {}
+
+  const pc0 = p.pc;
+  p.pc = null;
+  try { if (pc0) pc0.close(); } catch (e) {}
+
+  const was = p.paired;
+  p.paired = false;
+  p.lastAnswer = null;
+  p.lastOfferSdp = "";
+  p.iceBuf = [];
+  p.myCands = [];
+  if (was) refreshPaired();
+}
+
+/* 关键信令重发（等对方 ack，收到就停，最多重试 tries 次） */
+function sigSend(p, kind, msg, tries) {
+  if (!p) return;
+  sigStop(p, kind);
+  const rid = kind + "-" + Math.random().toString(36).slice(2, 8);
+  const full = Object.assign({ from: APP.me, to: p.id, rid: rid }, msg);
+  const rec = { rid: rid, msg: full, n: 0, timer: null };
+  rec.timer = setInterval(() => {
+    if (!APP.room || !APP.peers[p.id]) { sigStop(p, kind); return; }
+    rec.n++;
+    if (rec.n >= (tries || 6)) { sigStop(p, kind); return; }
+    publish(full);
+    /* offer 重发时把最近的候选合成一条再喊一遍，防止那包候选丢了 */
+    if (kind === "offer" && p.myCands.length) {
+      publish({ k: "ice", from: APP.me, to: p.id, cs: p.myCands.slice(-8) });
+    }
+  }, kind === "offer" ? 3000 : 2500);
+  p.sigOut[kind] = rec;
+  publish(full);
+}
+
+function sigStop(p, kind) {
+  const r = p && p.sigOut[kind];
+  if (!r) return;
+  clearInterval(r.timer);
+  delete p.sigOut[kind];
+}
+function sigStopAll(p) { if (p) Object.keys(p.sigOut).forEach((k) => sigStop(p, k)); }
+function onSigAck(m) {
+  if (!m.rid) return;
+  peerList().forEach((p) => {
+    Object.keys(p.sigOut).forEach((k) => {
+      if (p.sigOut[k] && p.sigOut[k].rid === m.rid) sigStop(p, k);
+    });
+  });
+}
+function sendAck(m) {
+  if (!m.rid) return;
+  publish({ k: "ack", from: APP.me, to: m.from, rid: m.rid });
+}
+
+function flushIce(p) {
+  const pc = p && p.pc;
+  if (!pc) return;
+  const buf = p.iceBuf.splice(0);
+  buf.forEach((c) => { try { pc.addIceCandidate(c).catch(() => {}); } catch (e) {} });
+}
+
+function acceptOffer(p, m) {
+  setConn("正在建立直连…", "warn blink");
+  const pc = p && p.pc;
+  if (!pc) return;
+  pc.setRemoteDescription(m.sdp)
+    .then(() => { flushIce(p); return pc.createAnswer(); })
+    .then((a) => pc.setLocalDescription(a))
+    .then(() => {
+      if (p.pc !== pc || !pc.localDescription) return;
+      p.lastAnswer = pc.localDescription;
+      sigSend(p, "answer", { k: "answer", sdp: pc.localDescription }, 6);
+    })
+    .catch(() => {});
+}
+
+/* 温和恢复：只重启 ICE 重新打洞，不掉歌单、不用重传 */
+function tryRestartIce(p) {
+  const pc = p && p.pc;
+  if (!pc || typeof pc.restartIce !== "function") return false;
+  if (pc.signalingState !== "stable") return false;
+  try {
+    pc.restartIce();
+    setPill("正在重新打洞…", "warn blink");
+    if (APP.me > p.id) {
+      // id 大的这一端负责重新发 offer
+      pc.createOffer()
+        .then((o) => pc.setLocalDescription(o))
+        .then(() => {
+          if (p.pc === pc && pc.localDescription) {
+            sigSend(p, "offer", { k: "offer", sdp: pc.localDescription }, 6);
+          }
+        })
+        .catch(() => {});
+    } else {
+      // 让另一头重新协商
+      const now = Date.now();
+      if (now - (p.renewSent || 0) > 5000) {
+        p.renewSent = now;
+        publish({ k: "renew", from: APP.me, to: p.id });
+      }
+    }
+    return true;
+  } catch (e) { return false; }
+}
+
+/* 直连心跳：3 秒一次，10 秒没回音就当断了 */
+function startCtlHeartbeat(p) {
+  if (!p) return;
+  stopCtlHeartbeat(p);
+  p.lastPong = Date.now();
+  p.hbSeq = 0;
+  p.hbTimer = setIntervalNative(() => {
+    const dc = p.ctl;
+    if (!dc || dc.readyState !== "open") { stopCtlHeartbeat(p); return; }
+    p.hbSeq++;
+    try { dc.send(JSON.stringify({ t: "hb", s: p.hbSeq })); } catch (e) {}
+    // 锁屏 / 切后台时系统会挂起定时器，这时候不判死
+    if (!document.hidden && Date.now() - p.lastPong > 10000) {
+      stopCtlHeartbeat(p);
+      p.paired = false;
+      refreshPaired();
+      setPill("直连断了，自动重连", "warn blink");
+      reconnectPeer(p);
+    }
+  }, 3000);
+}
+function stopCtlHeartbeat(p) {
+  if (!p) return;
+  clearInterval(p.hbTimer);
+  p.hbTimer = null;
+}
+
+/* 直连失败（手机流量对流量很常见）：无限重试，间隔指数变长，不会一直猛打 */
+function retryPair(p) {
+  if (!p || !APP.room || p.paired) return;
+  p.tryCount = (p.tryCount || 0) + 1;
+  if (p.tryCount === 2) {
+    /* 两次都连不上，下一轮改用带 TURN 的配置（免费中转很慢，只在兜底时才用） */
+    p.needTurn = true;
+    hint("直连没通，改用中转服务器再试…");
+  }
+  const base = Math.min(900 * Math.pow(1.6, Math.min(p.tryCount - 1, 6)), 12000);
+  const wait = base + Math.random() * 800;
+  p.retryWait = Math.round(wait);
+  setConn("直连没通，正在第 " + p.tryCount + " 次重试（" + Math.round(wait / 1000) + " 秒后）…", "warn blink");
+  setPill("重试第 " + p.tryCount + " 次", "warn blink");
+  if (p.tryCount >= 5) show(UI.tipFallback, true);
+
+  closePeerConn(p, true);
+  clearTimeout(p.retryTimer);
+  p.retryTimer = setTimeout(() => {
+    p.closing = false;
+    if (!APP.room || p.paired || p.pc || !APP.peers[p.id]) return;
+    mqKick();
+    if (APP.me > p.id) createPeer(p, true);
+    else publish(helloMsg({ to: p.id }));
+  }, wait);
+}
+
+function bindCtlChannel(p, dc) {
+  p.ctl = dc;
+  dc.onmessage = (ev) => {
+    p.lastPong = Date.now();
+    if (typeof ev.data === "string" && ev.data.indexOf("hb") >= 0) {
+      try { dc.send(JSON.stringify({ t: "pong" })); } catch (e) {}
+    }
+  };
+  dc.onopen = () => {
+    if (p.ctl !== dc) return;
+    p.paired = true;
+    p.closing = false;
+    p.tryCount = 0;
+    clearTimeout(p.offerTimer);
+    sigStopAll(p);
+    startCtlHeartbeat(p);
+    refreshPaired();
+    setConn("已直连成功（不经过服务器）", "ok");
+    setPill("已连接 · " + memberCount() + " 人", "ok");
+    UI.txtListText.textContent = "已连接，可以添加歌曲了";
+    show(UI.tipFallback, false);
+    show(UI.rowRetryConn, false);
+    enterMain();
+    publishMode();
+    /* 连上的这一刻把「一起听歌单」和资料重报一遍：中间断线时别人加的歌也能补上 */
+    publishProfile(true);
+    publish(helloMsg());
+    syncQueueToPeer();
+    sendLrcToPeer(p);
+    /* 新进来的人要马上知道当前放到哪首歌，好把这首歌下下来对齐；
+       断线重连回来时带上 rc 标记：对方只补进度，不会把同一首歌从头加载 */
+    const wasRe = !!p.needNotice;
+    sendStateNow(p, wasRe);
+    ensureBuffer();
+    renderWho();
+    /* 断线重连回来了：明确告诉用户已经续上，不用手动重进房间 */
+    peerRecoveredNotice(p);
+  };
+  dc.onclose = () => {
+    if (p.ctl !== dc) return;    // 主动关闭，不当作掉线
+    p.ctl = null;
+    p.paired = false;
+    stopCtlHeartbeat(p);
+    refreshPaired();
+    if (!APP.room || p.closing) return;
+    reconnectPeer(p);
+  };
+}
+
+/* 把「我现在放到哪、是否在播」单独发给某个人 */
+function sendStateNow(p, reconn) {
+  if (!audio.src) return;
+  /* 重连瞬间可能还在缓冲，别把 paused 当成暂停发给对方 */
+  const loadingIntent = APP.wantPlaying !== false && !audio.ended && !audio.error && audio.readyState < 3;
+  const msg = {
+    k: "state", from: APP.me, ver: APP.stateVer, by: APP.lastBy || APP.me,
+    to: (p && p.id) || undefined,
+    trk: APP.curId, pos: audio.currentTime, playing: !audio.paused || loadingIntent, ts: Date.now(),
+    spd: APP.speed,
+  };
+  /* rc = 断线重连后的补发：对方收到后只补进度，不会把同一首歌重新加载 */
+  if (reconn) msg.rc = 1;
+  publish(msg);
+}
+
+/* 断线自动重连：只重建这一个人，不影响房间里其他成员 */
+function peerRecoveredNotice(p) {
+  if (!p || !p.needNotice) return false;
+  p.needNotice = false;
+  toast("连接已恢复，已自动续上播放", 2400);
+  DIAG.push("直连", "与 " + String(p.id || "").slice(-4) + " 重连成功");
+  return true;
+}
+function reconnectPeer(p) {
+  if (!APP.room || !p) return;
+  if (p.reconnecting) return;
+  p.reconnecting = true;
+  /* 之前是连上的 → 这次属于「断了又连回来」，恢复时给个提示 */
+  if (p.paired) p.needNotice = true;
+  p.paired = false;
+  p.tryCount = 0;
+  refreshPaired();
+  setConn("连接断了，正在自动重连…", "warn blink");
+  setPill("重连中…", "warn blink");
+
+  closePeerConn(p, true);
+  publish(helloMsg({ to: p.id }));
+
+  // 谁 id 大谁主动重新发 offer，另一方等 offer
+  if (APP.me > p.id) {
+    setTimeout(() => {
+      p.reconnecting = false;
+      p.closing = false;
+      if (APP.room && !p.paired && !p.pc && APP.peers[p.id]) createPeer(p, true);
+    }, 300);
+  } else {
+    setTimeout(() => { p.reconnecting = false; }, 1500);
+  }
+}
+
+/* 网络切换 / 回到前台时立刻检查一次 */
+function netWake() {
+  /* 网络刚恢复：清空弱网样本，重新评估 */
+  NETQ.samples = [];
+  NETQ.good = 0;
+  netqEval();
+  if (!APP.room) return;
+  const now = Date.now();
+  if (now - APP.lastWakeTs < 1200) return;
+  APP.lastWakeTs = now;
+  mqRevive();
+  peerList().forEach((p) => {
+    p.lastPong = now;                        // 先给一次机会，别刚回前台就误判
+    /* 立刻敲门：不等 3 秒一轮的心跳，直接让对方回一个 pong；真断了 2 秒后就重连 */
+    try {
+      if (p.ctl && p.ctl.readyState === "open") {
+        p.hbSeq = (p.hbSeq || 0) + 1;
+        p.ctl.send(JSON.stringify({ t: "hb", s: p.hbSeq }));
+      }
+    } catch (e) {}
+    if (p.paired) {
+      if (p.pc && p.pc.connectionState !== "connected") {
+        if (!tryRestartIce(p)) reconnectPeer(p);
+      }
+      return;
+    }
+    if (p.pc && p.pc.connectionState !== "failed" && p.pc.connectionState !== "closed") {
+      return;                                // 正在建连，别打断
+    }
+    p.tryCount = 0;
+    clearTimeout(p.retryTimer);
+    p.retryTimer = null;
+    if (APP.me > p.id) createPeer(p, true);
+    else publish(helloMsg({ to: p.id }));
+  });
+}
+
+/* 手动重连：卡住的时候点一下 */
+function forceReconnect() {
+  if (!APP.room) { toast("先创建房间，或输入房间号加入"); return; }
+  APP.lastWakeTs = Date.now();
+  mqRevive();
+  setConn("正在重新连接…", "warn blink");
+  setPill("重连中…", "warn blink");
+  show(UI.rowRetryConn, true);
+  peerList().forEach((p) => {
+    p.reconnecting = false;
+    p.tryCount = 0;
+    reconnectPeer(p);
+  });
+  publish(helloMsg());
+}
+
+/* 重连/配对成功时，把当前一起听歌单整包重报一次（对方已有的会自动跳过） */
+function queueSnap(t) {
+  return {
+    id: t.id, name: t.name, size: t.size, dur: t.dur, type: t.type,
+    owner: t.owner || (t.mine ? APP.me : ""),
+    req: t.req || "",
+    reqId: t.reqId || "",
+  };
+}
+function syncQueueToPeer() {
+  if (!APP.mqs.length || !APP.tracks.length) return;
+  publish({
+    k: "pl_sync", from: APP.me, ver: APP.plVer, by: APP.plBy || APP.me,
+    items: APP.tracks.map(queueSnap),
+  });
+}
+
+/* 传歌排队：一次只传一首，不并发，保证速度；别人没连上就先跳过，等重连再补 */
+function queueTrackSend(t, pid) {
+  if (!t || !pid) return;
+  if (!t.blob && !t.ref) return;
+  const p = APP.peers[pid];
+  if (!p) return;
+  if (wifiBlocked()) {
+    wifiSkipHint("已开启「只在 Wi-Fi 下传歌」，移动网络下先不传「" + t.name + "」");
+    return;
+  }
+  if (!t.sentTo) t.sentTo = {};
+  if (t.sentTo[pid]) return;
+  if (APP.sendQueue.some((j) => j.t === t && j.pid === pid)) return;
+  APP.sendQueue.push({ t: t, pid: pid });
+  t.fail = false;
+  pumpSendQueue();
+  renderXferBar();
+}
+
+function pumpSendQueue() {
+  if (APP.sending || APP.sendPaused) return;
+  while (APP.sendQueue.length) {
+    const job = APP.sendQueue[0];
+    const p = APP.peers[job.pid];
+    if (!p || !p.pc || p.pc.connectionState !== "connected") { APP.sendQueue.shift(); continue; }
+    if (!job.t.blob && !job.t.ref) { APP.sendQueue.shift(); continue; }
+    /* 引用模式：传歌前现场把音频读出来，读完再发 */
+    if (!job.t.blob) {
+      APP.sending = true;
+      ensureUrl(job.t).then((u) => {
+        APP.sending = false;
+        if (!u) APP.sendQueue.shift();
+        pumpSendQueue();
+      });
+      return;
+    }
+    APP.sendQueue.shift();
+    job.t.fail = false;
+    APP.sending = true;
+    APP.curSend = { t: job.t, pid: p.id };
+    renderXferBar();
+    sendTrackToPeer(job.t, p);
+    return;
+  }
+}
+
+function onTrackSent() {
+  APP.sending = false;
+  APP.curSend = null;
+  renderXferBar();
+  // 让接收端把缓冲和入库做完，再传下一首
+  setTimeout(() => { if (!APP.sending) pumpSendQueue(); }, 700);
+}
+
+/* 等 DataChannel 缓冲降到 low 以下再继续发：事件驱动，比每 12ms 轮询更省 CPU、也更顺 */
+function waitDcDrain(dc, low) {
+  return new Promise((res) => {
+    let done = false;
+    const fin = () => {
+      if (done) return;
+      done = true;
+      try { dc.removeEventListener("bufferedamountlow", fin); } catch (e) {}
+      res();
+    };
+    try {
+      dc.bufferedAmountLowThreshold = low;
+      dc.addEventListener("bufferedamountlow", fin);
+    } catch (e) { fin(); return; }
+    setTimeout(fin, 2500);                    // 连接异常时别把发送循环卡死
+  });
+}
+
+/* ===== 音频兜底中转（走班级网站这台服务器） =====
+   直连打不通的原因很杂：校园网 AP 隔离、一方在流量、免费 TURN 排队超时。
+   这时发送方把歌传到班级网站，接收方直接从服务器流式播放——同一个局域网，稳且快。 */
+const RELAY = { up: {}, bad: 0 };
+function duetSrvBase() {
+  try {
+    const list = [APP.updLocal, APP.updBase];
+    if (typeof UPD_LOCAL_GUESS !== "undefined") list.push.apply(list, UPD_LOCAL_GUESS);
+    for (const v of list) {
+      const b = typeof normUpdBase === "function" ? normUpdBase(v) : "";
+      if (b) return b;
+    }
+  } catch (e) {}
+  return "";
+}
+/* 引用模式的歌没有 blob，得现场从手机读一次 */
+async function trackBlobOf(t) {
+  if (!t) return null;
+  if (t.blob) return t.blob;
+  if (t.ref && FREF) {
+    try {
+      const b = await refRead(t.ref.uri);
+      if (b && b.size > 1024) { t.blob = b; if (!t.size) t.size = b.size; return b; }
+    } catch (e) {}
+  }
+  return null;
+}
+function relayPost(base, blob, name, onPct) {
+  return new Promise((res, rej) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", base + "/api/duet/audio");
+    xhr.timeout = 180000;
+    if (xhr.upload) {
+      xhr.upload.onprogress = (e) => { if (e.lengthComputable && onPct) onPct(Math.round(e.loaded * 100 / e.total)); };
+    }
+    xhr.onload = () => {
+      let d = null;
+      try { d = JSON.parse(xhr.responseText); } catch (e) {}
+      if (d && d.ok && d.url) res(d);
+      else rej(new Error((d && d.message) || ("服务器返回 " + xhr.status)));
+    };
+    xhr.onerror = () => rej(new Error("连不上中转服务器"));
+    xhr.ontimeout = () => rej(new Error("上传超时"));
+    try {
+      const fd = new FormData();
+      fd.append("f", blob, name || "audio");
+      xhr.send(fd);
+    } catch (e) { rej(e); }
+  });
+}
+/* 把一首歌传到服务器并告诉房间里的人：失败不抛错，只当没这条兜底 */
+async function relayUpload(t, why) {
+  if (!t || !t.id) return "";
+  if (t.relayUrl) return t.relayUrl;
+  if (RELAY.up[t.id]) return "";
+  const base = duetSrvBase();
+  if (!base) return "";
+  if (typeof wifiBlocked === "function" && wifiBlocked()) return "";   // 「只在 Wi-Fi 下传歌」也管着中转
+  RELAY.up[t.id] = true;
+  const prevState = t.state;
+  t.state = "relay";
+  t.pct = 0;
+  renderPlaylist();
+  try {
+    const blob = await trackBlobOf(t);
+    if (!blob) throw new Error("本机没有这首歌的音频");
+    const d = await relayPost(base, blob, t.name, (pct) => {
+      t.pct = pct;
+      renderPlaylist();
+    });
+    t.relayUrl = /^https?:/i.test(d.url) ? d.url : base + d.url;
+    t.size = Number(d.size) || t.size || blob.size;
+    t.state = "local";
+    t.pct = 0;
+    t.fail = false;
+    t.retry = 0;
+    publish({ k: "songUrl", from: APP.me, id: t.id, url: t.relayUrl, size: t.size, name: t.name });
+    if (window.DIAG) DIAG.push("中转", "「" + t.name + "」已上传，对方可直接取");
+    hint("直连不通，「" + t.name + "」已走服务器中转", 3000);
+    return t.relayUrl;
+  } catch (e) {
+    t.state = prevState === "relay" ? "local" : prevState;
+    t.pct = 0;
+    RELAY.bad++;
+    if (window.DIAG) DIAG.push("中转", "上传失败：" + ((e && e.message) || e));
+    return "";
+  } finally {
+    delete RELAY.up[t.id];
+    renderPlaylist();
+  }
+}
+
+function sendTrackToPeer(t, p) {
+  if (!p || !p.pc || p.pc.connectionState !== "connected") {
+    APP.sending = false;
+    if (p && APP.peers[p.id]) APP.sendQueue.unshift({ t: t, pid: p.id });
+    return;
+  }
+
+  let dc;
+  try {
+    dc = p.pc.createDataChannel("file:" + t.id, { ordered: true });
+  } catch (e) {
+    APP.sending = false;
+    pumpSendQueue();
+    return;
+  }
+  t.sending = true;
+  t.state = "sending";
+  t.pct = 0;
+  renderPlaylist();
+
+  const total = t.blob.size;
+  let sent = 0;
+  let finished = false;
+
+  const finish = (ok) => {
+    if (finished) return;
+    finished = true;
+    t.sending = false;
+    if (ok || sent >= total) {
+      t.state = "local";
+      t.pct = 0;
+      t.retry = 0;
+      t.fail = false;
+      if (!t.sentTo) t.sentTo = {};
+      t.sentTo[p.id] = true;
+    } else {
+      /* 传了一半断掉：只补这一首（最多 5 回），不重传整个歌单 */
+      t.state = "waiting";
+      t.pct = 0;
+      t.fail = true;
+      t.retry = (t.retry || 0) + 1;
+      const retry = t.retry;
+      /* 同一首连着两次传一半就断，基本就是直连废了：改走服务器中转。
+         中转也不通（服务器不在、或不在校园网）时，再退回 P2P 慢慢重试。 */
+      if (retry >= 2) {
+        relayUpload(t, "fail").then((u) => {
+          if (u || retry > 5) return;
+          setTimeout(() => {
+            if (t.sending) return;
+            if (!APP.peers[p.id] || !p.pc || p.pc.connectionState !== "connected") return;
+            APP.sendQueue.unshift({ t: t, pid: p.id });
+            pumpSendQueue();
+          }, 2500);
+        });
+      } else if (retry <= 5) {
+        setTimeout(() => {
+          if (t.sending) return;
+          if (!APP.peers[p.id] || !p.pc || p.pc.connectionState !== "connected") return;
+          APP.sendQueue.unshift({ t: t, pid: p.id });
+          pumpSendQueue();
+        }, 1800);
+      }
+    }
+    renderPlaylist();
+    onTrackSent();
+  };
+
+  dc.binaryType = "arraybuffer";
+  dc.onopen = async () => {
+    /* 先问对方收到多少：断线重发时从断点接着传，不整首重来。
+       对方 500ms 内没应答就从头传，并让它清掉旧分片，避免数据重复。 */
+    let answered = false;
+    sent = await new Promise((res) => {
+      let done = false;
+      const timer = setTimeout(() => { if (done) return; done = true; res(0); }, 500);
+      dc.onmessage = (ev) => {
+        if (typeof ev.data !== "string") return;
+        try {
+          const s = JSON.parse(ev.data);
+          if (s && typeof s.want === "number") {
+            answered = true;
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            res(Math.max(0, Math.min(s.want, total)));
+          }
+        } catch (e) {}
+      };
+      try { dc.send(JSON.stringify({ ask: true })); } catch (e) {
+        if (!done) { done = true; clearTimeout(timer); res(0); }
+      }
+    });
+    if (!answered) { try { dc.send(JSON.stringify({ reset: true })); } catch (e) {} }
+    if (sent > 0 && sent < total) {
+      t.pct = Math.round((sent / total) * 100);
+      renderPlaylist();
+    }
+    /* 分块 240KB（SCTP 单条消息上限 256KB 之内）、缓冲水位 1MB + 事件驱动：
+       同样一首歌，消息数比 128KB 少一半，接收端（尤其低端机）少一半的跨线程唤醒 */
+    const CH = 240 * 1024;
+    const HI = 1024 * 1024, LO = 256 * 1024;
+    let lastPct = -1, lastDraw = 0;
+    let spAt = Date.now(), spSent = sent;
+    /* 停滞保护：对方卡死、或通道「看着开着其实不通」时 bufferedAmount 永远降不下来，
+       以前这里会一路 continue 无限等，一首歌卡住就把整个发送队列堵死（后面的歌全排在它后面）。
+       20 秒一个字节都没推进就判这次传输失败，交给失败分支去重试；
+       连续两次都这样（约 40 秒）就判定直连废了，转服务器中转。 */
+    const STALL_MS = 20000;
+    let stallAt = Date.now();
+    try {
+      while (sent < total) {
+        /* 手动暂停：停在这里等，通道保持开着，继续时从已发位置接上。
+           暂停的这段时间不算停滞（不然暂停久一点回来就被判失败）。 */
+        let pausedAt = 0;
+        while (APP.sendPaused) {
+          if (dc.readyState !== "open") { finish(false); return; }
+          if (!pausedAt) pausedAt = Date.now();
+          await sleep(300);
+        }
+        if (pausedAt) { stallAt += Date.now() - pausedAt; pausedAt = 0; }
+        if (Date.now() - stallAt > STALL_MS) { finish(false); return; }
+        if (dc.readyState !== "open") { finish(false); return; }
+        if (dc.bufferedAmount > HI) {
+          await waitDcDrain(dc, LO);
+          continue;
+        }
+        const buf = await t.blob.slice(sent, sent + CH).arrayBuffer();
+        if (dc.readyState !== "open") { finish(false); return; }
+        dc.send(buf);
+        sent += buf.byteLength;
+        stallAt = Date.now();
+        const pct = Math.round((sent / total) * 100);
+        const now = Date.now();
+        if (pct !== lastPct && now - lastDraw > 250) {
+          t.pct = pct;
+          lastPct = pct;
+          lastDraw = now;
+          paintTrackPct(t);
+          const st = now - spAt;
+          if (st > 200) {
+            const inst = (sent - spSent) * 1000 / st;
+            APP.xferSpeed = APP.xferSpeed ? APP.xferSpeed * 0.7 + inst * 0.3 : inst;
+            spAt = now;
+            spSent = sent;
+          }
+        }
+        /* 记录整体传输进度（给进度条与剩余时间估算用） */
+        APP.xfer = { sent: sent, total: total };
+      }
+      // 关键：等缓冲真正清空，再发“结束标记”，否则 close() 会丢掉尾部字节
+      let guard = 0;
+      while (dc.readyState === "open" && dc.bufferedAmount > 0 && guard++ < 400) {
+        await sleep(20);
+      }
+      if (dc.readyState === "open") {
+        dc.send(JSON.stringify({ done: true, size: sent }));
+      }
+      finish(true);
+    } catch (e) {
+      finish(false);
+    }
+    setTimeout(() => { try { dc.close(); } catch (e) {} }, 800);
+  };
+  dc.onerror = () => finish(false);
+  dc.onclose = () => finish(false);
+}
+
+function receiveTrackChannel(dc, trackId, p) {
+  dc.binaryType = "arraybuffer";
+  /* 断点续传：断了先把已收的分片留着，对方重发时从断点接着收，不整首重来。
+     分片用 Blob 包起来（不复制底层数据到 JS 堆），大文件不会在堆上多占一份。 */
+  const key = localId(trackId);
+  prunePartials();
+  const part = APP.partials[key] || (APP.partials[key] = { parts: [], received: 0, ts: Date.now() });
+  if (!Array.isArray(part.parts)) part.parts = [];   // 兼容旧结构
+  const chunks = part.parts;
+  let received = part.received || 0;
+  let finished = false;
+  let lastPct = -1, lastDraw = 0;
+
+  /* 同一首歌只允许一条通道在收：对方重传/重连时经常新旧两条通道同时到，
+     两条都往同一份数据里写，字节数直接翻倍 —— 这首歌永远「差几个字节」，
+     然后一直重发、越收越卡，界面卡成幻灯片。有活着的通道就关掉新来的。 */
+  APP.recvOwner = APP.recvOwner || {};
+  const prevDc = APP.recvOwner[key];
+  if (prevDc && prevDc !== dc) {
+    const live = prevDc.readyState === "open" && part.ts && Date.now() - part.ts < 5000;
+    if (live) {
+      try { dc.close(); } catch (e) {}
+      return;
+    }
+    try { prevDc.close(); } catch (e) {}
+  }
+  APP.recvOwner[key] = dc;
+  const releaseOwner = () => { if (APP.recvOwner[key] === dc) delete APP.recvOwner[key]; };
+
+  const mark = () => {
+    const t = findTrack(localId(trackId));
+    if (!t) return null;
+    const total = t.size || received;
+    const pct = total ? Math.round((received / total) * 100) : 0;
+    t.state = "recv";
+    t.pct = pct;
+    if (received > 0) t.resume = true;
+    /* 每收一块就整表重绘会让界面发卡，这里只改这一行，并按时间节流 */
+    const now = Date.now();
+    if (pct === lastPct && now - lastDraw < 300) return t;
+    lastPct = pct;
+    lastDraw = now;
+    paintTrackPct(t);
+    return t;
+  };
+  mark();
+
+  const finish = (declaredSize) => {
+    if (finished || !received) return;
+    finished = true;
+    releaseOwner();
+
+    // 歌单消息可能丢了，这里兜底：没有这首歌就补一条
+    let t = findTrack(localId(trackId));
+    if (!t) {
+      t = {
+        id: trackId, name: "传过来的歌曲", size: declaredSize || received, dur: 0,
+        type: "", blob: null, url: null, mine: false, owner: (p && p.id) || "",
+        state: "waiting", pct: 0, sending: false, synthetic: true,
+      };
+      APP.tracks.push(t);
+    }
+
+    const expect = declaredSize || t.size || 0;
+    if (expect && received !== expect) {
+      // 字节数对不上 → 文件是残的，别拿去播放
+      t.state = "waiting";
+      t.pct = 0;
+      renderPlaylist();
+      UI.txtListText.textContent = "「" + t.name + "」没传完整（" + received + "/" + expect + "），正在让对方重发…";
+      clearNeedFor(t.id);
+      requestTrackFile(t.id, t.owner || (p && p.id) || "");
+      return;
+    }
+
+    // 本机已经有一份完整的同一首歌：绝不覆盖（避免把正在播放的地址作废）
+    if (t.url && t.blob && expect && t.blob.size === expect) {
+      delete APP.partials[key];
+      t.state = "local";
+      t.pct = 0;
+      clearNeedFor(t.id);
+      renderPlaylist();
+      if (APP.pendPlayId === t.id) { APP.pendPlayId = ""; selectTrack(t.id, true, true); }
+      ensureBuffer();
+      return;
+    }
+
+    // 不带 MIME，让浏览器按文件内容自己嗅探（写死类型会导致 m4a/flac 解不了）
+    const blob = new Blob(chunks);
+    delete APP.partials[key];
+    if (t.url && t.id !== APP.curId) URL.revokeObjectURL(t.url);
+    t.blob = blob;
+    t.size = blob.size;
+    t.type = "";
+    t.url = URL.createObjectURL(blob);
+    t.state = "local";
+    t.pct = 0;
+    t.synthetic = false;
+    t.resume = false;
+    t.fail = false;
+    // 对方先发过歌词的话，文件到了就能用
+    if (!t.lrc && APP.lrcCache[trackId]) t.lrc = parseLrc(APP.lrcCache[trackId]);
+    // 收到的歌也存进「我的列表」，下次不用再传
+    if (!APP.lib.some((x) => x.id === t.id)) APP.lib.push(t);
+    clearNeedFor(t.id);
+    renderPlaylist();
+    if (t.id === APP.curId) renderLyrics();
+
+    /* 写库要读一遍整首歌：正在放歌时跟播放抢磁盘，低端机上音乐就一顿一顿。
+       让记录排到后面一首一首写，先起播，再慢慢补。 */
+    const playingNow = !audio.paused && audio.src;
+    APP.saveLater = APP.saveLater || [];
+    APP.saveLater.push(t);
+    if (!APP.saveLaterTimer) {
+      APP.saveLaterTimer = setTimeout(flushSaveLater, playingNow ? 2500 : 300);
+    }
+
+    const askDur = () => {
+      loadDuration(t.url).then((d) => {
+        if (d && Math.abs((t.dur || 0) - d) > 0.5) {
+          t.dur = d;
+          renderPlaylist();
+        } else if (!d) {
+          UI.txtListText.textContent = "「" + t.name + "」解析失败，格式可能不被支持";
+        }
+      });
+    };
+    /* 正在播别的歌：等 3 秒再探，别在起播/播放中间另开一路解码抢资源 */
+    if (playingNow) setTimeout(askDur, 3000);
+    else askDur();
+
+    if (APP.pendingTarget) {
+      const wantId = localId(APP.pendingTarget.trk);
+      if (wantId === t.id) {
+        const pend = APP.pendingTarget;
+        APP.pendingTarget = null;
+        applyPeerState(pend, true); // 强制应用：这条指令之前因为没文件被压后了
+        ensureBuffer();
+        return;
+      }
+    }
+
+    // 用户提前点了这首歌：文件一到位就自动开播
+    if (APP.pendPlayId === t.id) {
+      APP.pendPlayId = "";
+      selectTrack(t.id, true, true);
+      ensureBuffer();
+      return;
+    }
+    if (APP.curId === t.id && !audio.src) loadTrackAudio(t);
+    /* 这首到齐了，接着备下一首。错开 1.2 秒：别让「刚收完一首」的写库/解码
+       和「马上开始收下一首」撞在一起，手机上那一下最容易卡成幻灯片 */
+    setTimeout(() => { try { ensureBuffer(); } catch (e) {} }, 1200);
+  };
+
+  dc.onmessage = (ev) => {
+    if (typeof ev.data === "string") {
+      try {
+        const s = JSON.parse(ev.data);
+        /* 对方问「你收到多少了」：报断点，它从这儿接着发 */
+        if (s && s.ask) {
+          try { dc.send(JSON.stringify({ want: received })); } catch (e) {}
+          return;
+        }
+        /* 对方没等到断点、决定从头传：把已收的作废，避免数据重复 */
+        if (s && s.reset) {
+          received = 0;
+          part.received = 0;
+          mark();
+          return;
+        }
+        if (s && s.done) finish(s.size);
+      } catch (e) {}
+      return;
+    }
+    const ab = ev.data;
+    const n = ab && ab.byteLength;
+    if (!n) return;
+    /* 收到的比这首歌还大：说明对方又从头发了一遍（重传/两条通道交错），
+       已收的这段就此作废、从头接，别让字节数涨过声明大小 ——
+       不然这一版永远判「没传完整」，界面一直转圈、还越收越卡。 */
+    const expectNow = Number((findTrack(key) || {}).size) || 0;
+    if (expectNow && received + n > expectNow) {
+      chunks.length = 0;
+      received = 0;
+      part.received = 0;
+    }
+    chunks.push(new Blob([ab]));
+    received += n;
+    part.received = received;
+    part.ts = Date.now();
+    if (!finished) mark();
+  };
+
+  dc.onclose = () => {
+    releaseOwner();
+    // 没收到结束标记就断了（对方提前关或断网）：至少把已收到的收尾
+    if (!finished) finish(null);
+  };
+}
+
+/* 传了一半又很久没动静的分片留着只会占内存：10 分钟没人续传就丢掉 */
+function prunePartials() {
+  const now = Date.now();
+  Object.keys(APP.partials).forEach((k) => {
+    const q = APP.partials[k];
+    if (!q || now - (q.ts || 0) > 10 * 60 * 1000) delete APP.partials[k];
+  });
+  /* 通道已经关掉的不再占着「谁在收这首歌」的位，否则下一次传同一首会误判成重复 */
+  Object.keys(APP.recvOwner || {}).forEach((k) => {
+    const d = APP.recvOwner[k];
+    if (!d || d.readyState === "closed" || d.readyState === "closing") delete APP.recvOwner[k];
+  });
+}
+
+/* ===================== 歌单：添加 / 排序 ===================== */
+function findInQueue(id) { return APP.tracks.find((t) => t.id === id); }
+function findTrack(id) { return APP.tracks.find((t) => t.id === id) || APP.lib.find((t) => t.id === id); }
+function localId(id) { return APP.alias[id] || id; }
+
+/* 探时长：全程复用同一个 audio 元素，并且一次只探一首。
+   以前每次 new Audio()，并发探几首时手机上会同时占着好几个解码器，
+   正在播放的那首歌会被挤得一顿一顿（Android 上尤其明显）。 */
+let _durAudio = null, _durChain = Promise.resolve();
+function loadDuration(url) {
+  const job = () => new Promise((res) => {
+    let a;
+    try { a = _durAudio || (_durAudio = new Audio()); } catch (e) { return res(0); }
+    let done = false;
+    let timer = 0;
+    const finish = (v) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      a.onloadedmetadata = null;
+      a.onerror = null;
+      try { a.pause(); } catch (e) {}
+      /* 一定要断开 src，否则元素会一直攥着这首歌的 blob 不放 */
+      try { a.removeAttribute("src"); a.load(); } catch (e) {}
+      res(v);
+    };
+    a.preload = "metadata";
+    a.onloadedmetadata = () => finish(a.duration || 0);
+    a.onerror = () => finish(0);
+    try { a.src = url; } catch (e) { return finish(0); }
+    timer = setTimeout(() => finish(a.duration || 0), 4000);
+  });
+  _durChain = _durChain.then(job, job);
+  return _durChain;
+}
+
+/* ===== 安卓引用模式：只记手机里文件的位置，不再把音频复制一份进 App ===== */
+const FREF = (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.FileRef) || null;
+const MCTL = (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.MediaCtl) || null;
+const MSCAN = (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.MediaScan) || null;
+let _pickBusy = false;
+let _scanDurTimer = 0;
+
+/* 文件夹扫描先秒出列表，原生在后台逐个补时长，这里收到一个就更新一条 */
+function onScanDur(d) {
+  if (!d) return;
+  if (d.done) { if (scanItems.length) renderScanList(); return; }
+  const uri = d.uri, dur = Number(d.dur) || 0;
+  if (!uri || !dur) return;
+  let hit = false;
+  scanItems.forEach((x) => {
+    if (x.uri === uri && !x.dur) { x.dur = dur; hit = true; }
+  });
+  APP.lib.forEach((t) => {
+    if (t.ref && t.ref.uri === uri && !t.dur) { t.dur = dur; saveTrack(t); hit = true; }
+  });
+  if (hit && !_scanDurTimer) {
+    _scanDurTimer = setTimeout(() => {
+      _scanDurTimer = 0;
+      if (scanItems.length) renderScanList();
+    }, 200);
+  }
+}
+if (FREF && FREF.addListener) {
+  try {
+    const h = FREF.addListener("scanDur", onScanDur);
+    if (h && h.catch) h.catch(() => {});
+  } catch (e) {}
+}
+
+function b64ToBytes(s) {
+  const bin = atob(s);
+  const u = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  return u;
+}
+
+/* 通过原生插件把手机里的文件按块读成 Blob：只在内存里，不写 IDB */
+function refRead(uri) {
+  return new Promise((resolve, reject) => {
+    const job = "j" + Date.now() + "_" + Math.random().toString(36).slice(2);
+    const parts = [];
+    const hs = [];
+    let done = false;
+    const clean = () => { hs.forEach((h) => { try { h.remove(); } catch (e) {} }); };
+    const finish = (blob, err) => {
+      if (done) return;
+      done = true;
+      clean();
+      if (blob) resolve(blob); else reject(err || new Error("读取失败"));
+    };
+    Promise.all([
+      FREF.addListener("refChunk", (d) => {
+        if (!d || d.job !== job || !d.data) return;
+        parts[Number(d.seq) || 0] = b64ToBytes(d.data);
+      }),
+      FREF.addListener("refDone", (d) => {
+        if (!d || d.job !== job) return;
+        if (!d.ok) { finish(null, new Error(d.error || "读取失败")); return; }
+        finish(new Blob(parts.filter((x) => x), { type: d.mime || "" }));
+      }),
+    ]).then((arr) => {
+      hs.push(...arr);
+      FREF.read({ uri: uri, job: job }).catch((e) => finish(null, e));
+    }).catch((e) => finish(null, e));
+  });
+}
+
+/* 播放/传歌前确保这首歌有可用的 blob + url；引用歌就是在这里现场读出来的 */
+async function ensureUrl(t) {
+  if (!t) return null;
+  if (t.url) return t.url;
+  if (t.blob) { t.url = URL.createObjectURL(t.blob); return t.url; }
+  if (t.ref && FREF) {
+    try {
+      const blob = await refRead(t.ref.uri);
+      if (blob && blob.size > 1024) {
+        t.blob = blob;
+        if (!t.size) t.size = blob.size;
+        t.url = URL.createObjectURL(blob);
+        t.missing = false;
+        return t.url;
+      }
+    } catch (e) {}
+  }
+  return null;
+}
+
+/* 按文件夹导入：一次选中整个音乐文件夹，安卓上再也不用一首一首挑 */
+async function pickRefFolder() {
+  if (!FREF || !FREF.pickFolder || _pickBusy) return false;
+  _pickBusy = true;
+  toast("正在扫描文件夹…");
+  try {
+    const res = await FREF.pickFolder({});
+    const files = (res && res.files) || [];
+    if (!files.length) { toast("这个文件夹里没找到歌曲文件"); return false; }
+    files.sort((a, b) => String(a.name || "").localeCompare(String(b.name || "")));
+    scanItems = files.map((x) => ({ name: x.name, size: x.size, dur: x.dur, mime: x.mime, uri: x.uri, on: true }));
+    renderScanList();
+    /* 列表先出现，时长由原生在后台补（不卡在逐个读元数据上） */
+    if (FREF.durations) {
+      try { FREF.durations({ uris: files.map((x) => x.uri) }); } catch (e) {}
+    }
+    openSheet("scan");
+    return true;
+  } catch (e) {
+    const msg = String((e && e.message) || e);
+    if (msg !== "cancelled") hint("扫描文件夹失败：" + msg, 5000);
+    return false;
+  } finally {
+    _pickBusy = false;
+  }
+}
+
+/* 扫描手机媒体库：只读系统索引，拿到的位置直接走引用导入，不复制音频 */
+async function scanPhoneMusic() {
+  if (!MSCAN || _pickBusy) return false;
+  _pickBusy = true;
+  toast("正在读取手机音乐库…");
+  try {
+    const res = await MSCAN.scan({});
+    const files = (res && res.files) || [];
+    if (!files.length) {
+      hint("手机媒体库里没找到歌曲；如果刚下载的歌还没被系统收录，可先在别的播放器里播一下再回来扫", 6000);
+      return false;
+    }
+    files.sort((a, b) => String(a.name || "").localeCompare(String(b.name || "")));
+    scanItems = files.map((x) => ({
+      name: String(x.name || x.title || "").replace(/\.[^.]+$/, ""),
+      size: Number(x.size) || 0,
+      dur: Number(x.dur) || 0,
+      mime: x.mime || "",
+      artist: x.artist || "",
+      uri: x.uri,
+      on: true,
+    }));
+    renderScanList();
+    const need = files.filter((x) => !Number(x.dur)).map((x) => x.uri);
+    if (need.length && FREF && FREF.durations) {
+      try { FREF.durations({ uris: need }); } catch (e) {}
+    }
+    openSheet("scan");
+    hint("读到 " + files.length + " 首歌，勾选后加入歌单；音频仍留在手机里", 5000);
+    return true;
+  } catch (e) {
+    const msg = String((e && e.message) || e);
+    if (/权限|permission/i.test(msg)) {
+      hint("没有音乐读取权限：请到 系统设置 → 应用 → 一起听 → 权限 里允许「音乐和音频」后重试", 7000);
+    } else {
+      hint("扫描手机音乐库失败：" + msg, 6000);
+    }
+    return false;
+  } finally {
+    _pickBusy = false;
+  }
+}
+
+async function pickRefs() {
+  if (!FREF || _pickBusy) return false;
+  _pickBusy = true;
+  try {
+    const res = await FREF.pick({ multiple: true });
+    const files = (res && res.files) || [];
+    if (files.length) addRefFiles(files);
+    return files.length > 0;
+  } catch (e) {
+    hint("选歌失败：" + ((e && e.message) || "再试一次"), 5000);
+    return false;
+  } finally {
+    _pickBusy = false;
+  }
+}
+
+/* 引用导入：App 里只存歌名/大小/时长/位置，音频留在手机原处
+   opt.quiet = 不弹自己的提示（调用方自己报结果）
+   opt.noQueue = 只进「我的歌曲」，别顺手塞进一起听歌单（歌单整夹导入用） */
+function addRefFiles(list, opt) {
+  const quiet = !!(opt && opt.quiet);
+  const noQueue = !!(opt && opt.noQueue);
+  let added = 0, dup = 0, linked = 0, bad = 0;
+  const seen = Object.create(null);
+  const hits = [];
+  const dirty = [];      /* 攒起来最后一次性入库，不再每首开一次事务 */
+  (list || []).forEach((f) => {
+    const name = f && f.name ? String(f.name) : "";
+    const size = Number(f && f.size) || 0;
+    if (!name || !size || !f.uri) { bad++; return; }
+    const key = name + "|" + size;
+    if (seen[key]) { dup++; return; }
+    seen[key] = 1;
+    /* 之前释放过副本的歌：选到同一个文件就把位置接回去，不新建一条 */
+    const old = APP.lib.find((t) => (t.name || "") === name && Math.abs((t.size || 0) - size) < 1024);
+    if (old) {
+      /* 引用失效体检标记过的歌：重新选到同一个文件就接回，不新建一条 */
+      if (old.ref && old.missing) {
+        old.ref = { uri: f.uri, mime: f.mime || "" };
+        old.missing = false;
+        old.size = size;
+        if (Number(f.dur)) old.dur = Number(f.dur);
+        if (f.mime) old.type = f.mime;
+        dirty.push(old);
+        linked++;
+        hits.push(old);
+        return;
+      }
+      if (old.blob || old.ref) { dup++; hits.push(old); return; }
+      old.ref = { uri: f.uri, mime: f.mime || "" };
+      old.missing = false;
+      old.size = size;
+      if (Number(f.dur)) old.dur = Number(f.dur);
+      if (f.mime) old.type = f.mime;
+      dirty.push(old);
+      linked++;
+      hits.push(old);
+      return;
+    }
+    const track = {
+      id: newId(), name: name, size: size, dur: Number(f.dur) || 0,
+      type: f.mime || guessMime(name, ""),
+      ref: { uri: f.uri, mime: f.mime || "" },
+      mine: true, owner: APP.me, state: "local", pct: 0, sending: false,
+    };
+    APP.lib.push(track);
+    dirty.push(track);
+    hits.push(track);
+    added++;
+  });
+  saveOrder();
+  /* 先入库再画：入库是异步的，画不依赖它，所以并行即可 */
+  if (dirty.length) saveTracksBatch(dirty);
+  renderPlaylist();
+  const bits = [];
+  if (added) bits.push("新加 " + added + " 首");
+  if (linked) bits.push("接回 " + linked + " 首");
+  if (dup) bits.push("重复跳过 " + dup + " 首");
+  if (bad) bits.push("不支持 " + bad + " 首");
+  UI.txtListText.textContent = (bits.length ? bits.join("，") : "没选到歌") + "；音频留在手机里，App 不再存副本";
+  /* 房间里挑的歌要进一起听歌单，不能只记进我的列表 */
+  const queued = noQueue ? 1 : enqueueImported(hits);
+  if (!quiet && !queued) hint("已引用 " + (added + linked) + " 首歌，App 里不会再存第二份", 4000);
+  return { added, linked, dup, bad, hits };
+}
+
+/* App 里还压着多少自己导入的音频副本 */
+function copiesInfo() {
+  let n = 0, bytes = 0;
+  APP.lib.forEach((t) => {
+    if (!t.mine || t.id === APP.curId) return;
+    if (t.blob || t.url) { n++; bytes += (t.blob && t.blob.size) || t.size || 0; }
+  });
+  return { n: n, bytes: bytes };
+}
+
+/* 接收缓存：对方传来的歌（不在当前一起听歌单里、也不是正在播的那首） */
+function recvInfo() {
+  let n = 0, bytes = 0;
+  APP.lib.forEach((t) => {
+    if (t.mine) return;
+    if (!t.blob && !t.url) return;
+    if (t.id === APP.curId) return;
+    if (APP.tracks.some((x) => x.id === t.id)) return;
+    n++;
+    bytes += (t.blob && t.blob.size) || t.size || 0;
+  });
+  return { n: n, bytes: bytes };
+}
+
+/* 真正执行接收缓存清理（不弹确认），供单个清理和「一键清理」复用 */
+async function cleanRecvNow() {
+  let n = 0;
+  Array.from(APP.lib).forEach((t) => {
+    if (t.mine) return;
+    if (!t.blob && !t.url) return;
+    if (t.id === APP.curId) return;
+    if (APP.tracks.some((x) => x.id === t.id)) return;
+    if (t.url) { try { URL.revokeObjectURL(t.url); } catch (e) {} }
+    const i = APP.lib.indexOf(t);
+    if (i >= 0) APP.lib.splice(i, 1);
+    coverDel(trackKey(t));
+    dropTrackRec(t.id);
+    n++;
+  });
+  saveOrder();
+  renderPlaylist();
+  syncListCount();
+  return n;
+}
+
+async function cleanRecvCache() {
+  const info = recvInfo();
+  if (!info.n) { hint("没有可清理的接收缓存", 4000); return; }
+  if (!confirm("清理 " + info.n + " 首对方传来的歌（约 " + fmtSize(info.bytes) +
+    "）？只清不在「一起听歌单」里的；下次对方再加进歌单会重新传。")) return;
+  const n = await cleanRecvNow();
+  renderStore();
+  hint("已清理 " + n + " 首接收歌曲", 5000);
+}
+
+/* 引用失效体检：原生逐个试着打开，打不开的标成「文件已释放」 */
+function refTracks() {
+  return APP.lib.filter((t) => t.ref && t.ref.uri);
+}
+
+async function checkRefs() {
+  if (!FREF || !FREF.check) { hint("引用检查只在安卓 App 里可用", 4000); return; }
+  const list = refTracks();
+  if (!list.length) { hint("没有引用模式的歌需要检查", 4000); return; }
+  hint("正在检查 " + list.length + " 首…", 4000);
+  let res = null;
+  try {
+    res = await FREF.check({ uris: list.map((t) => t.ref.uri) });
+  } catch (e) {
+    hint("检查失败：" + ((e && e.message) || "再试一次"), 5000);
+    return;
+  }
+  const ok = Object.create(null);
+  ((res && res.ok) || []).forEach((u) => { ok[u] = 1; });
+  let good = 0, bad = 0;
+  list.forEach((t) => {
+    const valid = !!ok[t.ref.uri];
+    t.missing = !valid;
+    if (valid) good++; else bad++;
+    saveTrack(t);
+  });
+  renderPlaylist();
+  renderStore();
+  if (!bad) hint("检查完成：" + good + " 首引用都能正常读取", 4000);
+  else hint("检查完成：" + bad + " 首失效，已标记；重新选一次对应文件就能接回", 6000);
+}
+
+/* 释放 App 内的音频副本：歌名留着，之后点歌时重新选一次文件 */
+async function freeLocalCopies() {
+  if (!FREF) return;
+  const own = APP.lib.filter((t) => t.mine && (t.blob || t.url));
+  if (!own.length) { hint("App 里已经没有音频副本了", 4000); return; }
+  const bytes = own.reduce((s, t) => s + ((t.blob && t.blob.size) || t.size || 0), 0);
+  const cur = own.some((t) => t.id === APP.curId);
+  if (!confirm("释放 App 里的 " + own.length + " 份音频副本？大约能腾出 " + fmtSize(bytes) +
+    "。歌名会保留，之后点歌时重新选一次文件就能听；手机上原来的音乐文件不会被删" +
+    (cur ? "（正在播放的那首会留着）" : "") + "。")) return;
+  let freed = 0, gone = 0;
+  own.forEach((t) => {
+    if (t.id === APP.curId) return;
+    if (t.url) { try { URL.revokeObjectURL(t.url); } catch (e) {} }
+    t.url = null;
+    t.blob = null;
+    if (!t.ref) t.missing = true;
+    saveTrack(t);
+    freed++;
+  });
+  saveOrder();
+  renderPlaylist();
+  syncListCount();
+  const c = copiesInfo();
+  hint("已释放 " + (freed + gone) + " 份副本" + (c.n ? "，" + fmtSize(c.bytes) + " 还留着" : ""), 5000);
+}
+
+async function addFiles(files) {
+  let added = 0, dup = 0, bad = 0, linked = 0;
+  const seen = Object.create(null);
+  const durJobs = [];
+  const dirty = [];
+  /* 这批文件最终对应的曲目（新的 + 本来就在「我的歌曲」里的）：
+     导完要拿它排进当前歌单，否则房间里「添加」只会塞进我的歌曲，歌单页还是空的 */
+  const hits = [];
+  for (const f of Array.from(files)) {
+    if (!isAudioName(f.name) && !(f.type && /audio/i.test(f.type))) { bad++; continue; }
+    /* 同一批里重复选中、或者列表里已经有同名同大小的歌：只算一次，不再重复计入 */
+    const key = (f.name || "") + "|" + (f.size || 0);
+    if (seen[key]) { dup++; continue; }
+    seen[key] = 1;
+    const old = APP.lib.find((t) => (t.name || "") === (f.name || "") && Math.abs((t.size || 0) - (f.size || 0)) < 1024);
+    if (old) {
+      /* 之前释放过副本：这次选到同一个文件，把音频接回去 */
+      if (!old.blob && !old.ref) {
+        old.blob = f; old.url = URL.createObjectURL(f); old.missing = false;
+        dirty.push(old);
+        linked++;
+      } else { dup++; }
+      hits.push(old);
+      continue;
+    }
+    const id = newId();
+    const url = URL.createObjectURL(f);
+    const track = {
+      id, name: f.name, size: f.size, dur: 0,
+      type: guessMime(f.name, f.type),
+      blob: f, url, mine: true, owner: APP.me, state: "local", pct: 0, sending: false,
+    };
+    APP.lib.push(track);
+    saveTrack(track);
+    durJobs.push(track);
+    hits.push(track);
+    added++;
+  }
+  /* 每 10 首一次事务：这些是真正的音频副本，一次压太多会把 IndexedDB 锁很久；
+     分批之后中间的 await 也让界面能喘气（几百首一起导时不再整段卡住）。 */
+  for (let k = 0; k < dirty.length; k += 10) {
+    try { await saveTracksBatch(dirty.slice(k, k + 10)); } catch (e) {}
+  }
+  saveOrder();
+  renderPlaylist();
+  UI.txtListText.textContent = APP.lib.length + " 首在我的列表里" +
+    (linked ? "（接回 " + linked + " 首释放过的歌）" : "") +
+    (added ? (APP.mode === "solo" ? "" : "；切到「我的歌曲」点 ＋ 就能加进一起听") : "");
+  /* 时长放后台按顺序慢慢读：一次导入几百首也不会卡在读取元数据上 */
+  (async () => {
+    for (const t of durJobs) {
+      const d = await loadDuration(t.url);
+      if (d && Math.abs((t.dur || 0) - d) > 0.5) {
+        t.dur = d;
+        saveTrack(t);
+        renderPlaylist();
+      }
+    }
+  })();
+  return { added, dup, bad, linked, hits };
+}
+
+/* 从「我的列表」加进「一起听歌单」：按点击的先后排到末尾，两端顺序一致 */
+function addToQueue(id) {
+  const t = APP.lib.find((x) => x.id === id) || findTrack(id);
+  if (!t) return;
+  if (findInQueue(t.id)) { toast("「" + t.name + "」已经在一起听歌单里了"); return; }
+  /* 文件已释放、又没接回位置：先让用户重新选一次，别加进去播不响 */
+  if (!t.blob && !t.url && !t.ref) {
+    hint("「" + t.name + "」的音频副本已经释放，点歌时会让你重新选一次文件", 5000);
+    return;
+  }
+  /* 同一首文件（名字+大小一样）可能之前以另一个 id 进过歌单：接上别名，不再占第二个位置 */
+  const twin = APP.tracks.find((x) => trackKey(x) === trackKey(t));
+  if (twin) {
+    APP.alias[t.id] = twin.id;
+    if (!twin.url && (t.url || t.ref)) {
+      twin.blob = t.blob; twin.url = t.url; twin.ref = t.ref; twin.size = t.size;
+      twin.mine = t.mine; twin.owner = t.owner || twin.owner; twin.state = "local";
+      saveTrack(twin);
+    }
+    toast("「" + t.name + "」已经在一起听歌单里了");
+    return;
+  }
+  APP.tracks.push(t);
+  /* 点歌排队：记下是谁点的，队列里显示「XX 点歌」，对方也看得到 */
+  t.req = APP.pf.name || "";
+  t.reqId = APP.me;
+  renderPlaylist();
+  syncListCount();
+  toast("已点歌：「" + t.name + "」排在队尾第 " + APP.tracks.length + " 位");
+  opAdd(t);
+  // 自己上传的歌要传给房间里其他人；对方本来就有这首歌的话，接收端会自动跳过、不重复保存
+  if (t.mine && t.blob) peerList().forEach((p) => queueTrackSend(t, p.id));
+  ensureBuffer();
+}
+
+/* 一键把「我的歌曲」里还没进一起听的歌全部加进去（不逐首弹提示、也不立刻传文件） */
+function addAllToQueue() {
+  const list = visibleLib();
+  const todo = list.filter((t) => !findInQueue(t.id) && (t.blob || t.url || t.ref));
+  if (!todo.length) { toast("没有可加入的歌（都已经在歌单里，或文件已释放）"); return; }
+  let added = 0;
+  todo.forEach((t) => {
+    const twin = APP.tracks.find((x) => trackKey(x) === trackKey(t));
+    if (twin) {
+      APP.alias[t.id] = twin.id;
+      if (!twin.url && (t.url || t.ref)) {
+        twin.blob = t.blob; twin.url = t.url; twin.ref = t.ref; twin.size = t.size;
+        twin.mine = t.mine; twin.owner = t.owner || twin.owner; twin.state = "local";
+        saveTrack(twin);
+      }
+      return;
+    }
+    APP.tracks.push(t);
+    added++;
+  });
+  if (!added) { toast("这些歌都已经在一起听歌单里了"); return; }
+  APP.plVer++;
+  APP.plBy = APP.me;
+  syncQueueToPeer();               // 整包同步一次，避免几百条 pl_op
+  renderPlaylist();
+  syncListCount();
+  toast("已加入一起听：" + added + " 首");
+  ensureBuffer();                  // 音频等对方轮到再按需拉，不一次性全传
+}
+
+/* 导入完成后把这次选中的歌排进「当前歌单」
+   房间里点「添加」的意思是「加进一起听歌单」，只进「我的歌曲」会让人以为没加上：
+   歌单页空着，再选一次同一个文件还会被当成重复跳过。 */
+function enqueueImported(hits) {
+  const list = (hits || []).filter((t) => t && (t.blob || t.url || t.ref));
+  if (!list.length) return 0;
+
+  /* ---------- 房间里：排到队尾，并同步给其他人 ---------- */
+  if (APP.mode !== "solo") {
+    let n = 0;
+    const mine = [];
+    list.forEach((t) => {
+      if (findInQueue(t.id)) return;
+      /* 同一首文件可能之前以另一个 id 进过歌单：接上别名，不再占第二个位置 */
+      const twin = APP.tracks.find((x) => trackKey(x) === trackKey(t));
+      if (twin) {
+        APP.alias[t.id] = twin.id;
+        if (!twin.url && (t.url || t.ref)) {
+          twin.blob = t.blob; twin.url = t.url; twin.ref = t.ref; twin.size = t.size;
+          twin.mine = t.mine; twin.owner = t.owner || twin.owner; twin.state = "local";
+          saveTrack(twin);
+        }
+        return;
+      }
+      APP.tracks.push(t);
+      t.req = APP.pf.name || "";
+      t.reqId = APP.me;
+      if (t.mine) mine.push(t);
+      n++;
+    });
+    if (!n) { toast("这些歌都已经在一起听歌单里了"); return 0; }
+    if (APP.plTab === "lib") APP.plTab = "duet";   // 加完直接把歌单亮出来
+    APP.plVer++;
+    APP.plBy = APP.me;
+    syncQueueToPeer();                             // 整包同步一次，避免逐条 pl_op
+    /* 自己刚导入的歌直接推给对方，别等对方来要；传歌本身是排队的，不会并发 */
+    mine.forEach((t) => peerList().forEach((p) => queueTrackSend(t, p.id)));
+    renderPlaylist();
+    renderQueue();
+    syncListCount();
+    ensureBuffer();
+    toast("已加入一起听 " + n + " 首");
+    return n;
+  }
+
+  /* ---------- 单机：队列是「全部音乐」时本来就在里面；手动清过队列才需要补到队尾 ---------- */
+  if (APP.playQOn) {
+    const have = new Set(APP.playQ || []);
+    let n = 0;
+    list.forEach((t) => { if (!have.has(t.id)) { APP.playQ.push(t.id); have.add(t.id); n++; } });
+    if (n) {
+      renderPlaylist();
+      renderQueue();
+      toast("已加到待播 " + n + " 首");
+      return n;
+    }
+  }
+  return 0;
+}
+
+/* 歌名去掉扩展名：歌词搜索、媒体会话标题都用它 */
+function biPretty(name) { return String(name || "").replace(/\.(mp3|m4a|aac|flac|wav|ogg|opus)$/i, ""); }
+
+/* ===== 扫描本地歌曲：选文件夹 → 列出结果 → 勾选后加入（有全选） ===== */
+const AUDIO_EXT = /\.(mp3|m4a|aac|flac|wav|ogg|oga|opus|webm|wma|ape|mka|amr|mp4)$/i;
+function isAudioName(n) { return AUDIO_EXT.test(String(n || "")); }
+
+/* 浏览器到底能不能解这个文件：先看扩展名（wma/ape/mka 一律不行），再问浏览器自己 */
+function trackUnsupported(t) {
+  if (!t) return false;
+  const ext = (String(t.name || "").match(/\.([a-z0-9]{2,5})$/i) || [])[1];
+  const e = ext ? ext.toLowerCase() : "";
+  if (/^(wma|ape|mka)$/.test(e)) return true;
+  let r = "";
+  try { r = audio.canPlayType(t.type || guessMime(t.name)); } catch (err) { r = ""; }
+  return r === "";
+}
+function unsupportedHint(t) {
+  const ext = (String((t && t.name) || "").match(/\.([a-z0-9]{2,5})$/i) || [])[1];
+  return "「" + ((t && t.name) || "这首歌") + "」是 " + (ext ? "." + ext.toLowerCase() : "未知") +
+    " 格式，浏览器解不出来。建议先转成 MP3 再添加";
+}
+
+function fmtSize(bytes) {
+  const n = Number(bytes) || 0;
+  if (n < 1024) return n + " B";
+  if (n < 1024 * 1024) return (n / 1024).toFixed(0) + " KB";
+  return (n / 1024 / 1024).toFixed(1) + " MB";
+}
+
+/* 隐藏的"选文件夹"输入（安卓/电脑支持；iPhone 会退化成多选文件） */
+const scanPicker = document.createElement("input");
+scanPicker.type = "file";
+scanPicker.multiple = true;
+scanPicker.setAttribute("webkitdirectory", "");
+scanPicker.setAttribute("directory", "");
+scanPicker.style.display = "none";
+document.body.appendChild(scanPicker);
+
+let scanItems = [];
+
+function renderScanList() {
+  const onCount = scanItems.filter((x) => x.on).length;
+  $("#scanTotal").textContent = scanItems.length + " 首";
+  $("#scanPick").textContent = onCount;
+  if (!scanItems.length) {
+    UI.scanList.innerHTML = '<div class="plEmpty">没有找到歌曲</div>';
+    return;
+  }
+  UI.scanList.innerHTML = scanItems.map((x, i) => {
+    const nm = x.name || (x.f && x.f.name) || "";
+    const sz = x.size || (x.f && x.f.size) || 0;
+    const dir = String((x.f && x.f.webkitRelativePath) || "").split("/").slice(1, -1).join("/");
+    return '<label class="scanItem">' +
+      '<input type="checkbox" data-i="' + i + '"' + (x.on ? " checked" : "") + ">" +
+      '<div class="scanMain">' +
+      '<div class="plName">' + esc(nm) + "</div>" +
+      '<div class="plMeta">' + esc((x.artist ? x.artist + " · " : (dir ? dir + " · " : "")) + fmtSize(sz) +
+        (Number(x.dur) > 0 ? " · " + fmtTime(Number(x.dur)) : "")) + "</div>" +
+      "</div></label>";
+  }).join("");
+}
+
+UI.scanList.onchange = (e) => {
+  const cb = e.target.closest('input[type=checkbox]');
+  if (!cb) return;
+  const i = Number(cb.getAttribute("data-i"));
+  if (scanItems[i]) scanItems[i].on = cb.checked;
+  $("#scanPick").textContent = scanItems.filter((x) => x.on).length;
+};
+
+scanPicker.onchange = () => {
+  rememberPlayState();
+  const files = Array.from(scanPicker.files || []);
+  scanPicker.value = "";
+  const audio = files.filter((f) => isAudioName(f.name) || (f.type && /audio/i.test(f.type)));
+  if (!audio.length) { toast("这个文件夹里没找到歌曲文件"); return; }
+  audio.sort((a, b) => String(a.webkitRelativePath || a.name).localeCompare(String(b.webkitRelativePath || b.name)));
+  scanItems = audio.map((f) => ({ f, on: true }));
+  renderScanList();
+  openSheet("scan");
+};
+
+$("#btnScan").onclick = () => {
+  rememberPlayState();
+  /* 安卓：用系统文件夹选择器，一次扫进整个音乐文件夹 */
+  if (FREF && FREF.pickFolder) { pickRefFolder(); return; }
+  scanPicker.click();
+};
+
+/* ===== 自建歌单里整夹加歌（v1.27.0） =====
+   以前在歌单详情里只能回「全部音乐」一首一首点 ＋。
+   现在歌单头部有两个按钮：整夹导入 / 从全部音乐批量挑。
+   安卓走原生文件夹选择器（只记位置，不复制音频）；网页和电脑走 webkitdirectory。 */
+const plFolderPicker = document.createElement("input");
+plFolderPicker.type = "file";
+plFolderPicker.multiple = true;
+plFolderPicker.setAttribute("webkitdirectory", "");
+plFolderPicker.setAttribute("directory", "");
+plFolderPicker.style.display = "none";
+document.body.appendChild(plFolderPicker);
+let _plFolderPid = "";
+
+/* 把一批曲目塞进某个歌单（已经在里面的跳过），返回这次实际加入的条数 */
+function addTracksToPlaylist(p, hits) {
+  if (!p || !hits || !hits.length) return 0;
+  const has = Object.create(null);
+  p.ids.forEach((id) => { has[id] = 1; });
+  let n = 0;
+  hits.forEach((t) => {
+    if (!t || !t.id || has[t.id]) return;
+    has[t.id] = 1;
+    p.ids.push(t.id);
+    n++;
+  });
+  if (n) {
+    savePls();
+    try { renderPlsHome(); } catch (e) {}
+    if (APP.plTab === "pl" && APP.plCur === p.id) renderPlaylist();
+    /* 正在这个歌单的挑歌弹层里：整夹导入后要立刻看到新歌 */
+    if (APP.chooseMode === "pick" && APP.pickPid === p.id) {
+      try { renderChooseList(); } catch (e) {}
+    }
+  }
+  return n;
+}
+
+/* 文件夹名 → 歌单名：网页看 webkitRelativePath 的第一段，
+   安卓看 content://…/tree/primary%3AMusic%2F周杰伦 的最后一段 */
+function folderNameFromFiles(files) {
+  const list = files || [];
+  for (let i = 0; i < list.length; i++) {
+    const rp = String(list[i].webkitRelativePath || "");
+    if (rp.indexOf("/") > 0) return rp.split("/")[0].slice(0, 16);
+  }
+  for (let i = 0; i < list.length; i++) {
+    const u = String(list[i].uri || "");
+    const at = u.indexOf("/tree/");
+    if (at < 0) continue;
+    const tree = decodeURIComponent(u.slice(at + 6).split("?")[0].split("#")[0]);
+    const seg = tree.split("/").filter(Boolean);
+    if (!seg.length) continue;
+    const last = seg[seg.length - 1];
+    const nm = last.indexOf(":") >= 0 ? last.split(":").pop() : last;
+    if (nm) return nm.slice(0, 16);
+  }
+  return "";
+}
+/* 同名歌单就并进去，没有才新建——避免同一个文件夹导两次出现两个同名歌单 */
+function plsFindOrCreate(name) {
+  const nm = String(name || "").trim().slice(0, 16) || "导入的歌";
+  const hit = APP.pls.find((x) => x.name === nm);
+  if (hit) return { p: hit, made: false };
+  return { p: newPlaylist(nm), made: true };
+}
+
+/* 首页「我的歌单」：选一个文件夹，用文件夹名直接建出一个歌单 */
+async function plNewFromFolder() {
+  if (_pickBusy) return;
+
+  if (FREF && FREF.pickFolder) {
+    _pickBusy = true;
+    toast("正在扫描文件夹…");
+    try {
+      const res = await FREF.pickFolder({});
+      const files = ((res && res.files) || [])
+        .filter((x) => x && x.uri)
+        .map((x) => ({
+          uri: x.uri, name: String(x.name || ""), size: Number(x.size) || 0,
+          dur: Number(x.dur) || 0, mime: x.mime || "",
+        }));
+      if (!files.length) { toast("这个文件夹里没找到歌曲文件"); return; }
+      files.sort((a, b) => a.name.localeCompare(b.name, "zh"));
+      const fc = plsFindOrCreate(folderNameFromFiles(files));
+      const r = addRefFiles(files, { quiet: true, noQueue: true });
+      const n = addTracksToPlaylist(fc.p, r.hits);
+      renderPlsHome();
+      toast(n
+        ? "已建歌单「" + fc.p.name + "」，导进 " + n + " 首" + (r.dup ? "（跳过 " + r.dup + " 首重复的）" : "")
+        : "「" + fc.p.name + "」里已经有这些歌了", 3800);
+    } catch (e) {
+      const msg = String((e && e.message) || e);
+      if (msg !== "cancelled") hint("导入文件夹失败：" + msg, 5000);
+    } finally {
+      _pickBusy = false;
+    }
+    return;
+  }
+
+  /* 网页 / 电脑：走隐藏的 webkitdirectory input，书名由 change 里处理 */
+  _plFolderPid = "__new__";
+  plFolderPicker.value = "";
+  plFolderPicker.click();
+}
+
+/* 选一个文件夹，把里面的歌全部加进这个歌单 */
+async function addFolderToPlaylist(pid) {
+  const p = APP.pls.find((x) => x.id === pid);
+  if (!p) { toast("先打开一个歌单，再导入文件夹"); return; }
+  if (_pickBusy) return;
+
+  /* 安卓：系统文件夹选择器，只记文件位置，音频留在手机里 */
+  if (FREF && FREF.pickFolder) {
+    _pickBusy = true;
+    toast("正在扫描文件夹…");
+    try {
+      const res = await FREF.pickFolder({});
+      const files = ((res && res.files) || [])
+        .filter((x) => x && x.uri)
+        .map((x) => ({
+          uri: x.uri, name: String(x.name || ""), size: Number(x.size) || 0,
+          dur: Number(x.dur) || 0, mime: x.mime || "",
+        }));
+      if (!files.length) { toast("这个文件夹里没找到歌曲文件"); return; }
+      files.sort((a, b) => a.name.localeCompare(b.name, "zh"));
+      const r = addRefFiles(files, { quiet: true, noQueue: true });
+      const n = addTracksToPlaylist(p, r.hits);
+      toast(n
+        ? "已把 " + n + " 首加进「" + p.name + "」" + (r.dup ? "，跳过 " + r.dup + " 首重复的" : "")
+        : "这些歌都已经在「" + p.name + "」里了", 3600);
+    } catch (e) {
+      const msg = String((e && e.message) || e);
+      if (msg !== "cancelled") hint("导入文件夹失败：" + msg, 5000);
+    } finally {
+      _pickBusy = false;
+    }
+    return;
+  }
+
+  /* 网页 / 电脑 */
+  _plFolderPid = pid;
+  plFolderPicker.value = "";
+  plFolderPicker.click();
+}
+
+plFolderPicker.onchange = async () => {
+  const pid = _plFolderPid;
+  _plFolderPid = "";
+  const files = Array.from(plFolderPicker.files || []);
+  plFolderPicker.value = "";
+  const audio = files.filter((f) => isAudioName(f.name) || (f.type && /audio/i.test(f.type)));
+  if (!audio.length) { toast("这个文件夹里没找到歌曲文件"); return; }
+  audio.sort((a, b) => String(a.webkitRelativePath || a.name).localeCompare(String(b.webkitRelativePath || b.name), "zh"));
+  if (_pickBusy) return;
+  /* "__new__" = 首页「从文件夹建歌单」：用文件夹名找同名歌单或新建 */
+  let p = null;
+  if (pid === "__new__") p = plsFindOrCreate(folderNameFromFiles(audio)).p;
+  else p = APP.pls.find((x) => x.id === pid);
+  if (!p) return;
+  _pickBusy = true;
+  rememberPlayState();
+  toast("正在把 " + audio.length + " 首加进「" + p.name + "」…");
+  try {
+    const r = await addFiles(audio);
+    const n = addTracksToPlaylist(p, r.hits);
+    maybeResume();
+    toast(n ? "已把 " + n + " 首加进「" + p.name + "」" : "这些歌都已经在「" + p.name + "」里了", 3600);
+    try { enrichTracks(audio); } catch (e) {}
+  } catch (e) {
+    hint("导入文件夹失败：" + ((e && e.message) || "再试一次"), 5000);
+  } finally {
+    _pickBusy = false;
+  }
+};
+/* 安卓：直接扫系统媒体库（v1.15.0） */
+if (MSCAN) {
+  const _bpm = $("#btnPhoneMusic");
+  if (_bpm) {
+    _bpm.classList.remove("hidden");
+    _bpm.onclick = () => { rememberPlayState(); scanPhoneMusic(); };
+  }
+}
+$("#scanAll").onclick = () => { scanItems.forEach((x) => { x.on = true; }); renderScanList(); };
+$("#scanNone").onclick = () => { scanItems.forEach((x) => { x.on = false; }); renderScanList(); };
+$("#closeScan").onclick = closeSheets;
+$("#scanAddBtn").onclick = async () => {
+  const picked = scanItems.filter((x) => x.on);
+  if (!picked.length) { toast("还没有勾选歌曲"); return; }
+  closeSheets();
+  /* 安卓引用模式：只记文件位置，不复制音频 */
+  if (picked[0].uri) {
+    addRefFiles(picked.map((x) => ({ uri: x.uri, name: x.name, size: x.size, dur: x.dur, mime: x.mime })));
+    scanItems = [];
+    maybeResume();
+    return;
+  }
+  const r = await addFiles(picked.map((x) => x.f));
+  scanItems = [];
+  maybeResume();
+  enrichTracks(picked.map((x) => x.f));
+  /* 房间里勾的歌直接进一起听歌单；加上了就别再报「跳过重复」把人绕晕 */
+  if (!enqueueImported(r.hits)) {
+    toast("已加入 " + r.added + " 首" + (r.dup ? "，跳过 " + r.dup + " 首重复的" : "") +
+          (r.bad ? "，忽略 " + r.bad + " 个非音频文件" : ""));
+  }
+};
+
+/* 按文件夹各建一个歌单：用 webkitRelativePath 的目录部分分组 */
+$("#scanFolderPl").onclick = async () => {
+  const picked = scanItems.filter((x) => x.on);
+  if (!picked.length) { toast("还没有勾选歌曲"); return; }
+  if (picked[0].uri) { hint("安卓的文件夹选择不带目录结构，这个功能请在网页版或电脑上用", 4200); return; }
+  closeSheets();
+  const groups = new Map();
+  picked.forEach((x) => {
+    const rel = String((x.f && x.f.webkitRelativePath) || "");
+    const parts = rel.split("/").filter(Boolean);
+    const dir = parts.length > 2 ? parts.slice(1, -1).join("/") : "根目录";
+    if (!groups.has(dir)) groups.set(dir, []);
+    groups.get(dir).push(x.f);
+  });
+  const r = await addFiles(picked.map((x) => x.f));
+  let made = 0;
+  groups.forEach((files, dir) => {
+    const ids = files.map((f) => {
+      const t = APP.lib.find((x) => (x.name || "") === (f.name || "") &&
+        Math.abs((x.size || 0) - (f.size || 0)) < 1024);
+      return t ? t.id : "";
+    }).filter(Boolean);
+    if (!ids.length) return;
+    const name = (dir.split("/").pop() || "根目录").slice(0, 16);
+    const p = newPlaylist(name);
+    p.ids = ids;
+    made++;
+  });
+  savePls();
+  scanItems = [];
+  maybeResume();
+  /* 房间里这批歌已经排进一起听歌单了，就别再把提示盖成「建了几个歌单」 */
+  if (enqueueImported(r.hits)) return;
+  if (!made) { toast("没有可建的歌单（可能都已在列表里）"); return; }
+  if (APP.mode === "solo") setPlTab("pls");
+  toast("已按文件夹建好 " + made + " 个歌单" +
+    (r.dup ? "（跳过 " + r.dup + " 首重复的）" : "") +
+    (APP.mode === "solo" ? "" : "，去「单机听歌 → 我的歌单」查看"), 4000);
+};
+
+/* ===== 重复歌曲清理：同名 + 大小差 1KB 以内视为重复，只留一条 ===== */
+function dupGroups() {
+  const kept = [], dup = [];
+  APP.lib.forEach((t) => {
+    const same = kept.find((x) => String(x.name || "") === String(t.name || "") &&
+      Math.abs((Number(x.size) || 0) - (Number(t.size) || 0)) < 1024);
+    if (same) dup.push({ t, keep: same });
+    else kept.push(t);
+  });
+  return { kept, dup };
+}
+function dedupeLib() {
+  const { kept, dup } = dupGroups();
+  if (!dup.length) return 0;
+  const remap = {};
+  dup.forEach(({ t, keep }) => {
+    let keepNow = keep;
+    /* 留「还能播」的那份；原来那份没文件、这条有，就换成这条 */
+    const ok = (x) => !!(x.url || x.blob || x.ref);
+    if (!ok(keep) && ok(t)) {
+      const i = kept.indexOf(keep);
+      if (i >= 0) kept[i] = t;
+      remap[keep.id] = t.id;
+      keepNow = t;
+    } else {
+      remap[t.id] = keepNow.id;
+    }
+    if (t.fav && keepNow !== t) keepNow.fav = true;
+  });
+  APP.lib = kept;
+  Object.keys(remap).forEach((id) => dropTrackRec(id));
+  APP.pls.forEach((p) => {
+    const ids = [];
+    p.ids.forEach((id) => {
+      const nid = remap[id] || id;
+      if (ids.indexOf(nid) < 0) ids.push(nid);
+    });
+    p.ids = ids;
+  });
+  Object.keys(APP.alias || {}).forEach((k) => {
+    if (remap[APP.alias[k]]) APP.alias[k] = remap[APP.alias[k]];
+  });
+  savePls();
+  saveOrder();
+  kept.forEach((t) => saveTrack(t));
+  renderPlaylist();
+  return dup.length;
+}
+$("#btnDedup").onclick = () => {
+  const { dup } = dupGroups();
+  if (!dup.length) { toast("没有重复的歌曲"); return; }
+  if (!confirm("发现 " + dup.length + " 首重复（歌名和大小都一样），只保留一条，其余删掉？歌单里的引用会一起改到保留的那条。")) return;
+  const n = dedupeLib();
+  renderStore();
+  toast(n ? "已清理 " + n + " 首重复歌曲" : "没有重复的歌曲");
+};
+
+function opAdd(track) {
+  if (!APP.mqs.length) return;
+  APP.plVer++;
+  APP.plBy = APP.me;
+  const msg = {
+    k: "pl_op", from: APP.me, ver: APP.plVer, by: APP.plBy, op: "add",
+    item: {
+      id: track.id, name: track.name, size: track.size, dur: track.dur, type: track.type,
+      owner: track.owner || (track.mine ? APP.me : ""),
+      req: track.req || "",
+      reqId: track.reqId || "",
+    },
+  };
+  publish(msg);
+  setTimeout(() => publish(msg), 400);
+}
+
+function moveTrack(id, dir) {
+  const i = APP.tracks.findIndex((t) => t.id === id);
+  const j = i + dir;
+  if (i < 0 || j < 0 || j >= APP.tracks.length) return;
+  const [t] = APP.tracks.splice(i, 1);
+  APP.tracks.splice(j, 0, t);
+  renderPlaylist();
+
+  if (!APP.mqs.length) return;
+  APP.plVer++;
+  APP.plBy = APP.me;
+  const msg = { k: "pl_op", from: APP.me, ver: APP.plVer, by: APP.plBy, op: "move", id, to: j };
+  publish(msg);
+  setTimeout(() => publish(msg), 400);
+}
+
+/* 从一起听歌单移除（只影响本次歌单，歌还在「我的列表」里） */
+function deleteTrack(id) {
+  const i = APP.tracks.findIndex((t) => t.id === id);
+  if (i < 0) return;
+  const t = APP.tracks[i];
+  if (!confirm("把「" + t.name + "」从一起听歌单移除？（两台设备上都会移除，歌仍留在我的列表里）")) return;
+
+  APP.tracks.splice(i, 1);
+  if (APP.pendPlayId === id) APP.pendPlayId = "";
+  if (APP.curId === id) stopCurrentAudio();
+  renderPlaylist();
+  syncListCount();
+
+  if (!APP.mqs.length) return;
+  APP.plVer++;
+  APP.plBy = APP.me;
+  const msg = { k: "pl_op", from: APP.me, ver: APP.plVer, by: APP.plBy, op: "del", id };
+  publish(msg);
+  setTimeout(() => publish(msg), 400);
+}
+
+/* 停止当前这首歌（删歌时用） */
+function stopCurrentAudio() {
+  try { audio.pause(); } catch (e) {}
+  audio.removeAttribute("src");
+  try { audio.load(); } catch (e) {}
+  APP.curId = "";
+  APP.remoteBase = null;
+  APP.pendApply = null;
+  APP.wantPlaying = false;
+  APP.lrcIdx = -1;
+  UI.songName.textContent = "—";
+  UI.tCur.textContent = "0:00";
+  UI.tDur.textContent = "0:00";
+  UI.seek.value = 0;
+  seekPaint();
+  UI.btnPlay.textContent = "▶";
+  renderLyrics();
+}
+
+function applyPlOp(m) {
+  if (m.op === "add" && m.item) {
+    const item = m.item;
+    const lid = localId(item.id);
+    const existing = findInQueue(lid) || findInQueue(item.id);
+    if (existing) {
+      /* 文件通道有时比歌单消息先到，会先用一个临时名字占位；这里补回真名 */
+      if (existing.synthetic) {
+        existing.synthetic = false;
+        existing.name = item.name;
+        if (item.size) existing.size = item.size;
+        if (item.dur) existing.dur = item.dur;
+        if (item.type) existing.type = item.type;
+        if (item.req) existing.req = item.req;
+        if (item.reqId) existing.reqId = item.reqId;
+        renderPlaylist();
+        if (APP.curId === existing.id) UI.songName.textContent = existing.name;
+      } else if ((item.req || item.reqId) && !existing.req) {
+        existing.req = item.req || "";
+        existing.reqId = item.reqId || "";
+        renderPlaylist();
+      }
+      return;  // 这首歌已经在歌单里了
+    }
+
+    // 我本地列表里本来就有这首歌（同 id，或名字+大小一致）：直接加进来，不用再传一遍
+    const myLib = APP.lib.find((t) => t.id === item.id) ||
+      APP.lib.find((t) => t.name === item.name && Math.abs((t.size || 0) - (item.size || 0)) < 1024);
+    if (myLib) {
+      if (myLib.id !== item.id) APP.alias[item.id] = myLib.id;
+      if (!myLib.dur && item.dur) myLib.dur = item.dur;
+      if (!myLib.type && item.type) myLib.type = item.type;
+      if (APP.lrcCache[item.id]) myLib.lrc = parseLrc(APP.lrcCache[item.id]);
+      /* 这首歌（同一文件）已经以别的 id 在歌单里：只补信息，不重复占位 */
+      const twin = APP.tracks.find((x) => trackKey(x) === trackKey(myLib));
+      if (twin) {
+        APP.alias[item.id] = twin.id;
+        if (!twin.url && myLib.url) {
+          twin.blob = myLib.blob; twin.url = myLib.url; twin.size = myLib.size;
+          twin.mine = myLib.mine; twin.owner = myLib.owner || twin.owner; twin.state = "local";
+        }
+        renderPlaylist();
+        return;
+      }
+      APP.tracks.push(myLib);
+      myLib.req = item.req || "";
+      myLib.reqId = item.reqId || "";
+      APP.plVer = Math.max(APP.plVer, m.ver || 0);
+      renderPlaylist();
+      syncListCount();
+      if (!m.silent) hint("对方把「" + item.name + "」加进了一起听");
+      return;
+    }
+
+    /* 另外两个人加的如果是同一个文件，名字+大小一致：接上别名，不重复占位 */
+    const twinQ = APP.tracks.find((x) => trackKey(x) === trackKey({ name: item.name, size: item.size || 0 }));
+    if (twinQ) {
+      APP.alias[item.id] = twinQ.id;
+      APP.plVer = Math.max(APP.plVer, m.ver || 0);
+      renderPlaylist();
+      return;
+    }
+
+    const added = {
+      id: item.id, name: item.name, size: item.size || 0, dur: item.dur || 0,
+      type: guessMime(item.name, item.type),
+      blob: null, url: null, mine: false, owner: item.owner || m.from || "",
+      state: "waiting", pct: 0, sending: false, req: item.req || "", reqId: item.reqId || "",
+    };
+    APP.tracks.push(added);
+    /* 自己「我的列表」里本来就有这个文件：直接用本地的，不用再等对方传 */
+    adoptLocal(added);
+    APP.plVer = Math.max(APP.plVer, m.ver || 0);
+    // 对方如果先发过这首歌的歌词，这里补上
+    if (APP.lrcCache[item.id]) {
+      const nt = findInQueue(item.id);
+      if (nt) nt.lrc = parseLrc(APP.lrcCache[item.id]);
+    }
+    renderPlaylist();
+    syncListCount();
+    if (!m.silent) hint("「" + item.name + "」被加进了一起听歌单");
+    /* 不盲目下载整个歌单：只补当前正在放的 + 下一首 */
+    ensureBuffer();
+    return;
+  }
+
+  if (m.op === "sort" && Array.isArray(m.ids)) {
+    const ver = m.ver || 0;
+    if (ver < APP.plVer) return;
+    if (ver === APP.plVer && (m.by || "") <= APP.plBy) return;
+    APP.plVer = ver;
+    APP.plBy = m.by || "";
+    const map = {};
+    APP.tracks.forEach((t) => { map[t.id] = t; });
+    const next = [];
+    m.ids.forEach((id) => {
+      const lid = localId(id);
+      if (map[lid]) { next.push(map[lid]); delete map[lid]; }
+    });
+    APP.tracks.forEach((t) => { if (map[t.id]) next.push(t); });
+    APP.tracks = next;
+    renderPlaylist();
+    syncListCount();
+    return;
+  }
+
+  if (m.op === "move") {
+    const ver = m.ver || 0;
+    if (ver < APP.plVer) return;
+    if (ver === APP.plVer && (m.by || "") <= APP.plBy) return;
+    APP.plVer = ver;
+    APP.plBy = m.by || "";
+    const id = localId(m.id);
+    const i = APP.tracks.findIndex((t) => t.id === id);
+    if (i < 0) return;
+    const [t] = APP.tracks.splice(i, 1);
+    APP.tracks.splice(clamp(m.to, 0, APP.tracks.length), 0, t);
+    renderPlaylist();
+    syncListCount();
+    return;
+  }
+
+  if (m.op === "del") {
+    const ver = m.ver || 0;
+    if (ver < APP.plVer) return;
+    if (ver === APP.plVer && (m.by || "") <= APP.plBy) return;
+    APP.plVer = ver;
+    APP.plBy = m.by || "";
+    const id = localId(m.id);
+    const i = APP.tracks.findIndex((t) => t.id === id);
+    if (i < 0) return;
+    const t = APP.tracks[i];
+    APP.tracks.splice(i, 1);
+    if (APP.curId === id) stopCurrentAudio();
+    renderPlaylist();
+    syncListCount();
+    hint("对方把「" + t.name + "」移出了一起听（歌还在各自的列表里）");
+  }
+}
+
+/* 整包歌单同步：进房 / 重连后一次补齐，比逐首发几十条消息更快、更不容易丢 */
+function applyPlSync(m) {
+  if (m.from === APP.me || !Array.isArray(m.items)) return;
+  let added = 0;
+  m.items.forEach((item) => {
+    if (!item || !item.id) return;
+    const before = APP.tracks.length;
+    applyPlOp({ k: "pl_op", op: "add", item: item, ver: m.ver, by: m.by, from: m.from, silent: true });
+    if (APP.tracks.length > before) added++;
+  });
+  if (added) {
+    renderPlaylist();
+    syncListCount();
+    hint("已同步对方的歌单，新增 " + added + " 首");
+    ensureBuffer();
+  }
+}
+
+/* 预缓冲：手上有「当前这首 + 下一首」就够了，其余等轮到了再下 */
+/* 提前给下一首建好播放器并读头信息：切歌时解码器已经就绪，少一段空白等待 */
+const WARM = { el: null, url: "" };
+function warmTrack(t) {
+  if (!t || !t.url || WARM.url === t.url) return;
+  WARM.url = t.url;
+  if (!WARM.el) {
+    try {
+      WARM.el = new Audio();
+      /* 只读元数据，不整首缓冲：preload=auto 会把下一首整个读进来并让解码器预热，
+         和正在播的那首抢 IO/解码器，真机上听起来就是「偶尔一顿、声音发颤」。
+         本地 blob 切歌时现读也就几十毫秒，不值当冒这个风险。 */
+      WARM.el.preload = "metadata";
+      WARM.el.muted = true;
+      WARM.el.onloadeddata = () => renderNextUp();
+      WARM.el.oncanplay = () => renderNextUp();
+    } catch (e) { return; }
+    WARM.el.onerror = () => { WARM.url = ""; renderNextUp(); };
+  }
+  try { WARM.el.src = t.url; WARM.el.load(); } catch (e) {}
+}
+
+/* 准备一首歌：引用歌读出 blob，远端歌向对方要文件；已经能播的直接预缓冲。
+   同一首同时只跑一个任务，失败会再试，避免「界面说好了，其实没读到」。 */
+const PREP = Object.create(null);
+function prepareTrack(t) {
+  if (!t) return Promise.resolve(false);
+  if (t.url) {
+    warmTrack(t);
+    prefetchHttp(t);
+    return Promise.resolve(true);
+  }
+  const id = t.id || "";
+  /* 用户切歌后旧任务立刻作废：别再为重试/请求占用通道和内存 */
+  const ep = APP.prepEpoch || 0;
+  const hit = PREP[id];
+  if (hit && hit.ep === ep) return hit.p;
+  const stale = () => ep !== (APP.prepEpoch || 0);
+  const run = async () => {
+    if (t.ref) {
+      for (let i = 0; i < 3; i++) {
+        if (stale()) return false;
+        if (t.url) return true;
+        const u = await ensureUrl(t);
+        if (stale()) return false;
+        if (u) { warmTrack(t); renderNextUp(); return true; }
+        /* 文件可能正被别的任务占用，隔一会儿再读一次 */
+        if (i < 2) await new Promise((r) => setTimeout(r, 1500));
+      }
+      renderNextUp();
+      return false;
+    }
+    if (!stale() && APP.room && APP.mqs.length) requestTrackFile(t.id, t.owner || "");
+    return false;
+  };
+  const rec = { p: null, ep };
+  const p = run().catch(() => false).then((ok) => {
+    if (PREP[id] === rec) delete PREP[id];
+    return ok;
+  });
+  rec.p = p;
+  PREP[id] = rec;
+  return p;
+}
+
+/* 同源 http 歌提前整首取成 blob：切歌时不再等网络，真的做到「下一首已加载」 */
+const PREF = Object.create(null);
+function prefetchHttp(t) {
+  const u = t && t.url;
+  if (!u || u.indexOf("blob:") === 0 || PREF[u]) return;
+  if (u.indexOf(location.origin + "/") !== 0) return;   // 跨域可能没有 CORS，别冒险
+  PREF[u] = true;
+  fetch(u, { cache: "force-cache" }).then((r) => (r && r.ok ? r.blob() : null)).then((b) => {
+    if (!b || b.size < 1024) return;
+    if (t.url !== u || APP.curId === t.id) return;      // 已经换歌/正在播，别动地址
+    t.blob = b;
+    t.url = URL.createObjectURL(b);
+    warmTrack(t);
+    renderNextUp();
+  }).catch(() => {});
+}
+
+/* ---------- 预取计划：单机最多备 2 首，多人只备 1 首 ---------- */
+const PREF_ONE_MAX = 15 * 1024 * 1024;   // 单首超过 15MB 不再多备，避免内存抖动
+const PREF_TOTAL_MAX = 60 * 1024 * 1024; // 提前备两首时的总大小上限
+
+/* 按真实播放顺序往后取 n 首（不含当前），随机/循环都算上 */
+function aheadTracks(n) {
+  const out = [], seen = new Set();
+  const add = (t) => {
+    if (!t || !t.id || t.id === APP.curId || seen.has(t.id)) return;
+    seen.add(t.id);
+    out.push(t);
+  };
+  add(peekNext());
+  if (out.length < n) {
+    for (const t of upcomingList()) { if (out.length >= n) break; add(t); }
+  }
+  return out.slice(0, n);
+}
+
+function soloAhead() {
+  const plan = aheadTracks(2);
+  if (plan.length < 2) return plan;
+  const a = Number(plan[0].size || 0) || 0;
+  const b = Number(plan[1].size || 0) || 0;
+  if (a > PREF_ONE_MAX || b > PREF_ONE_MAX) return plan.slice(0, 1);
+  if (a && b && a + b > PREF_TOTAL_MAX) return plan.slice(0, 1);
+  return plan;
+}
+
+/* 第二首放到空闲时段读，别和当前播放/界面抢主线程 */
+function idleRun(fn) {
+  const run = () => { try { fn(); } catch (e) {} };
+  if (typeof requestIdleCallback === "function") requestIdleCallback(run, { timeout: 2500 });
+  else setTimeout(run, 600);
+}
+
+function ensureBuffer() {
+  const list = activeTracks();
+  if (!list.length) return;
+  /* 单机模式没有房间和 MQ：本地读取不花网络，最多提前备两首 */
+  if (!APP.room) {
+    const plan = soloAhead();
+    warmNextTrack();
+    const second = plan[1];
+    if (second) {
+      /* 等下一首就绪后再备第二首：不并发读文件，避免 I/O 抢道 */
+      prepareTrack(plan[0]).then(() => {
+        if (APP.curId === second.id) return;
+        const nx = peekNext();
+        if (!nx || nx.id !== plan[0].id) return;   // 用户已经切歌，旧计划作废
+        idleRun(() => prepareTrack(second));
+      });
+    }
+    renderNextUp();
+    return;
+  }
+  if (!APP.mqs.length) return;
+  /* 还没人开始放歌时先不下载，等收到「当前放到哪首」再按需拉 */
+  if (!APP.curId && !APP.pendingTarget) return;
+  let idx = list.findIndex((t) => t.id === APP.curId);
+  /* 刚进房间、还在等当前歌传过来时，按「未来要播的那首」来缓冲 */
+  if (APP.pendingTarget) {
+    /* 对方长时间无响应已降级为单机：不再干等这首传过来 */
+    if (APP.peerDead) { renderNextUp(); return; }
+    const pid = localId(APP.pendingTarget.trk);
+    const pi = list.findIndex((t) => t.id === pid);
+    if (pi >= 0) { idx = pi; }
+    else if (!APP.curId && Date.now() - (APP.pendTs || 0) < 8000) {
+      /* 歌单还没把这首同步过来：先别乱猜去下第一首，等它进列表再拉 */
+      return;
+    }
+  }
+  if (idx < 0) idx = 0;
+  const need = [list[idx]];
+  /* 下一首按当前模式算（随机时是随机那首，单曲循环就是自己），一并提前拉下来 */
+  const nx = peekNext();
+  if (nx && nx.id !== need[0].id) need.push(nx);
+  need.forEach((t) => {
+    if (!t || t.url) return;
+    /* 自己列表里有同一个文件就接过来，然后统一走 prepareTrack */
+    if (adoptLocal(t) && t.url) { warmTrack(t); return; }
+    prepareTrack(t);
+  });
+  warmNextTrack();
+  renderNextUp();
+}
+
+/* 下一首的封面、歌词、音频缓冲都先备好，切过去直接出声 */
+function warmNextTrack() {
+  const nx = peekNext();
+  if (!nx || nx.id === APP.curId) return;
+  queueCover(nx, true);
+  autoLyric(nx, true);
+  prepareTrack(nx).then(() => renderNextUp());
+}
+
+/* 用户自己按了暂停/换了歌：取消「等下一首准备好就自动播」 */
+function cancelPendingNext() {
+  if (APP.pendWaitTimer) { clearInterval(APP.pendWaitTimer); APP.pendWaitTimer = null; }
+  APP.pendPlayId = "";
+}
+
+/* 下一首还没准备好时：排队等它，好了自动接着播，绝不直接停下假装「播完了」 */
+function waitPlayable(id) {
+  if (APP.pendWaitTimer) clearInterval(APP.pendWaitTimer);
+  const started = Date.now();
+  APP.pendWaitTimer = setIntervalNative(() => {
+    const t = findTrack(id);
+    if (!t || APP.pendPlayId !== id) {
+      clearInterval(APP.pendWaitTimer);
+      APP.pendWaitTimer = null;
+      return;
+    }
+    if (t.url) {
+      clearInterval(APP.pendWaitTimer);
+      APP.pendWaitTimer = null;
+      APP.pendPlayId = "";
+      selectTrack(id, true, true);   /* 自动接歌：别重排队列 */
+      return;
+    }
+    if (Date.now() - started > 60000) {
+      clearInterval(APP.pendWaitTimer);
+      APP.pendWaitTimer = null;
+      APP.pendPlayId = "";
+      hint("「" + (t.name || "下一首") + "」还是没准备好，检查一下文件是否还在手机里", 6000);
+    }
+  }, 300);
+}
+
+/* 统一的「准备好了就播」：单机引用歌、多人还没传完的歌都走这里 */
+function playWhenReady(t, why) {
+  if (!t) return false;
+  APP.wantPlaying = true;
+  if (t.url) {
+    selectTrack(t.id, true, true);
+    return true;
+  }
+  const id = t.id;
+  APP.pendPlayId = id;
+  /* 读文件 / 收文件一有结果就立刻接歌，不再靠 300ms 轮询：
+     锁屏或切到后台时 WebView 会把定时器压到几乎不跑，轮询会让下一首一直不开始 */
+  prepareTrack(t).then((ok) => {
+    if (APP.pendPlayId !== id || !t.url) return;   // 期间用户自己切歌了 / 还没读出来
+    APP.pendPlayId = "";
+    if (APP.pendWaitTimer) { clearInterval(APP.pendWaitTimer); APP.pendWaitTimer = null; }
+    selectTrack(id, true, true);
+  }).catch(() => {});
+  requestTrackFile(id, t.owner || "");
+  if (why) hint(why, 4000);
+  waitPlayable(id);
+  return false;
+}
+
+/* 下一首是谁（显示用，也用于提前缓冲）：顺序 / 随机 / 单曲循环都算上 */
+function peekNext() {
+  const list = activeTracks();
+  if (!list.length) return null;
+  if (APP.repeat === 2) return findTrack(APP.curId) || list[0] || null;
+  if (APP.shuffle) return shuffleNeighbor(1, list);
+  const i = list.findIndex((t) => t.id === APP.curId);
+  if (i < 0) return list[0] || null;
+  const n = list[i + 1];
+  if (n) return n;
+  return APP.repeat === 1 ? list[0] || null : null;
+}
+
+/* 一首歌现在到底算什么状态：只有真拿到可播地址（url）才算「已就绪」。
+   引用歌（本机文件、还没读进内存）是随时能读的正常状态，不是「准备中」——
+   以前这里一律显示「准备中」，歌单里几十首引用歌就永远停在准备中，看着像卡死。 */
+function trackStateText(t) {
+  if (!t) return "";
+  if (t.relayUrl) return "走服务器中转";
+  if (t.url) return "已就绪";
+  if (t.state === "recv") return "接收中 " + (t.pct || 0) + "%";
+  if (t.state === "waiting") return "等对方发送";
+  if (t.state === "sending") return "发送中 " + (t.pct || 0) + "%";
+  if (t.state === "relay") return "上传中转 " + (t.pct || 0) + "%";
+  if (t.missing) return "引用失效 · 需重选";
+  if (t.ref) return PREP[t.id] ? "读取中…" : "本机文件 · 播放时读取";
+  return "还没传到本机";
+}
+/* 真的在准备（内存里有 PREP 任务）才算忙碌；引用歌只是「还没读」，别当成卡住 */
+function trackStateBusy(t) {
+  if (!t) return false;
+  if (t.url) return false;
+  if (t.ref) return !!PREP[t.id] || !!t.missing;
+  return true;
+}
+
+function renderNextUp() {
+  const box = $("#nextUp"), nm = $("#nextUpName"), st = $("#nextUpState");
+  if (!box) return;
+  const cur = findTrack(APP.curId);
+  const nx = cur ? peekNext() : null;
+  if (!nx) { box.classList.add("hidden"); return; }
+  box.classList.remove("hidden");
+  nm.textContent = biPretty(nx.name);
+  let s;
+  if (APP.repeat === 2) s = "单曲循环";
+  else if (nx.url) {
+    if (WARM.el && WARM.url === nx.url && WARM.el.readyState >= 2) s = "已缓冲";
+    else s = "已就绪";
+  }
+  else s = trackStateText(nx);
+  st.textContent = s;
+  st.style.color = APP.repeat === 2 ? "var(--sub)"
+    : nx.url ? "var(--ok)"
+    : trackStateBusy(nx) ? "var(--warn)" : "var(--sub)";
+}
+
+/* ---------- 播放队列：手动上移 / 下移 / 移除后面的歌 ---------- */
+function upcomingList() {
+  const list = activeTracks();
+  if (!list.length) return [];
+  if (APP.shuffle) {
+    const perm = shuffleOrder(list);
+    const cur = list.find((t) => t.id === APP.curId);
+    const i = cur ? perm.indexOf(trackKey(cur)) : -1;
+    const out = [];
+    for (let n = 1; n <= perm.length; n++) {
+      const key = perm[(i + n + perm.length) % perm.length];
+      if (cur && key === trackKey(cur)) continue;
+      const t = list.find((x) => trackKey(x) === key);
+      if (t) out.push(t);
+    }
+    return out;
+  }
+  const i = list.findIndex((t) => t.id === APP.curId);
+  return list.slice(i >= 0 ? i + 1 : 0);
+}
+function soloQueueIds() {
+  if (!APP.playQ || !APP.playQ.length) {
+    if (!APP.playQOn) APP.playQ = activeTracks().map((t) => t.id);
+  }
+  return APP.playQ || [];
+}
+/* ===== 队列虚拟滚动（v1.30.0） =====
+   以前队列超过 1200 首会退回分批，底部冒出「加载更多（还有 N 首）」，点一次只加 60 首，
+   想看最后一首得连点十几次。现在和歌单列表一样按可视窗口渲染：
+   所有歌都算进总高度（上下用占位层撑开），只有看得见的那些才真正建 DOM。
+   行高不写死：拿实际渲染出来的第一行量，抽屉和播放页两处各记一份。 */
+const QVIRT_MIN = 300;
+const QVIRT = { on: false, h: {} };
+/* 抽屉是外层 .sheetBody 滚；播放页歌单页签是自己滚（#ptabSongs .playlist 设了 overflow） */
+function qScrollBox(el) {
+  if (!el) return null;
+  const sheet = el.closest ? el.closest(".sheet") : null;
+  if (sheet) return { box: sheet.querySelector(".sheetBody"), self: false };
+  try {
+    if (/(auto|scroll)/.test(getComputedStyle(el).overflowY)) return { box: el, self: true };
+  } catch (e) {}
+  return null;
+}
+function qRowH(el) {
+  if (!el) return 0;
+  if (QVIRT.h[el.id]) return QVIRT.h[el.id];
+  const row = el.querySelector(".plItem");
+  if (!row) return 0;
+  const cs = getComputedStyle(el);
+  const gap = parseFloat(cs.rowGap || cs.gap || "0") || 0;
+  const h = row.getBoundingClientRect().height + gap;
+  if (h > 30) QVIRT.h[el.id] = h;
+  return QVIRT.h[el.id] || 0;
+}
+/* 随机播放时列表顶上多一条说明，算偏移要把它扣掉 */
+function qNoteH() { return APP.shuffle ? 34 : 0; }
+function qSlice(list, el) {
+  const total = list.length;
+  const sc = qScrollBox(el);
+  if (!el || !sc || total <= QVIRT_MIN) return { shown: list, virt: null };
+  const rh = qRowH(el) || 68;
+  const box = sc.box;
+  /* 列表顶部相对「滚动内容顶部」已经滚出去多远 */
+  const base = sc.self ? 0
+    : (el.getBoundingClientRect().top - box.getBoundingClientRect().top + box.scrollTop);
+  const rel = Math.max(0, box.scrollTop - base - qNoteH());
+  const vh = box.clientHeight || 640;
+  const over = 10;
+  let start = Math.max(0, Math.floor(rel / rh) - over);
+  let end = Math.min(total, Math.ceil((rel + vh) / rh) + over);
+  if (end - start < 30) end = Math.min(total, start + 30);
+  return { shown: list.slice(start, end), virt: { start: start, end: end, total: total, rh: rh } };
+}
+function qGapHtml(h) {
+  return h > 0 ? '<div class="virtGap" style="height:' + Math.round(h) + 'px"></div>' : "";
+}
+/* 队列只画「当前真在看」的那一份。
+   以前抽屉和播放页歌单页签各写一遍同样的 HTML——实测每份 5~6ms，没看播放页时那份纯属白算；
+   而且两份都带 data-qact，是「一次点击触发两次」那类 bug 的温床。 */
+function qTargets() {
+  const out = [];
+  const qOpen = sheetOn("queue");
+  if (qOpen && UI.queueList) out.push(UI.queueList);
+  const ptab = $("#ptabQueueList");
+  if (!qOpen && ptab && APP.ptab === "songs" &&
+      !$("#ptabSongs").classList.contains("hidden") &&
+      UI.cardPlayer && !UI.cardPlayer.classList.contains("hidden") &&
+      ptab.getClientRects().length) out.push(ptab);
+  return out;
+}
+function qRowHtml(t, idx) {
+  const meta = [];
+  if (t.dur) meta.push(fmtTime(t.dur));
+  if (t.tag) meta.push("标签 " + t.tag);
+  /* 状态单独放一个 span：读到文件/开始接收时只改这一小段文字，不重绘整张列表 */
+  const stateTxt = trackStateText(t);
+  /* 随机时序号 = 第几个播；不给排序按钮，免得拖了也没用 */
+  const sortBtns = APP.shuffle ? ""
+    : '<button class="miniBtn" data-qact="up" title="上移">↑</button>' +
+      '<button class="miniBtn" data-qact="down" title="下移">↓</button>';
+  return '<div class="plItem" data-id="' + t.id + '">' +
+    '<div class="plIdx"' + (APP.shuffle ? ' title="随机后的第几首"' : ' title="按住上下拖动排序"') + '>' + idx + "</div>" + coverSlot(t) +
+    '<div class="plMain"><div class="plName">' + esc(t.name) + "</div>" + noteHtml(t) +
+    '<div class="plMeta">' + (meta.length ? esc(meta.join(" · ")) + " · " : "") +
+      '<span class="qState" data-qst="' + t.id + '">' + esc(stateTxt) + "</span></div></div>" +
+    sortBtns +
+    '<button class="miniBtn del" data-qact="rm" title="从队列移除">✕</button></div>';
+}
+/* 第一次画的时候还没有行可以量，用的是默认行高；画完立刻量一次真值，
+   差得多就把上下占位改过来，免得滚到后面窗口算偏、出现大片空白 */
+function qFixRowH(el, virt) {
+  const row = el.querySelector(".plItem");
+  if (!row) return;
+  const cs = getComputedStyle(el);
+  const gap = parseFloat(cs.rowGap || cs.gap || "0") || 0;
+  const real = row.getBoundingClientRect().height + gap;
+  if (!(real > 30) || Math.abs(real - virt.rh) < 1.5) return;
+  QVIRT.h[el.id] = real;
+  const gaps = el.querySelectorAll(".virtGap");
+  if (gaps.length === 2) {
+    gaps[0].style.height = Math.round(virt.start * real) + "px";
+    gaps[1].style.height = Math.round((virt.total - virt.end) * real) + "px";
+  } else if (gaps.length === 1) {
+    gaps[0].style.height = Math.round((virt.start ? virt.start : virt.total - virt.end) * real) + "px";
+  }
+}
+function renderQueue() {
+  /* 滚动重算时不重算数据源：activeTracks 是 O(n²)（每首都 findTrack 一遍），
+     两千首的队列滚一下就是几百万次比较，手机上会明显掉帧 */
+  const q = String(APP.qQuery || "").trim().toLowerCase();
+  const pq = APP.playQ || [];
+  const key = [APP.curId, pq.length, pq[0] || "", pq[pq.length - 1] || "",
+    APP.shuffle ? 1 : 0, q, APP.mode, APP.playQOn ? 1 : 0].join("|");
+  let all;
+  if (APP._qKey === key && APP._qAll) {
+    all = APP._qAll;
+  } else {
+    all = upcomingList();
+    APP._qKey = key;
+    APP._qAll = all;
+  }
+  const list = q
+    ? all.filter((t) => (String(t.name || "") + " " + String(t.artist || "")).toLowerCase().indexOf(q) >= 0)
+    : all;
+  const countTxt = all.length
+    ? (q ? list.length + " / " + all.length + " 首待播" : all.length + " 首待播")
+    : (q ? "没有匹配的待播歌" : "后面没有歌了");
+  if (UI.queueCount) UI.queueCount.textContent = countTxt;
+  const pCount = $("#ptabQueueCount");
+  if (pCount) pCount.textContent = countTxt;
+  const cur = findTrack(APP.curId);
+  const nowHtml = cur
+    ? '<span class="qNowTag">正在播放</span><span class="qNowName">' + esc(cur.name) + "</span>" +
+      '<span class="qNowMeta">' + (cur.dur ? fmtTime(cur.dur) : (audio.paused ? "已暂停" : "播放中")) + "</span>"
+    : '<span class="qNowTag">未开始</span><span class="qNowName">点歌单里任意一首开始</span>';
+  if (UI.queueNow) UI.queueNow.innerHTML = nowHtml;
+  const pNow = $("#ptabQueueNow");
+  if (pNow) pNow.innerHTML = nowHtml;
+  /* 随机播放也照常列歌，只是顺序换成抽好的那套，并且不让手动上移/下移
+     （以前这里整块换成「没法手动调」，结果切随机时列表没重绘，看到的还是原顺序） */
+  const shNote = APP.shuffle
+    ? '<div class="qNote"><span><b>随机播放中</b>，下面就是打乱后的顺序</span>' +
+      '<button class="chip" data-qact="unshuffle" style="height:22px;font-size:11px;padding:0 8px">切回顺序</button></div>'
+    : "";
+  const targets = qTargets();
+  /* 两份都没人看（比如人在首页）：先不画，等打开抽屉 / 切到歌单页签时再画 */
+  if (!targets.length) { APP.qStale = true; QVIRT.on = false; return; }
+  APP.qStale = false;
+  QVIRT.on = false;
+  if (!list.length) {
+    const empty = shNote + '<div class="plEmpty">' +
+      (q ? "没有匹配「" + esc(q) + "」的待播歌曲" : "后面没有歌了") + "</div>";
+    targets.forEach((el) => { el.innerHTML = empty; });
+    return;
+  }
+  targets.forEach((el) => {
+    const pg = qSlice(list, el);
+    if (pg.virt) QVIRT.on = true;
+    const vst = pg.virt ? pg.virt.start : 0;
+    const html = shNote +
+      (pg.virt ? qGapHtml(pg.virt.start * pg.virt.rh) : "") +
+      pg.shown.map((t, n) => qRowHtml(t, vst + n + 1)).join("") +
+      (pg.virt ? qGapHtml((pg.virt.total - pg.virt.end) * pg.virt.rh) : "");
+    el.innerHTML = html;
+    scheduleCovers(pg.shown);
+    if (pg.virt) qFixRowH(el, pg.virt);
+  });
+}
+/* 拖动排序要把整条队列的 id 重新收集，虚拟滚动下只画了窗口内那些行——
+   拖之前先把这一份全量铺开，收齐顺序后再回到窗口渲染 */
+function renderQueueFull() {
+  const all = upcomingList();
+  const targets = qTargets();
+  APP._qKey = "";
+  targets.forEach((el) => {
+    el.innerHTML = all.map((t, n) => qRowHtml(t, n + 1)).join("");
+    scheduleCovers(all);
+  });
+  return all.length;
+}
+
+/* 队列滚动：只重算可视窗口（80ms 节流 + rAF 合并），数据源走 renderQueue 的缓存 */
+(() => {
+  const sheetBody = UI.sheetQueue ? UI.sheetQueue.querySelector(".sheetBody") : null;
+  const ptab = $("#ptabQueueList");
+  let lock = 0, raf = 0;
+  const kick = () => {
+    if (!QVIRT.on) return;
+    if (Date.now() - lock < 80 || raf) return;
+    lock = Date.now();
+    raf = requestAnimationFrame(() => { raf = 0; renderQueue(); });
+  };
+  if (sheetBody) sheetBody.addEventListener("scroll", kick, { passive: true });
+  if (ptab) ptab.addEventListener("scroll", kick, { passive: true });
+})();
+function openQueue() {
+  /* 抽屉的 class 是在 openSheet 的 rAF 里加的：这里先开，
+     渲染由 openSheet 那边在加完 class 后补一次，否则会被当成「没人看」跳过 */
+  openSheet("queue");
+}
+/* 歌单每行的状态会自己变（读到文件、开始接收、引用失效）：只改文字，不动列表结构和滚动位置 */
+function paintQueueStates() {
+  document.querySelectorAll(".qState[data-qst]").forEach((el) => {
+    const t = findTrack(el.dataset.qst);
+    if (!t) return;
+    const txt = trackStateText(t);
+    if (el.textContent !== txt) el.textContent = txt;
+  });
+}
+/* 播放页「播放 / 歌词 / 歌单」三页签：一页一屏，不再整页上下滑 */
+const PTAB_IDS = { play: "ptabPlay", lyric: "ptabLyric", songs: "ptabSongs" };
+function setPlayerTab(name) {
+  if (!PTAB_IDS[name]) name = "play";
+  APP.ptab = name;
+  document.querySelectorAll("#playerTabs .ptab").forEach((b) => b.classList.toggle("on", b.dataset.ptab === name));
+  Object.keys(PTAB_IDS).forEach((k) => {
+    const el = $("#" + PTAB_IDS[k]);
+    if (el) el.classList.toggle("hidden", k !== name);
+  });
+  if (name === "lyric") setTimeout(() => { try { updateLyric(true); } catch (e) {} }, 30);
+  if (name === "songs") { try { renderQueue(); } catch (e) {} }
+  try { renderBotBar(); } catch (e) {}
+  try { renderMini(); } catch (e) {}
+}
+document.querySelectorAll("#playerTabs .ptab").forEach((b) => {
+  b.onclick = () => { haptic("action"); setPlayerTab(b.dataset.ptab); };
+});
+if ($("#miniLyr")) $("#miniLyr").onclick = () => { haptic("action"); setPlayerTab("lyric"); };
+if ($("#ptabOpenList")) $("#ptabOpenList").onclick = () => openSheet("list");
+/* 连接页里明确的「退出这个房间」：不再只靠左上角那个小小的「‹ 首页」 */
+if ($("#btnCancelJoin")) $("#btnCancelJoin").onclick = () => {
+  try { haptic("action"); } catch (e) {}
+  dropRoom();
+  goHome();
+  toast("已退出房间", 1800);
+};
+if ($("#ptabQueueClear")) $("#ptabQueueClear").onclick = () => { if (armClearButton($("#ptabQueueClear"))) queueClear(true); };
+
+/* ===================== 歌单分享图片卡片 ===================== */
+function shareCardList() {
+  const list = APP.mode === "duet" ? (APP.tracks || []) : activeTracks();
+  return (list || []).filter(Boolean).slice(0, 8);
+}
+function shareEllipsis(ctx, text, maxW) {
+  let s = String(text == null ? "" : text);
+  if (ctx.measureText(s).width <= maxW) return s;
+  while (s.length > 1 && ctx.measureText(s + "…").width > maxW) s = s.slice(0, -1);
+  return s + "…";
+}
+function shareRoundRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function shareLoadCover(url) {
+  return new Promise((res) => {
+    if (!url) return res(null);
+    const img = new Image();
+    let done = false;
+    const fin = (v) => { if (!done) { done = true; res(v); } };
+    if (/^https?:/i.test(url)) img.crossOrigin = "anonymous";
+    img.onload = () => fin(img);
+    img.onerror = () => fin(null);
+    try { img.src = url; } catch (e) { fin(null); }
+    setTimeout(() => fin(null), 1500);
+  });
+}
+async function buildShareCard() {
+  const W = 1080, H = 1440, PAD = 80;
+  const duet = APP.mode === "duet";
+  const list = shareCardList();
+  const cv = document.createElement("canvas");
+  cv.width = W; cv.height = H;
+  const ctx = cv.getContext("2d");
+  let a1 = "#5b8cff", a2 = "#8a6bff";
+  try { const a = lookAccent(); if (a) { a1 = a.c; a2 = a.c2; } } catch (e) {}
+
+  const bg = ctx.createLinearGradient(0, 0, W, H);
+  bg.addColorStop(0, "#14161f");
+  bg.addColorStop(.55, "#1b1e2b");
+  bg.addColorStop(1, "#101119");
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, W, H);
+  const glow = ctx.createRadialGradient(W * .2, 0, 0, W * .2, 0, W * .95);
+  glow.addColorStop(0, a1 + "59");
+  glow.addColorStop(1, "rgba(0,0,0,0)");
+  ctx.fillStyle = glow;
+  ctx.fillRect(0, 0, W, H);
+
+  shareRoundRect(ctx, 48, 64, W - 96, H - 128, 44);
+  ctx.fillStyle = "rgba(255,255,255,.055)";
+  ctx.fill();
+  ctx.strokeStyle = "rgba(255,255,255,.1)";
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  /* 顶部：标签 + 标题 + 元信息，右侧封面 */
+  const coverSize = 230, coverX = W - PAD - coverSize, coverY = 120;
+  shareRoundRect(ctx, PAD, 128, 168, 48, 24);
+  const pill = ctx.createLinearGradient(PAD, 0, PAD + 168, 0);
+  pill.addColorStop(0, a1);
+  pill.addColorStop(1, a2);
+  ctx.fillStyle = pill;
+  ctx.fill();
+  ctx.fillStyle = "#fff";
+  ctx.font = "600 24px -apple-system,PingFang SC,Microsoft YaHei,sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText(duet ? "一起听" : "我的歌单", PAD + 84, 160);
+  ctx.textAlign = "left";
+
+  ctx.fillStyle = "#f2f3fa";
+  ctx.font = "700 62px -apple-system,PingFang SC,Microsoft YaHei,sans-serif";
+  ctx.fillText(shareEllipsis(ctx, duet ? "一起听 · 歌单" : "我的歌单", W - PAD * 2 - coverSize - 28), PAD, 268);
+
+  ctx.fillStyle = "#a7adc4";
+  ctx.font = "400 28px -apple-system,PingFang SC,Microsoft YaHei,sans-serif";
+  const meta = [];
+  if (duet && APP.room) meta.push("房间 " + APP.room);
+  meta.push(memberCount() + " 人");
+  meta.push(list.length ? "共 " + (APP.mode === "duet" ? APP.tracks.length : list.length) + " 首" : "空歌单");
+  ctx.fillText(meta.join(" · "), PAD, 322);
+  const d = new Date();
+  ctx.fillStyle = "#7f869e";
+  ctx.font = "400 24px -apple-system,PingFang SC,Microsoft YaHei,sans-serif";
+  ctx.fillText("生成于 " + d.getFullYear() + "." + String(d.getMonth() + 1).padStart(2, "0") + "." +
+    String(d.getDate()).padStart(2, "0"), PAD, 370);
+
+  /* 首曲封面（拿不到就跳过，不影响导出） */
+  const img = await shareLoadCover(list[0] && list[0].coverUrl);
+  if (img) {
+    const s = Math.max(coverSize / img.width, coverSize / img.height);
+    const dw = img.width * s, dh = img.height * s;
+    ctx.save();
+    shareRoundRect(ctx, coverX, coverY, coverSize, coverSize, 28);
+    ctx.clip();
+    ctx.drawImage(img, coverX + (coverSize - dw) / 2, coverY + (coverSize - dh) / 2, dw, dh);
+    ctx.restore();
+    ctx.strokeStyle = "rgba(255,255,255,.14)";
+    ctx.lineWidth = 2;
+    shareRoundRect(ctx, coverX, coverY, coverSize, coverSize, 28);
+    ctx.stroke();
+  }
+
+  /* 分隔线 + 列表标题 */
+  ctx.strokeStyle = "rgba(255,255,255,.1)";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(PAD, 438);
+  ctx.lineTo(W - PAD, 438);
+  ctx.stroke();
+  ctx.fillStyle = "#a7adc4";
+  ctx.font = "600 26px -apple-system,PingFang SC,Microsoft YaHei,sans-serif";
+  ctx.fillText("歌单内容", PAD, 500);
+
+  const rows = list.length ? list : [];
+  const rowTop = 548, rowH = 86;
+  if (!rows.length) {
+    ctx.fillStyle = "#7f869e";
+    ctx.font = "400 30px -apple-system,PingFang SC,Microsoft YaHei,sans-serif";
+    ctx.fillText("还没有添加歌曲", PAD, rowTop + 40);
+  }
+  rows.forEach((t, i) => {
+    const y = rowTop + i * rowH;
+    ctx.fillStyle = a1;
+    ctx.font = "700 30px -apple-system,PingFang SC,Microsoft YaHei,sans-serif";
+    ctx.textAlign = "right";
+    ctx.fillText(String(i + 1).padStart(2, "0"), PAD + 52, y + 40);
+    ctx.textAlign = "left";
+    ctx.fillStyle = "#e9eaf2";
+    ctx.font = "500 34px -apple-system,PingFang SC,Microsoft YaHei,sans-serif";
+    ctx.fillText(shareEllipsis(ctx, t.name || "未命名", 640), PAD + 84, y + 40);
+    if (t.dur) {
+      ctx.fillStyle = "#8b92a8";
+      ctx.font = "400 26px -apple-system,PingFang SC,Microsoft YaHei,sans-serif";
+      ctx.textAlign = "right";
+      ctx.fillText(fmtTime(t.dur), W - PAD, y + 40);
+      ctx.textAlign = "left";
+    }
+    if (i < rows.length - 1) {
+      ctx.strokeStyle = "rgba(255,255,255,.06)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      ctx.moveTo(PAD + 84, y + 64);
+      ctx.lineTo(W - PAD, y + 64);
+      ctx.stroke();
+    }
+  });
+
+  /* 底部品牌 */
+  ctx.strokeStyle = "rgba(255,255,255,.08)";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(PAD, H - 190);
+  ctx.lineTo(W - PAD, H - 190);
+  ctx.stroke();
+  ctx.fillStyle = "#e9eaf2";
+  ctx.font = "600 30px -apple-system,PingFang SC,Microsoft YaHei,sans-serif";
+  ctx.fillText("一起听", PAD, H - 120);
+  ctx.fillStyle = "#7f869e";
+  ctx.font = "400 24px -apple-system,PingFang SC,Microsoft YaHei,sans-serif";
+  ctx.textAlign = "right";
+  ctx.fillText("双人同步播放器 · 边听边聊", W - PAD, H - 120);
+  ctx.textAlign = "left";
+  return cv.toDataURL("image/png");
+}
+
+/* ---------- 歌词海报：封面 + 歌名 + 当前几句歌词 ---------- */
+function posterLyricLines(t, maxN) {
+  const n = maxN || 5;
+  const out = { lines: [], cur: -1 };
+  if (!t) return out;
+  if (Array.isArray(t.lrc) && t.lrc.length) {
+    const now = audio.currentTime - (APP.lrcOff || 0);
+    let idx = 0;
+    for (let i = 0; i < t.lrc.length; i++) { if (t.lrc[i].t <= now + 0.05) idx = i; }
+    const start = Math.max(0, Math.min(idx - 1, t.lrc.length - n));
+    const curText = String((t.lrc[idx] && t.lrc[idx].text) || "").trim();
+    const arr = [];
+    for (let i = start; i < Math.min(t.lrc.length, start + n); i++) {
+      const s = String(t.lrc[i].text || "").trim();
+      if (s) arr.push(s);
+    }
+    out.lines = arr.slice(0, n);
+    out.cur = curText ? out.lines.indexOf(curText) : -1;
+    return out;
+  }
+  if (t.lrcText) {
+    out.lines = String(t.lrcText).split(/\r?\n/).map((s) => s.trim()).filter(Boolean).slice(0, n);
+  }
+  return out;
+}
+/* 三种模板：0 经典（模糊封面）｜1 胶片（整幅照片 + 齿孔）｜2 极简（大字歌词） */
+function posterTplSafe() {
+  const n = Number(APP.posterTpl) || 0;
+  return n === 1 || n === 2 ? n : 0;
+}
+function posterTplLabel(n) {
+  return n === 1 ? "胶片" : n === 2 ? "极简" : "经典";
+}
+async function buildLyricPoster() {
+  const tpl = posterTplSafe();
+  if (tpl === 1) return posterFilm();
+  if (tpl === 2) return posterMinimal();
+  return posterClassic();
+}
+async function posterClassic() {
+  const t = findTrack(APP.curId);
+  if (!t) return "";
+  const W = 1080, H = 1440, PAD = 80;
+  const cv = document.createElement("canvas");
+  cv.width = W; cv.height = H;
+  const ctx = cv.getContext("2d");
+  let a1 = "#5b8cff", a2 = "#8a6bff";
+  try { const a = lookAccent(); if (a) { a1 = a.c; a2 = a.c2; } } catch (e) {}
+
+  const bg = ctx.createLinearGradient(0, 0, W, H);
+  bg.addColorStop(0, "#14161f");
+  bg.addColorStop(.55, "#1b1e2b");
+  bg.addColorStop(1, "#101119");
+  ctx.fillStyle = bg;
+  ctx.fillRect(0, 0, W, H);
+
+  /* 封面放大模糊做整张背景 */
+  const cover = await shareLoadCover(t.coverUrl);
+  if (cover) {
+    ctx.save();
+    try { ctx.filter = "blur(46px) brightness(.52)"; } catch (e) {}
+    const s = Math.max(W / cover.width, H / cover.height);
+    const dw = cover.width * s, dh = cover.height * s;
+    ctx.drawImage(cover, (W - dw) / 2, (H - dh) / 2, dw, dh);
+    ctx.restore();
+  }
+  const shade = ctx.createLinearGradient(0, 0, 0, H);
+  shade.addColorStop(0, "rgba(10,11,17,.55)");
+  shade.addColorStop(.45, "rgba(10,11,17,.35)");
+  shade.addColorStop(1, "rgba(8,9,14,.88)");
+  ctx.fillStyle = shade;
+  ctx.fillRect(0, 0, W, H);
+
+  /* 顶部小标签 */
+  shareRoundRect(ctx, PAD, 112, 168, 48, 24);
+  const pill = ctx.createLinearGradient(PAD, 0, PAD + 168, 0);
+  pill.addColorStop(0, a1);
+  pill.addColorStop(1, a2);
+  ctx.fillStyle = pill;
+  ctx.fill();
+  ctx.fillStyle = "#fff";
+  ctx.font = "600 24px -apple-system,PingFang SC,Microsoft YaHei,sans-serif";
+  ctx.textAlign = "center";
+  ctx.fillText("歌词海报", PAD + 84, 144);
+  ctx.textAlign = "left";
+
+  /* 封面小图 */
+  if (cover) {
+    const cs = 160, cx = W - PAD - cs, cy = 96;
+    const s2 = Math.max(cs / cover.width, cs / cover.height);
+    ctx.save();
+    shareRoundRect(ctx, cx, cy, cs, cs, 24);
+    ctx.clip();
+    ctx.drawImage(cover, cx + (cs - cover.width * s2) / 2, cy + (cs - cover.height * s2) / 2,
+      cover.width * s2, cover.height * s2);
+    ctx.restore();
+    ctx.strokeStyle = "rgba(255,255,255,.35)";
+    ctx.lineWidth = 2;
+    shareRoundRect(ctx, cx, cy, cs, cs, 24);
+    ctx.stroke();
+  }
+
+  /* 歌名 / 歌手 */
+  ctx.fillStyle = "#f7f8fd";
+  ctx.font = "700 64px -apple-system,PingFang SC,Microsoft YaHei,sans-serif";
+  ctx.fillText(shareEllipsis(ctx, t.name || "未命名", W - PAD * 2 - 190), PAD, 300);
+  ctx.fillStyle = "rgba(255,255,255,.68)";
+  ctx.font = "400 30px -apple-system,PingFang SC,Microsoft YaHei,sans-serif";
+  ctx.fillText(shareEllipsis(ctx, t.coverArtist || t.artist || (APP.mode === "duet" ? "一起听" : "单机听歌"), W - PAD * 2 - 190), PAD, 352);
+
+  /* 歌词区 */
+  const lyr = posterLyricLines(t, 6);
+  const top = 520, lineH = 92;
+  ctx.textAlign = "center";
+  if (!lyr.lines.length) {
+    ctx.fillStyle = "rgba(255,255,255,.5)";
+    ctx.font = "400 36px -apple-system,PingFang SC,Microsoft YaHei,sans-serif";
+    ctx.fillText("这首歌还没有歌词", W / 2, top + 40);
+    ctx.font = "400 26px -apple-system,PingFang SC,Microsoft YaHei,sans-serif";
+    ctx.fillStyle = "rgba(255,255,255,.32)";
+    ctx.fillText("在「歌词」页点「找歌词」或「加歌词」", W / 2, top + 96);
+  } else {
+    lyr.lines.forEach((line, i) => {
+      const on = i === lyr.cur;
+      ctx.fillStyle = on ? "#ffffff" : "rgba(255,255,255,.42)";
+      ctx.font = (on ? "700 " : "400 ") + (on ? 48 : 40) + "px -apple-system,PingFang SC,Microsoft YaHei,sans-serif";
+      ctx.fillText(shareEllipsis(ctx, line, W - PAD * 2), W / 2, top + i * lineH);
+      if (on) {
+        const w = Math.min(ctx.measureText(line).width, W - PAD * 2);
+        const grad = ctx.createLinearGradient(W / 2 - w / 2, 0, W / 2 + w / 2, 0);
+        grad.addColorStop(0, a1);
+        grad.addColorStop(1, a2);
+        ctx.fillStyle = grad;
+        ctx.fillRect(W / 2 - 36, top + i * lineH + 22, 72, 4);
+      }
+    });
+  }
+  ctx.textAlign = "left";
+
+  /* 底部品牌 */
+  ctx.strokeStyle = "rgba(255,255,255,.14)";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(PAD, H - 190);
+  ctx.lineTo(W - PAD, H - 190);
+  ctx.stroke();
+  ctx.fillStyle = "#f2f3fa";
+  ctx.font = "600 32px -apple-system,PingFang SC,Microsoft YaHei,sans-serif";
+  ctx.fillText("一起听", PAD, H - 116);
+  const d = new Date();
+  ctx.fillStyle = "rgba(255,255,255,.5)";
+  ctx.font = "400 24px -apple-system,PingFang SC,Microsoft YaHei,sans-serif";
+  ctx.textAlign = "right";
+  ctx.fillText(d.getFullYear() + "." + String(d.getMonth() + 1).padStart(2, "0") + "." +
+    String(d.getDate()).padStart(2, "0") + " · 双人同步播放器", W - PAD, H - 116);
+  ctx.textAlign = "left";
+  return cv.toDataURL("image/png");
+}
+/* 模板 1：胶片 —— 整幅封面 + 上下齿孔 + 底部歌词 */
+async function posterFilm() {
+  const t = findTrack(APP.curId);
+  if (!t) return "";
+  const W = 1080, H = 1440, PAD = 76;
+  const cv = document.createElement("canvas");
+  cv.width = W; cv.height = H;
+  const ctx = cv.getContext("2d");
+  let a1 = "#5b8cff", a2 = "#8a6bff";
+  try { const a = lookAccent(); if (a) { a1 = a.c; a2 = a.c2; } } catch (e) {}
+
+  ctx.fillStyle = "#07080c";
+  ctx.fillRect(0, 0, W, H);
+
+  /* 顶部：胶片规格 + 日期 */
+  ctx.textAlign = "left";
+  ctx.fillStyle = "rgba(255,255,255,.55)";
+  ctx.font = "600 24px -apple-system,PingFang SC,Microsoft YaHei,sans-serif";
+  ctx.fillText("FILM · 35mm", PAD, 92);
+  const d = new Date();
+  const dstr = d.getFullYear() + "." + String(d.getMonth() + 1).padStart(2, "0") + "." +
+    String(d.getDate()).padStart(2, "0");
+  ctx.textAlign = "right";
+  ctx.fillText(dstr, W - PAD, 92);
+
+  /* 照片区 */
+  const mx = 58, my = 146, pw = W - mx * 2, ph = 790;
+  const cover = await shareLoadCover(t.coverUrl);
+  ctx.save();
+  shareRoundRect(ctx, mx, my, pw, ph, 10);
+  ctx.clip();
+  if (cover) {
+    const s = Math.max(pw / cover.width, ph / cover.height);
+    ctx.drawImage(cover, mx + (pw - cover.width * s) / 2, my + (ph - cover.height * s) / 2,
+      cover.width * s, cover.height * s);
+  } else {
+    const g = ctx.createLinearGradient(mx, my, mx + pw, my + ph);
+    g.addColorStop(0, a1);
+    g.addColorStop(1, a2);
+    ctx.fillStyle = g;
+    ctx.fillRect(mx, my, pw, ph);
+  }
+  ctx.restore();
+
+  /* 齿孔：上下各一排，用背景色打出来 */
+  const hole = 26, gap = 46;
+  ctx.fillStyle = "#07080c";
+  for (let x = mx + 6; x < mx + pw - hole; x += gap) {
+    shareRoundRect(ctx, x, my - 36, hole, 20, 5); ctx.fill();
+    shareRoundRect(ctx, x, my + ph + 16, hole, 20, 5); ctx.fill();
+  }
+
+  /* 底部歌词 */
+  const lyr = posterLyricLines(t, 4);
+  const top = my + ph + 118, lineH = 74;
+  ctx.textAlign = "center";
+  if (!lyr.lines.length) {
+    ctx.fillStyle = "rgba(255,255,255,.42)";
+    ctx.font = "400 34px -apple-system,PingFang SC,Microsoft YaHei,sans-serif";
+    ctx.fillText("这首歌还没有歌词", W / 2, top);
+  } else {
+    lyr.lines.forEach((line, i) => {
+      const on = i === lyr.cur;
+      ctx.fillStyle = on ? "#ffffff" : "rgba(255,255,255,.38)";
+      ctx.font = (on ? "600 " : "400 ") + (on ? 44 : 36) + "px -apple-system,PingFang SC,Microsoft YaHei,sans-serif";
+      ctx.fillText(shareEllipsis(ctx, line, W - PAD * 2 - 20), W / 2, top + i * lineH);
+    });
+  }
+  ctx.textAlign = "left";
+
+  /* 底部：歌名 + 品牌 */
+  const fy = H - 86;
+  ctx.strokeStyle = "rgba(255,255,255,.14)";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(PAD, fy - 62);
+  ctx.lineTo(W - PAD, fy - 62);
+  ctx.stroke();
+  ctx.fillStyle = "#f2f3fa";
+  ctx.font = "600 32px -apple-system,PingFang SC,Microsoft YaHei,sans-serif";
+  ctx.fillText(shareEllipsis(ctx, t.name || "未命名", W - PAD * 2 - 200), PAD, fy);
+  ctx.textAlign = "right";
+  ctx.fillStyle = "rgba(255,255,255,.45)";
+  ctx.font = "400 24px -apple-system,PingFang SC,Microsoft YaHei,sans-serif";
+  ctx.fillText("一起听 · 胶片", W - PAD, fy);
+  ctx.textAlign = "left";
+  return cv.toDataURL("image/png");
+}
+
+/* 模板 2：极简 —— 大字歌词居中，底部一首歌的落款 */
+async function posterMinimal() {
+  const t = findTrack(APP.curId);
+  if (!t) return "";
+  const W = 1080, H = 1440, PAD = 96;
+  const cv = document.createElement("canvas");
+  cv.width = W; cv.height = H;
+  const ctx = cv.getContext("2d");
+  let a1 = "#5b8cff", a2 = "#8a6bff";
+  try { const a = lookAccent(); if (a) { a1 = a.c; a2 = a.c2; } } catch (e) {}
+
+  ctx.fillStyle = "#0c0e14";
+  ctx.fillRect(0, 0, W, H);
+  /* 两团柔光，颜色跟着强调色走 */
+  const glow = (x, y, r, c) => {
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+    g.addColorStop(0, c);
+    g.addColorStop(1, "rgba(0,0,0,0)");
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, W, H);
+  };
+  ctx.save();
+  try { ctx.globalAlpha = 0.32; } catch (e) {}
+  glow(W * 0.18, H * 0.16, 620, a1);
+  glow(W * 0.88, H * 0.86, 680, a2);
+  ctx.restore();
+
+  /* 引号 */
+  ctx.fillStyle = "rgba(255,255,255,.14)";
+  ctx.font = "700 200px Georgia,serif";
+  ctx.fillText("“", PAD - 6, 330);
+
+  /* 歌词 */
+  const lyr = posterLyricLines(t, 5);
+  const top = 560, lineH = 118;
+  ctx.textAlign = "center";
+  if (!lyr.lines.length) {
+    ctx.fillStyle = "rgba(255,255,255,.45)";
+    ctx.font = "400 40px -apple-system,PingFang SC,Microsoft YaHei,sans-serif";
+    ctx.fillText("这首歌还没有歌词", W / 2, top);
+    ctx.font = "400 28px -apple-system,PingFang SC,Microsoft YaHei,sans-serif";
+    ctx.fillStyle = "rgba(255,255,255,.28)";
+    ctx.fillText("在「歌词」页点「找歌词」或「加歌词」", W / 2, top + 70);
+  } else {
+    lyr.lines.forEach((line, i) => {
+      const on = i === lyr.cur;
+      ctx.fillStyle = on ? "#ffffff" : "rgba(255,255,255,.36)";
+      ctx.font = (on ? "700 " : "400 ") + (on ? 60 : 48) + "px -apple-system,PingFang SC,Microsoft YaHei,sans-serif";
+      ctx.fillText(shareEllipsis(ctx, line, W - PAD * 2), W / 2, top + i * lineH);
+    });
+  }
+
+  /* 落款：一条强调色短线 + 歌名 / 歌手 */
+  const by = H - 190;
+  const bar = ctx.createLinearGradient(W / 2 - 60, 0, W / 2 + 60, 0);
+  bar.addColorStop(0, a1);
+  bar.addColorStop(1, a2);
+  ctx.fillStyle = bar;
+  ctx.fillRect(W / 2 - 60, by, 120, 4);
+  ctx.fillStyle = "#f5f6fb";
+  ctx.font = "600 34px -apple-system,PingFang SC,Microsoft YaHei,sans-serif";
+  ctx.fillText(shareEllipsis(ctx, t.name || "未命名", W - PAD * 2), W / 2, by + 66);
+  ctx.fillStyle = "rgba(255,255,255,.42)";
+  ctx.font = "400 26px -apple-system,PingFang SC,Microsoft YaHei,sans-serif";
+  ctx.fillText(shareEllipsis(ctx, t.artist || t.coverArtist || "一起听", W - PAD * 2), W / 2, by + 112);
+  ctx.textAlign = "left";
+  return cv.toDataURL("image/png");
+}
+function syncPosterChips() {
+  const box = $("#posterTplChips");
+  if (!box) return;
+  box.classList.toggle("hidden", APP.shareKind !== "lrc");
+  Array.prototype.forEach.call(box.querySelectorAll("[data-pt]"), (b) => {
+    b.classList.toggle("on", Number(b.getAttribute("data-pt")) === posterTplSafe());
+  });
+}
+function rebuildLyricPoster() {
+  if (APP.shareKind !== "lrc") return;
+  APP.shareCard = "";
+  buildLyricPoster().then((url) => {
+    APP.shareCard = url;
+    if (UI.shareImg) UI.shareImg.src = url;
+  }).catch(() => toast("生成歌词海报失败，请重试"));
+}
+function openLyricPoster() {
+  const t = findTrack(APP.curId);
+  if (!t) { toast("先放一首歌，再生成歌词海报"); return; }
+  APP.shareCard = "";
+  APP.shareKind = "lrc";
+  if (UI.shareImg) UI.shareImg.removeAttribute("src");
+  openSheet("share");
+  syncPosterChips();
+  buildLyricPoster().then((url) => {
+    APP.shareCard = url;
+    if (UI.shareImg) UI.shareImg.src = url;
+  }).catch(() => toast("生成歌词海报失败，请重试"));
+}
+function openShareCard() {
+  const list = shareCardList();
+  if (!list.length) { toast("歌单里还没有歌，先加几首再生成卡片"); return; }
+  APP.shareCard = "";
+  APP.shareKind = "pl";
+  if (UI.shareImg) UI.shareImg.removeAttribute("src");
+  openSheet("share");
+  syncPosterChips();
+  buildShareCard().then((url) => {
+    APP.shareCard = url;
+    if (UI.shareImg) UI.shareImg.src = url;
+  }).catch(() => toast("生成分享卡片失败，请重试"));
+}
+function saveShareCard() {
+  const url = APP.shareCard || (UI.shareImg && UI.shareImg.getAttribute("src")) || "";
+  if (url.indexOf("data:image") !== 0) { toast("卡片还没生成好，稍等一下"); return; }
+  const d = new Date();
+  const kind = APP.shareKind === "lrc" ? "歌词海报" : "歌单";
+  const name = "一起听-" + kind + "-" + d.getFullYear() + String(d.getMonth() + 1).padStart(2, "0") +
+    String(d.getDate()).padStart(2, "0") + ".png";
+  try {
+    const bin = atob(url.split(",")[1] || "");
+    const u8 = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+    const file = new File([new Blob([u8], { type: "image/png" })], name, { type: "image/png" });
+    if (navigator.canShare && navigator.share && navigator.canShare({ files: [file] })) {
+      navigator.share({ files: [file], title: "一起听 · " + kind }).catch(() => {});
+      return;
+    }
+  } catch (e) {}
+  try {
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    toast("已开始下载；看不到的话长按图片保存");
+  } catch (e) {
+    toast("当前环境不能直接保存，长按图片存到相册");
+  }
+}
+function queueMove(id, dir) {
+  const up = upcomingList();
+  const i = up.findIndex((t) => t.id === id);
+  if (i < 0) return;
+  if (dir < 0 && i === 0) return;   // 第一首待播再往前就压到正在播的歌了
+  if (APP.mode === "solo") {
+    const ids = soloQueueIds();
+    const j = ids.indexOf(id);
+    const k = j + dir;
+    if (j < 0 || k < 0 || k >= ids.length) return;
+    const tmp = ids[j]; ids[j] = ids[k]; ids[k] = tmp;
+    renderPlaylist();
+  } else {
+    moveTrack(id, dir);
+  }
+  renderQueue();
+}
+function queueRemove(id) {
+  if (APP.mode === "solo") {
+    const ids = soloQueueIds();
+    const j = ids.indexOf(id);
+    if (j < 0) return;
+    ids.splice(j, 1);
+    renderPlaylist();
+    renderQueue();
+    toast("已从队列移除");
+    return;
+  }
+  const i = APP.tracks.findIndex((t) => t.id === id);
+  if (i < 0) return;
+  APP.tracks.splice(i, 1);
+  renderPlaylist();
+  syncListCount();
+  if (APP.mqs.length) {
+    APP.plVer++;
+    APP.plBy = APP.me;
+    const msg = { k: "pl_op", from: APP.me, ver: APP.plVer, by: APP.plBy, op: "del", id };
+    publish(msg);
+    setTimeout(() => publish(msg), 400);
+  }
+  renderQueue();
+  toast("已从队列移除");
+}
+/* 危险按钮两段式确认：点一次变「确认…」，3 秒内再点才执行；超时自动复位 */
+function armClearButton(btn) {
+  if (!btn) return true;
+  if (btn.dataset.armed === "1") {
+    btn.dataset.armed = "";
+    btn.classList.remove("armed");
+    btn.textContent = btn.dataset.label || "清空";
+    return true;
+  }
+  btn.dataset.label = btn.dataset.label || btn.textContent;
+  btn.dataset.armed = "1";
+  btn.classList.add("armed");
+  btn.textContent = "确认清空";
+  clearTimeout(btn._armT);
+  btn._armT = setTimeout(() => {
+    btn.dataset.armed = "";
+    btn.classList.remove("armed");
+    btn.textContent = btn.dataset.label || "清空";
+  }, 3000);
+  return false;
+}
+function queueClear(force) {
+  const list = upcomingList();
+  if (APP.shuffle) { hint("随机播放中不能清队列，先切回「顺序」", 2600); return; }
+  if (!list.length) { hint("后面没有歌了", 1800); return; }
+  /* 不再用原生 confirm：WebView 里弹原生框看着像卡死。改成按钮「点一次变确认、再点一次才清」 */
+  if (force !== true) return;
+  if (APP.mode === "solo") {
+    const gone = new Set(list.map((t) => t.id));
+    APP.playQ = soloQueueIds().filter((id) => !gone.has(id));
+    APP.playQOn = true;          // 记住「这是我手动清过的队列」，别再退回整个曲库
+  } else {
+    list.forEach((t) => {
+      const i = APP.tracks.findIndex((x) => x.id === t.id);
+      if (i >= 0) APP.tracks.splice(i, 1);
+      if (APP.mqs.length) {
+        APP.plVer++;
+        APP.plBy = APP.me;
+        const msg = { k: "pl_op", from: APP.me, ver: APP.plVer, by: APP.plBy, op: "del", id: t.id };
+        publish(msg);
+        setTimeout(() => publish(msg), 400);
+      }
+    });
+    syncListCount();
+  }
+  renderPlaylist();
+  renderQueue();
+  toast("已清掉后面 " + list.length + " 首");
+}
+
+function clearNeedFor(id) {
+  const lid = localId(id);
+  Object.keys(APP.needTimers).forEach((k) => {
+    if (k.indexOf(lid + "|") === 0) {
+      clearTimeout(APP.needTimers[k]);
+      delete APP.needTimers[k];
+    }
+  });
+}
+
+/* 缺歌就向歌的主人要；主人不在线就广播问一圈，最多催 4 回 */
+function requestTrackFile(id, owner) {
+  if (!APP.mqs.length) return;
+  if (wifiBlocked()) {
+    wifiSkipHint("这首歌要在 Wi-Fi 下才会下载");
+    return;
+  }
+  const lid = localId(id);
+  const ownerId = owner || "";
+  const key = lid + "|" + ownerId;
+  if (APP.needTimers[key]) return;
+  let tries = 0;
+  const tick = () => {
+    delete APP.needTimers[key];
+    const t = findTrack(lid);
+    if (!t || t.url || !APP.room) return;
+    const to = ownerId && APP.peers[ownerId] ? ownerId : undefined;
+    publish({ k: "need", from: APP.me, to: to, id: t.id });
+    tries++;
+    if (tries >= 4) return;
+    APP.needTimers[key] = setTimeout(tick, 2500 + tries * 1500);
+  };
+  APP.needTimers[key] = setTimeout(tick, 900);
+}
+
+/* 对方握手时不再整份歌单导入：一起听歌单只由双方手动添加 */
+
+/* ---------- 歌单：搜索 / 收藏 / 最近 / 排序 ---------- */
+function recentKeys() {
+  try {
+    const arr = JSON.parse(localStorage.getItem("duet_recent_v1") || "[]");
+    return Array.isArray(arr) ? arr.map((x) => (x && x.k) || "") : [];
+  } catch (e) { return []; }
+}
+
+function noteRecent(t) {
+  if (!t) return;
+  const k = trackKey(t);
+  let arr = [];
+  try {
+    const raw = JSON.parse(localStorage.getItem("duet_recent_v1") || "[]");
+    if (Array.isArray(raw)) arr = raw.filter((x) => x && x.k && x.k !== k);
+  } catch (e) {}
+  arr.unshift({ k, ts: Date.now() });
+  try { localStorage.setItem("duet_recent_v1", JSON.stringify(arr.slice(0, 30))); } catch (e) {}
+}
+
+/* ---------- 听过 / 未听 / 标签 / 备注 ---------- */
+const PLAYED_KEY = "duet_played_v1";
+function loadPlayedMap() {
+  try {
+    const o = JSON.parse(localStorage.getItem(PLAYED_KEY) || "{}");
+    APP.played = o && typeof o === "object" ? o : {};
+  } catch (e) { APP.played = {}; }
+}
+function savePlayedMap() {
+  try { localStorage.setItem(PLAYED_KEY, JSON.stringify(APP.played || {})); } catch (e) {}
+}
+function isPlayed(t) { return !!(t && APP.played && APP.played[trackKey(t)]); }
+function rowById(id) {
+  if (!UI.playlist) return null;
+  return UI.playlist.querySelector('.plItem[data-id="' + String(id).replace(/"/g, "") + '"]');
+}
+function notePlayed(t) {
+  if (!t) return;
+  const k = trackKey(t);
+  if (!k) return;
+  APP.played[k] = Date.now();
+  const keys = Object.keys(APP.played);
+  if (keys.length > 400) {
+    keys.sort((a, b) => (APP.played[a] || 0) - (APP.played[b] || 0));
+    keys.slice(0, keys.length - 400).forEach((x) => { delete APP.played[x]; });
+  }
+  savePlayedMap();
+  const row = rowById(t.id);
+  if (row) row.classList.add("played");
+}
+function togglePlayed(id) {
+  const t = findTrack(id) || findInQueue(id) || APP.lib.find((x) => x.id === id);
+  if (!t) return;
+  const k = trackKey(t);
+  if (APP.played[k]) {
+    delete APP.played[k];
+    savePlayedMap();
+    toast("已标成未听");
+  } else {
+    notePlayed(t);
+    toast("已标成已听");
+  }
+  renderPlaylist();
+}
+/* ---------- 听歌统计（本机，不上传） ---------- */
+const STAT_KEY = "duet_stat_v1";
+const STAT_DAY_KEEP = 120;
+function statDayKey(d) {
+  d = d || new Date();
+  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" +
+    String(d.getDate()).padStart(2, "0");
+}
+function loadStat() {
+  let o = null;
+  try { o = JSON.parse(localStorage.getItem(STAT_KEY) || "null"); } catch (e) {}
+  APP.stat = {
+    total: Math.max(0, Number(o && o.total) || 0),
+    plays: o && o.plays && typeof o.plays === "object" ? o.plays : {},
+    days: o && o.days && typeof o.days === "object" ? o.days : {},
+    /* 按天记的明细（周报 / 年报用）；老数据没有就从本版开始攒 */
+    dpd: o && o.dpd && typeof o.dpd === "object" ? o.dpd : {},
+  };
+}
+function saveStat() {
+  try { localStorage.setItem(STAT_KEY, JSON.stringify(APP.stat)); } catch (e) {}
+}
+function statPlay(t) {
+  if (!t) return;
+  const k = trackKey(t);
+  const s = APP.stat;
+  s.total = (s.total || 0) + 1;
+  s.plays[k] = (s.plays[k] || 0) + 1;
+  const dk = statDayKey();
+  s.days[dk] = (s.days[dk] || 0) + 1;
+  if (!s.dpd[dk]) s.dpd[dk] = {};
+  s.dpd[dk][k] = (s.dpd[dk][k] || 0) + 1;
+  const keys = Object.keys(s.days).sort();
+  if (keys.length > STAT_DAY_KEEP) {
+    keys.slice(0, keys.length - STAT_DAY_KEEP).forEach((x) => {
+      delete s.days[x];
+      if (s.dpd) delete s.dpd[x];
+    });
+  }
+  saveStat();
+}
+function statDurText(sec) {
+  sec = Math.max(0, Math.round(Number(sec) || 0));
+  const h = Math.floor(sec / 3600), m = Math.round((sec % 3600) / 60);
+  return h ? h + " 小时 " + m + " 分" : m + " 分钟";
+}
+function statLast7() {
+  const days = (APP.stat && APP.stat.days) || {};
+  const out = [];
+  const now = new Date();
+  for (let i = 6; i >= 0; i--) {
+    const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
+    out.push({ label: (d.getMonth() + 1) + "/" + d.getDate(), n: Number(days[statDayKey(d)]) || 0 });
+  }
+  return out;
+}
+function statTopTracks(n) {
+  const plays = (APP.stat && APP.stat.plays) || {};
+  const seen = Object.create(null);
+  return APP.lib.map((t) => ({ t: t, n: Number(plays[trackKey(t)]) || 0, ts: Number(APP.played[trackKey(t)]) || 0 }))
+    .filter((x) => {
+      if (x.n <= 0 || seen[trackKey(x.t)]) return false;
+      seen[trackKey(x.t)] = true;
+      return true;
+    })
+    .sort((a, b) => b.n - a.n || b.ts - a.ts)
+    .slice(0, n || 5);
+}
+function renderStats(box) {
+  const lib = APP.lib || [];
+  const totalDur = lib.reduce((a, t) => a + (Number(t.dur) || 0), 0);
+  const favN = lib.filter((t) => t.fav).length;
+  const day7 = statLast7();
+  const weekN = day7.reduce((a, x) => a + x.n, 0);
+  const maxD = Math.max(1, day7.reduce((a, x) => Math.max(a, x.n), 0));
+  const top = statTopTracks(5);
+  const recent = soloRecentTracks().slice(0, 5);
+  if (UI.plFilterCount) UI.plFilterCount.textContent = "";
+
+  const card = (num, unit, label) =>
+    '<div class="statCard"><div class="statNum">' + esc(num) + (unit ? "<small>" + esc(unit) + "</small>" : "") +
+    '</div><div class="statLabel">' + esc(label) + "</div></div>";
+
+  const barHtml = day7.map((x) => {
+    const inH = x.n > 0 ? Math.max(8, Math.round((x.n / maxD) * 100)) : 0;
+    return '<div class="statBar' + (x.n ? "" : " off") + '">' +
+      '<span class="sbNum">' + (x.n || "") + "</span>" +
+      '<i style="height:' + inH + '%"></i>' +
+      "<em>" + x.label + "</em></div>";
+  }).join("");
+
+  const row = (t, i, meta) => '<div class="statRow" data-sid="' + t.id + '">' +
+    '<span class="srIdx">' + (i + 1) + "</span>" + coverSlot(t) +
+    '<div class="srMain"><div class="srName">' + esc(t.name || "未命名") + "</div>" +
+    '<div class="srMeta">' + esc(meta) + "</div></div></div>";
+
+  const topHtml = top.length
+    ? top.map((x, i) => row(x.t, i, "播放 " + x.n + " 次")).join("")
+    : '<div class="plEmpty">还没有播放记录，去听几首歌吧</div>';
+  const recentHtml = recent.length
+    ? recent.map((t, i) => row(t, i, t.dur ? "时长 " + fmtTime(t.dur) : "最近听过")).join("")
+    : '<div class="plEmpty">还没有最近播放</div>';
+
+  box.innerHTML =
+    '<div class="repBar">' +
+      '<button class="btn" data-repk="week">本周报告</button>' +
+      '<button class="btn" data-repk="month">本月</button>' +
+      '<button class="btn" data-repk="year">年度</button>' +
+    "</div>" +
+    '<div class="statGrid">' +
+      card(lib.length, "首", "曲库歌曲") +
+      card(APP.stat.total || 0, "次", "累计播放") +
+      card(weekN, "次", "近 7 天播放") +
+      card(statDurText(totalDur), "", "曲库总时长") +
+      card(favN, "首", "收藏歌曲") +
+      card(APP.pls.length, "个", "自建歌单") +
+    "</div>" +
+    '<div class="statSection"><div class="statHead"><b>近 7 天播放</b><span>共 ' + weekN + " 次</span></div>" +
+      '<div class="statBars">' + barHtml + "</div></div>" +
+    '<div class="statSection"><div class="statHead"><b>常听 Top 5</b><span>按播放次数</span></div>' +
+      topHtml + "</div>" +
+    '<div class="statSection"><div class="statHead"><b>最近播放</b><span>点歌行可直接播放</span></div>' +
+      recentHtml + "</div>" +
+    '<div class="statSection"><div class="statHead"><b>一起听</b><span>只记在本机</span></div>' +
+      '<div class="statTwo"><span>累计时长</span><b>' + esc(fmtTogether(APP.tg.total || 0)) + "</b></div>" +
+      '<div class="statTwo"><span>一起听次数</span><b>' + (APP.tg.sessions || 0) + " 次</b></div>" +
+      '<div class="statTwo"><span>连续天数</span><b>' + (APP.tg.streak || 0) + " 天</b></div></div>" +
+    '<p class="plsTip">统计只保存在这台设备上，不会上传；清空全部数据时一起重置。</p>';
+  coverLazy(box, top.map((x) => x.t).concat(recent));
+}
+
+/* ===================== 周报 / 年报 ===================== */
+/* 只用本机的 duet_stat_v1：days 记每天次数，dpd 记每天每首的次数（本版开始攒） */
+const REP_LABEL = { week: "本周听歌报告", month: "最近 30 天听歌报告", year: "年度听歌报告" };
+function repRange(kind) {
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  if (kind === "year") {
+    const y = now.getFullYear();
+    return { start: y + "-01-01", end: statDayKey(today), label: y + " 年度听歌报告" };
+  }
+  const n = kind === "month" ? 30 : 7;
+  const list = [];
+  for (let i = n - 1; i >= 0; i--) {
+    const d = new Date(today.getFullYear(), today.getMonth(), today.getDate() - i);
+    list.push({ key: statDayKey(d), label: (d.getMonth() + 1) + "/" + d.getDate() });
+  }
+  return { start: list[0].key, end: list[list.length - 1].key, label: REP_LABEL[kind] || REP_LABEL.week, list: list };
+}
+function repBuckets(kind, rg) {
+  const days = (APP.stat && APP.stat.days) || {};
+  if (kind === "year") {
+    const y = String(new Date().getFullYear());
+    const out = [];
+    for (let m = 1; m <= 12; m++) {
+      const pre = y + "-" + String(m).padStart(2, "0");
+      let n = 0;
+      Object.keys(days).forEach((k) => { if (k.slice(0, 7) === pre) n += Number(days[k]) || 0; });
+      out.push({ label: m + "月", n: n });
+    }
+    return out;
+  }
+  const list = rg.list || [];
+  if (kind === "week") return list.map((d) => ({ label: d.label, n: Number(days[d.key]) || 0 }));
+  /* 30 天太密，折成 5 根柱子 */
+  const out = [];
+  for (let i = 0; i < list.length; i += 6) {
+    const seg = list.slice(i, i + 6);
+    let n = 0;
+    seg.forEach((d) => { n += Number(days[d.key]) || 0; });
+    out.push({ label: seg[0].label + "起", n: n });
+  }
+  return out;
+}
+function openReport(kind) {
+  kind = kind === "month" || kind === "year" ? kind : "week";
+  APP.repKind = kind;
+  const rg = repRange(kind);
+  const st = APP.stat || {};
+  const byKey = Object.create(null);
+  APP.lib.forEach((t) => { const k = trackKey(t); if (!(k in byKey)) byKey[k] = t; });
+
+  const trackCnt = Object.create(null);
+  let plays = 0, activeDays = 0;
+  Object.keys(st.days || {}).forEach((k) => {
+    if (k < rg.start || k > rg.end) return;
+    const n = Number(st.days[k]) || 0;
+    if (!n) return;
+    plays += n;
+    activeDays++;
+    const dd = (st.dpd || {})[k];
+    if (dd) Object.keys(dd).forEach((tk) => { trackCnt[tk] = (trackCnt[tk] || 0) + (Number(dd[tk]) || 0); });
+  });
+  let fallbackAll = false;
+  if (!Object.keys(trackCnt).length && plays) {
+    /* 旧版本只存了累计次数，没有按天明细：退回累计排行，并说明一下 */
+    fallbackAll = true;
+    Object.keys(st.plays || {}).forEach((tk) => { trackCnt[tk] = Number(st.plays[tk]) || 0; });
+  }
+
+  const pairs = Object.keys(trackCnt)
+    .map((tk) => ({ t: byKey[tk], n: trackCnt[tk] }))
+    .filter((x) => x.t && x.n > 0);
+  const top = pairs.slice().sort((a, b) => b.n - a.n).slice(0, 5);
+  let sec = 0;
+  pairs.forEach((x) => { sec += (Number(x.t.dur) || 0) * x.n; });
+
+  const artists = Object.create(null);
+  pairs.forEach((x) => {
+    const a = String(x.t.artist || "").trim() || "未知歌手";
+    artists[a] = (artists[a] || 0) + x.n;
+  });
+  const topArtist = Object.keys(artists).sort((a, b) => artists[b] - artists[a]).slice(0, 3);
+
+  const buckets = repBuckets(kind, rg);
+  const maxD = Math.max(1, buckets.reduce((a, x) => Math.max(a, x.n), 0));
+  const barHtml = buckets.map((x) => {
+    const inH = x.n > 0 ? Math.max(8, Math.round((x.n / maxD) * 100)) : 0;
+    return '<div class="statBar' + (x.n ? "" : " off") + '">' +
+      '<span class="sbNum">' + (x.n || "") + "</span>" +
+      '<i style="height:' + inH + '%"></i>' +
+      "<em>" + esc(x.label) + "</em></div>";
+  }).join("");
+
+  const rowHtml = (x, i) => '<div class="statRow" data-sid="' + esc(x.t.id) + '">' +
+    '<span class="srIdx">' + (i + 1) + "</span>" + coverSlot(x.t) +
+    '<div class="srMain"><div class="srName">' + esc(x.t.name || "未命名") + "</div>" +
+    '<div class="srMeta">' + esc(String(x.t.artist || "未知歌手")) + " · " + x.n + " 次</div></div></div>";
+
+  const hero = plays
+    ? (top.length
+      ? "这段时间你播放了 " + plays + " 次，最常循环《" + esc(top[0].t.name || "未命名") + "》，一共 " + top[0].n + " 次。"
+      : "这段时间你播放了 " + plays + " 次。")
+    : "这段时间还没有播放记录，听几首歌再回来看。";
+
+  const body = $("#repBody");
+  if (body) {
+    body.innerHTML =
+      '<div class="statSection"><div class="statHead"><b>' + esc(rg.label) + "</b><span>" +
+        esc(rg.start) + " ~ " + esc(rg.end) + "</span></div>" +
+        '<p class="plsTip" style="margin:2px 0 0">' + hero + "</p></div>" +
+      '<div class="statGrid">' +
+        '<div class="statCard"><div class="statNum">' + plays + '<small>次</small></div><div class="statLabel">播放次数</div></div>' +
+        '<div class="statCard"><div class="statNum">' + activeDays + '<small>天</small></div><div class="statLabel">活跃天数</div></div>' +
+        '<div class="statCard"><div class="statNum">' + pairs.length + '<small>首</small></div><div class="statLabel">听过的歌</div></div>' +
+        '<div class="statCard"><div class="statNum">' + esc(statDurText(sec)) + '</div><div class="statLabel">收听时长</div></div>' +
+      "</div>" +
+      '<div class="statSection"><div class="statHead"><b>' + (kind === "year" ? "每月播放" : "每天播放") + "</b><span>共 " + plays + " 次</span></div>" +
+        '<div class="statBars">' + barHtml + "</div></div>" +
+      (top.length
+        ? '<div class="statSection"><div class="statHead"><b>Top 5 歌曲</b><span>按次数</span></div>' + top.map(rowHtml).join("") + "</div>"
+        : "") +
+      (topArtist.length
+        ? '<div class="statSection"><div class="statHead"><b>常听歌手</b><span>按次数</span></div>' +
+          topArtist.map((a) => '<div class="statTwo"><span>' + esc(a) + "</span><b>" + artists[a] + " 次</b></div>").join("") + "</div>"
+        : "") +
+      (fallbackAll ? '<p class="plsTip">旧版本的播放记录没有按天存明细，歌曲排行用的是累计数据；从本版开始会按天记录，周报会更准。</p>' : "");
+    coverLazy(body, top.map((x) => x.t));
+  }
+  const titleEl = $("#repTitle");
+  if (titleEl) titleEl.textContent = rg.label;
+  const bar = $("#repBar");
+  if (bar) bar.querySelectorAll("[data-repk]").forEach((b) => {
+    b.classList.toggle("on", b.getAttribute("data-repk") === kind);
+  });
+  openSheet("report");
+}
+(function initReport() {
+  const bar = $("#repBar");
+  if (bar) bar.onclick = (e) => {
+    const b = e.target.closest("[data-repk]");
+    if (b) openReport(b.getAttribute("data-repk"));
+  };
+  const c = $("#closeReport");
+  if (c) c.onclick = () => closeSheets();
+})();
+
+/* 每首歌一个标签，用来给收藏分组；和备注一起在「歌曲信息」里编辑 */
+function favTagList() {
+  const m = Object.create(null);
+  APP.lib.forEach((t) => { if (t.fav) { const g = t.tag || ""; m[g] = (m[g] || 0) + 1; } });
+  return Object.keys(m).sort((a, b) => {
+    if (!a) return 1;
+    if (!b) return -1;
+    return (m[b] - m[a]) || a.localeCompare(b, "zh");
+  }).map((g) => ({ tag: g, n: m[g] }));
+}
+function applyFavTag(list) {
+  const f = APP.favTag || "";
+  if (!f) return list;
+  if (f === "#none") return list.filter((t) => !t.tag);
+  return list.filter((t) => (t.tag || "") === f);
+}
+function favTagBarHtml() {
+  const total = APP.lib.filter((t) => t.fav).length;
+  const btn = (v, label) => '<button class="chip' + ((APP.favTag || "") === v ? " on" : "") +
+    '" data-ftag="' + esc(v) + '">' + esc(label) + "</button>";
+  let h = '<div class="favTags">' + btn("", "全部 " + total) + btn("#none", "未分组");
+  favTagList().forEach((x) => { if (x.tag) h += btn(x.tag, x.tag + " " + x.n); });
+  return h + "</div>";
+}
+function editTrackTag(id) {
+  const t = findTrack(id) || findInQueue(id) || APP.lib.find((x) => x.id === id);
+  if (!t) return;
+  const v = prompt("给「" + t.name + "」打一个标签（留空 = 不分组，最多 8 个字）：", t.tag || "");
+  if (v === null) return;
+  t.tag = String(v).trim().slice(0, 8);
+  saveTrack(t);
+  renderPlaylist();
+  toast(t.tag ? "标签：" + t.tag : "已清除标签");
+}
+function editTrackNote(id) {
+  const t = findTrack(id) || findInQueue(id) || APP.lib.find((x) => x.id === id);
+  if (!t) return;
+  const v = prompt("给「" + t.name + "」写一句备注（留空 = 清除，最多 40 字）：", t.note || "");
+  if (v === null) return;
+  t.note = String(v).trim().slice(0, 40);
+  saveTrack(t);
+  renderPlaylist();
+  toast(t.note ? "备注已保存" : "已清除备注");
+}
+function editTrackInfo(id) {
+  const t = findTrack(id) || findInQueue(id) || APP.lib.find((x) => x.id === id);
+  if (!t) return;
+  const a = prompt("「" + t.name + "」的歌手（留空 = 清除）：", t.artist || "");
+  if (a === null) return;
+  t.artist = String(a).trim().slice(0, 40);
+  const b = prompt("专辑名（留空 = 清除）：", t.album || "");
+  if (b === null) return;
+  t.album = String(b).trim().slice(0, 40);
+  saveTrack(t);
+  renderPlaylist();
+  toast(t.artist || t.album ? "歌曲信息已保存" : "已清除歌曲信息");
+}
+function noteHtml(t) {
+  return t && t.note ? '<div class="plNote">🗒 ' + esc(t.note) + "</div>" : "";
+}
+/* 歌词全文缓存：歌词很长，每次输入都拼一遍会卡，按「行数 + 纯文本长度」判断是否过期 */
+const _lrcHayCache = new WeakMap();
+function lyricHay(t) {
+  const sig = (Array.isArray(t.lrc) ? t.lrc.length : 0) + "|" + String(t.lrcText || "").length;
+  const hit = _lrcHayCache.get(t);
+  if (hit && hit.sig === sig) return hit.txt;
+  let s = "";
+  if (Array.isArray(t.lrc)) {
+    for (let i = 0; i < t.lrc.length; i++) {
+      const l = t.lrc[i];
+      s += (l && l.text ? l.text : "") + (l && l.tr ? " " + l.tr : "") + "\n";
+    }
+  }
+  s += String(t.lrcText || "");
+  const txt = s.toLowerCase();
+  _lrcHayCache.set(t, { sig: sig, txt: txt });
+  return txt;
+}
+/* ===== 拼音词典（构建时由 pinyin-pro 生成，覆盖 20853 个常用汉字，含多音字） ===== */
+/* 拼音词典（约 98 KB）不再内联在主脚本里：首屏少解析 10% 的体积，
+   搜索时（或启动 2.5 秒后空闲预热）再按需加载。
+   没加载完时拼音匹配暂时不命中，普通包含匹配照常；加载完成会自动重跑当前搜索。 */
+let PY_DICT = null;
+let _pyDictLoading = null;
+function loadPyDict() {
+  if (PY_DICT) return Promise.resolve(PY_DICT);
+  if (_pyDictLoading) return _pyDictLoading;
+  _pyDictLoading = new Promise((resolve) => {
+    const el = document.createElement("script");
+    el.src = "pinyin-dict.js?v=" + (typeof APP_VER !== "undefined" ? APP_VER : Date.now());
+    el.onload = () => {
+      PY_DICT = window.__PY_DICT || null;
+      _pyMap = null;                                  // 字典到了，反查表重算
+      try { if (APP.plQuery || APP.qQuery) renderPlaylist(); } catch (e) {}
+      resolve(PY_DICT);
+    };
+    el.onerror = () => { _pyDictLoading = null; resolve(null); };
+    document.head.appendChild(el);
+  });
+  return _pyDictLoading;
+}
+setTimeout(() => { try { loadPyDict(); } catch (e) {} }, 2500);
+/* ===== 拼音词典结束 ===== */
+/* 拼音搜索：把汉字转成首字母串和全拼串，q / qt / qingtian 都能命中 */
+let _pyMap = null;
+function pyMap() {
+  if (_pyMap) return _pyMap;
+  _pyMap = new Map();
+  for (const syl in PY_DICT) {
+    const s = PY_DICT[syl];
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      let a = _pyMap.get(ch);
+      if (!a) { a = []; _pyMap.set(ch, a); }
+      a.push(syl);
+    }
+  }
+  return _pyMap;
+}
+function pyOf(text) {
+  const m = pyMap();
+  const s = String(text || "").toLowerCase();
+  let ini = "", full = "";
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if ((ch >= "a" && ch <= "z") || (ch >= "0" && ch <= "9")) { ini += ch; full += ch; continue; }
+    const a = m.get(ch);
+    if (a && a.length) { ini += a[0][0]; full += a[0]; }
+    else { ini += " "; full += " "; }
+  }
+  return { ini: ini, full: full };
+}
+function pyHay(t) {
+  const name = String(t.name || "").replace(/\.[a-z0-9]{2,5}$/i, "");
+  const key = name + " " + String(t.artist || "") + " " + String(t.album || "") + " " + String(t.tag || "");
+  if (!t._py || t._pyKey !== key) { t._py = pyOf(key); t._pyKey = key; }
+  return t._py;
+}
+function matchQuery(t, q) {
+  if (!q) return true;
+  const base = (String(t.name || "") + " " + String(t.tag || "") + " " + String(t.note || "") +
+    " " + String(t.artist || "") + " " + String(t.album || "") + " " + String(t.coverArtist || ""))
+    .toLowerCase();
+  if (base.indexOf(q) >= 0) return true;
+  /* 纯字母 / 数字的查询再走拼音：全拼、首字母、首字母混合都算命中 */
+  if (/^[a-z0-9 ]+$/i.test(q)) {
+    const py = pyHay(t);
+    const tokens = q.split(/\s+/).filter(Boolean);
+    if (tokens.length && tokens.every((tk) => py.ini.indexOf(tk) >= 0 || py.full.indexOf(tk) >= 0)) return true;
+  }
+  /* 两个字符以上才搜歌词，避免一个字命中一大堆 */
+  if (q.length >= 2 && (Array.isArray(t.lrc) || t.lrcText)) return lyricHay(t).indexOf(q) >= 0;
+  return false;
+}
+/* 歌单附加筛选（只影响列表显示，不影响播放队列） */
+function applyPlFilter(list) {
+  const f = APP.plFilter || "all";
+  if (f === "all") return list;
+  return (list || []).filter((t) => {
+    if (!t) return false;
+    if (f === "cover") return !!t.coverUrl;
+    if (f === "nocover") return !t.coverUrl;
+    if (f === "lrc") return !!(t.lrc && t.lrc.length) || !!t.lrcText;
+    if (f === "nolrc") return !(t.lrc && t.lrc.length) && !t.lrcText;
+    if (f === "long") return (Number(t.dur) || 0) >= 300;
+    return true;
+  });
+}
+
+function visibleTracks() {
+  let list = APP.tracks.slice();
+  if (APP.plTab === "fav") {
+    list = applyFavTag(list.filter((t) => t.fav));
+  } else if (APP.plTab === "recent") {
+    const keys = recentKeys();
+    const rank = {};
+    keys.forEach((k, i) => { if (!(k in rank)) rank[k] = i; });
+    list = list.filter((t) => trackKey(t) in rank);
+    list.sort((a, b) => {
+      const ra = rank[trackKey(a)];
+      const rb = rank[trackKey(b)];
+      return (ra == null ? 999 : ra) - (rb == null ? 999 : rb);
+    });
+  } else if (APP.plTab === "unheard") {
+    list = list.filter((t) => !isPlayed(t));
+  }
+  const q = String(APP.plQuery || "").trim().toLowerCase();
+  if (q) list = list.filter((t) => matchQuery(t, q));
+  return list;
+}
+
+function visibleLib() {
+  let list = APP.lib.slice();
+  const q = String(APP.plQuery || "").trim().toLowerCase();
+  if (q) list = list.filter((t) => matchQuery(t, q));
+  return list;
+}
+
+function plHeadHtml() {
+  const p = APP.pls.find((x) => x.id === APP.plCur);
+  if (!p) return "";
+  /* 一行放下：返回 / 歌单名 + 首数 / 导入文件夹 / 更多。
+     重命名、从全部音乐挑、整单导入这类低频动作收进「⋯」，不再占两行。 */
+  return '<div class="plsHead">' +
+    '<button class="topBtn plsBack" data-pact="backlist" title="返回歌单列表">‹</button>' +
+    '<div class="plName">' + esc(p.name) +
+      '<span class="plCount">' + p.ids.length + " 首</span></div>" +
+    '<button class="topBtn plsIcon" data-pact="pladdfolder" title="选一个文件夹，里面的歌全部加进这个歌单">📁</button>' +
+    '<div class="plsMore">' +
+      '<button class="topBtn plsIcon" data-pact="plmore" title="更多">⋯</button>' +
+      '<div class="plsMoreMenu hidden" id="plsMoreMenu">' +
+        '<button data-pact="pladdpick">＋ 从全部音乐挑</button>' +
+        (APP.mode === "duet" ? '<button data-pact="toroom">🎧 整单导入一起听</button>' : "") +
+        '<button data-pact="rename">✎ 重命名</button>' +
+      "</div>" +
+    "</div>" +
+    "</div>";
+}
+
+/* 没有自定义封面时，用歌单里前 4 首歌的封面拼成 2×2 */
+function playlistCoverHtml(p) {
+  if (p.cover) return '<img src="' + p.cover + '" alt="" />';
+  const ts = plsTracks(p.id).slice(0, 4);
+  if (!ts.length) return "🎵";
+  const cells = ts.map((t) => '<span class="cov4c plCover" data-id="' + t.id + '">' +
+    (t.coverUrl ? '<img src="' + t.coverUrl + '" alt="">' : "♪") + "</span>");
+  while (cells.length < 4) cells.push('<span class="cov4c">♪</span>');
+  return '<div class="cov4">' + cells.join("") + "</div>";
+}
+
+/* 自建歌单列表（单机模式的「我的歌单」） */
+function renderPlaylistIndex(box) {
+  if (UI.plFilterCount) UI.plFilterCount.textContent = APP.pls.length ? APP.pls.length + " 个歌单" : "";
+  const tools = '<div class="plsTools">' +
+    '<button class="topBtn" data-pact="grouptab">歌手 / 专辑</button>' +
+    '<button class="topBtn" data-pact="plsexport">导出歌单</button>' +
+    '<button class="topBtn" data-pact="plsimport">导入歌单</button>' +
+    '<button class="topBtn" data-pact="plstpl">模板推荐</button>' +
+    "</div>";
+  if (!APP.pls.length) {
+    box.innerHTML = tools + '<div class="plEmpty">还没有自建歌单<br>点上面「＋ 歌单」建一个</div>';
+    return;
+  }
+  box.innerHTML = tools + APP.pls.map((p) => {
+    const n = plsTracks(p.id).length;
+    const cov = playlistCoverHtml(p);
+    return '<div class="plsItem' + (APP.plCur === p.id ? " cur" : "") + '" data-pid="' + p.id + '">' +
+      '<div class="plsCover" data-pact="cover" title="点一下换封面">' + cov + "</div>" +
+      '<div class="plMain"><div class="plName">' + esc(p.name) + "</div>" +
+      (p.intro ? '<div class="plsIntro">' + esc(p.intro) + "</div>" : "") +
+      '<div class="plMeta">' + n + " 首</div></div>" +
+      (APP.mode === "duet" ? '<button class="miniBtn" data-pact="toroom" title="整单导入一起听">🎧</button>' : "") +
+      '<button class="miniBtn" data-pact="rename" title="改名 / 简介">✎</button>' +
+      '<button class="miniBtn del" data-pact="del" title="删除歌单">✕</button></div>';
+  }).join("") + '<p class="plsTip">点歌单进入；点左边的方块可以给它换一张封面。' +
+    (APP.mode === "duet"
+      ? "加歌可以进歌单点「📁 导入文件夹」整夹导，或去「我的歌曲」点行尾的 ＋ 一首首加；歌单里的歌在房间里点一下就能加到一起听。"
+      : "加歌去「全部音乐」点行尾的 ＋。") + "</p>";
+  /* 四宫格里的歌还没封面时，滚到哪加载到哪（v1.17.0 懒加载） */
+  const wantCov = [];
+  APP.pls.forEach((p) => {
+    if (p.cover) return;
+    plsTracks(p.id).slice(0, 4).forEach((t) => { if (!t.coverUrl) wantCov.push(t); });
+  });
+  coverLazy(box, wantCov.slice(0, 12));
+}
+
+function renderPlaylist() {
+  renderPlaylistBody();
+  applySelMarks();
+}
+
+/* ===================== 歌手 / 专辑聚合（v1.23.0） ===================== */
+let _grpKind = "artist", _grpOpen = "";
+function grpKeyOf(t, kind) {
+  const v = kind === "album" ? String(t.album || "").trim() : String(t.artist || "").trim();
+  return v || (kind === "album" ? "未知专辑" : "未知歌手");
+}
+function grpMap(kind) {
+  const map = new Map();
+  APP.lib.forEach((t) => {
+    if (!t || !t.name || t.missing) return;
+    const k = grpKeyOf(t, kind);
+    if (!map.has(k)) map.set(k, []);
+    map.get(k).push(t);
+  });
+  return map;
+}
+function renderGroups() {
+  const box = $("#grpBody");
+  if (!box) return;
+  document.querySelectorAll("#grpChips .chip").forEach((c) => {
+    c.classList.toggle("on", c.getAttribute("data-gk") === _grpKind);
+  });
+  const map = grpMap(_grpKind);
+  const rows = Array.from(map.entries())
+    .sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0], "zh"));
+  if (!rows.length) {
+    box.innerHTML = '<div class="plEmpty">曲库里还没有歌手 / 专辑信息<br>点歌曲行尾的 ✎ 补一下，或等自动识别</div>';
+    return;
+  }
+  box.innerHTML = rows.map(([k, ts]) => {
+    const open = _grpOpen === k;
+    const cov = ts.find((t) => t.coverUrl);
+    return '<div class="grpRow' + (open ? " open" : "") + '" data-grp="' + esc(k) + '">' +
+      '<div class="plCover">' + (cov ? '<img src="' + cov.coverUrl + '" alt="">' : "♪") + "</div>" +
+      '<div class="plMain"><div class="plName">' + esc(k) + "</div>" +
+        '<div class="plMeta">' + ts.length + " 首" + (open ? " · 点歌直接播放" : "") + "</div></div>" +
+      '<span class="grpArrow">' + (open ? "▴" : "▾") + "</span></div>" +
+      (open ? '<div class="grpTracks">' + ts.map((t, i) =>
+        '<div class="plItem" data-gt="' + t.id + '">' +
+          '<div class="plIdx">' + (i + 1) + "</div>" + coverSlot(t) +
+          '<div class="plMain"><div class="plName">' + esc(t.name) + "</div>" +
+            '<div class="plMeta">' + (t.dur ? fmtTime(t.dur) : "") + "</div></div></div>").join("") +
+        '<button class="btn grpPlay" data-gplay="' + esc(k) + '">从第一首开始播</button></div>' : "");
+  }).join("");
+}
+function openGroupSheet(kind) {
+  if (kind) _grpKind = kind;
+  _grpOpen = "";
+  renderGroups();
+  openSheet("group");
+}
+function playGroupTrack(id) {
+  const t = findTrack(id);
+  if (!t) return;
+  if (APP.room) { toast("先退出一起听，再自己听这首", 2600); return; }
+  closeSheets();
+  if (APP.mode !== "solo") { try { enterSolo(); } catch (e) {} }
+  selectTrack(id, true);
+}
+
+/* 自建歌单封面：选一张图 → 压到 240×240 → 存成 dataURL 放进 localStorage */
+const plCoverPicker = document.createElement("input");
+plCoverPicker.type = "file";
+plCoverPicker.accept = "image/*";
+plCoverPicker.style.display = "none";
+document.body.appendChild(plCoverPicker);
+let _plCoverFor = "";
+function blobToDataUrl(b) {
+  return new Promise((res, rej) => {
+    const fr = new FileReader();
+    fr.onload = () => res(String(fr.result || ""));
+    fr.onerror = rej;
+    fr.readAsDataURL(b);
+  });
+}
+function pickPlaylistCover(pid) {
+  if (!APP.pls.some((x) => x.id === pid)) return;
+  _plCoverFor = pid;
+  plCoverPicker.value = "";
+  plCoverPicker.click();
+}
+plCoverPicker.onchange = async () => {
+  const f = plCoverPicker.files && plCoverPicker.files[0];
+  const p = APP.pls.find((x) => x.id === _plCoverFor);
+  if (!f || !p) return;
+  hint("正在处理封面…", 2000);
+  try {
+    const blob = await shrinkImage(f, 240, 240);
+    if (!blob) throw new Error("bad");
+    p.cover = await blobToDataUrl(blob);
+    savePls();
+    renderPlaylist();
+    toast("「" + p.name + "」封面已更新");
+  } catch (e) {
+    hint("这张图读不出来，换一张试试", 3000);
+  }
+};
+
+/* ---------- 批量选择 ---------- */
+function selOn() { return !!APP.sel; }
+function selToggle(id) {
+  if (!APP.sel || !id) return;
+  if (APP.sel.has(id)) APP.sel.delete(id);
+  else APP.sel.add(id);
+  applySelMarks();
+}
+function applySelMarks() {
+  if (!UI.playlist) return;
+  if (APP.plTab === "pls" && APP.sel) APP.sel = null;   // 歌单列表页没有可选行，自动退出选择模式
+  const on = selOn();
+  if (UI.playlist) UI.playlist.classList.toggle("seling", on);
+  if (UI.selBar) UI.selBar.classList.toggle("hidden", !on);
+  const rows = UI.playlist.querySelectorAll(".plItem");
+  rows.forEach((row) => {
+    const id = row.getAttribute("data-id");
+    const picked = on && APP.sel.has(id);
+    row.classList.toggle("seled", picked);
+    const idx = row.querySelector(".plIdx");
+    if (idx && on) idx.textContent = picked ? "✓" : "";
+  });
+  if (UI.selCount) UI.selCount.textContent = "已选 " + (on ? APP.sel.size : 0) + " 首";
+  if (UI.selAdd) {
+    const canAdd = selOn() && APP.mode === "duet" && (APP.plTab === "lib" || APP.plTab === "pl");
+    UI.selAdd.classList.toggle("hidden", !canAdd);
+  }
+  if (UI.btnSelect) {
+    UI.btnSelect.classList.toggle("hidden", APP.plTab === "pls" || APP.plTab === "stat");
+    UI.btnSelect.textContent = on ? "完成" : "选择";
+  }
+}
+function setSel(on) {
+  APP.sel = on ? new Set() : null;
+  if (on) {
+    if (APP.reorder) setReorder(false);
+    APP.plQuery = "";
+    if (UI.plSearch) UI.plSearch.value = "";
+    if (UI.selBar) UI.selBar.classList.remove("hidden");
+    if (UI.selAdd) {
+      UI.selAdd.classList.toggle("hidden", !(APP.mode === "duet" && (APP.plTab === "lib" || APP.plTab === "pl")));
+    }
+  }
+  renderPlaylist();
+}
+function selIds() {
+  return selOn() ? Array.from(APP.sel) : [];
+}
+/* 批量删除：按当前界面语义移除（一起听=从共享歌单移除；自建歌单=移出；我的音乐=删记录） */
+function selDelete() {
+  const ids = selIds();
+  if (!ids.length) { hint("先点几首歌选中", 2000); return; }
+  const tab = APP.plTab;
+  if (APP.mode === "duet" && tab !== "lib" && tab !== "pl") {
+    const names = ids.length > 2 ? ids.length + " 首" : ids.map((id) => { const t = findInQueue(id); return t ? "「" + t.name + "」" : ""; }).join("");
+    if (!confirm("把 " + names + " 从一起听歌单移除？（两台设备上都会移除，歌仍留在我的列表里）")) return;
+    const gone = new Set(ids);
+    APP.tracks = APP.tracks.filter((t) => !gone.has(t.id));
+    if (gone.has(APP.curId)) stopCurrentAudio();
+    if (gone.has(APP.pendPlayId)) APP.pendPlayId = "";
+    APP.sel = null;
+    renderPlaylist();
+    syncListCount();
+    opSort();
+    toast("已移除 " + ids.length + " 首");
+    return;
+  }
+  if (!confirm("删除选中的 " + ids.length + " 首歌？本机列表里会一起删掉。")) return;
+  if (tab === "pl" && APP.plCur) {
+    const p = APP.pls.find((x) => x.id === APP.plCur);
+    if (p) { const gone = new Set(ids); p.ids = p.ids.filter((id) => !gone.has(id)); savePls(); }
+  } else {
+    const gone = new Set(ids.map((id) => localId(id)));
+    APP.lib = APP.lib.filter((t) => !gone.has(t.id));
+    ids.forEach((id) => dropTrackRec(localId(id)));
+    saveOrder();
+    if (APP.mode === "solo" && gone.has(APP.curId)) stopCurrentAudio();
+  }
+  APP.sel = null;
+  renderPlaylist();
+  toast("已删除 " + ids.length + " 首");
+}
+function selAddToQueue() {
+  const ids = selIds();
+  if (!ids.length) { hint("先点几首歌选中", 2000); return; }
+  let n = 0;
+  ids.forEach((id) => {
+    if (findInQueue(id)) return;
+    const t = findTrack(id) || APP.lib.find((x) => x.id === id);
+    if (!t) return;
+    addToQueue(t.id);
+    n++;
+  });
+  APP.sel = null;
+  renderPlaylist();
+  toast(n ? "已加入 " + n + " 首" : "选中的歌都已经在歌单里");
+}
+/* ---------- 排序 ---------- */
+function sortKeyOf(t) {
+  return {
+    name: String(t.name || ""),
+    dur: Number(t.dur) || 0,
+    recent: (function () {
+      const rank = {};
+      recentKeys().forEach((k, i) => { if (!(k in rank)) rank[k] = i; });
+      const r = rank[trackKey(t)];
+      return r == null ? 9999 : r;
+    })(),
+  };
+}
+function applyPlaylistSort(kind) {
+  if (UI.sortMenu) UI.sortMenu.classList.add("hidden");
+  if (!kind) return;
+  /* 第一次排序前先记住「加入顺序」，用来恢复；只留在内存，重开 App 仍是加入顺序 */
+  if (!APP.libOrig) APP.libOrig = APP.lib.map((t) => t.id);
+  const cmpH = (a, b) => {
+    const ka = sortKeyOf(a), kb = sortKeyOf(b);
+    if (kind === "dur") return ka.dur - kb.dur || ka.name.localeCompare(kb.name, "zh");
+    if (kind === "recent") return ka.recent - kb.recent || ka.name.localeCompare(kb.name, "zh");
+    return ka.name.localeCompare(kb.name, "zh");
+  };
+  if (kind === "none") {
+    const rank = {};
+    (APP.libOrig || []).forEach((id, i) => { rank[id] = i; });
+    const cmpId = (a, b) => (rank[a] == null ? 9999 : rank[a]) - (rank[b] == null ? 9999 : rank[b]);
+    const cmpT = (a, b) => cmpId(a.id, b.id);
+    if (APP.plTab === "pl" && APP.plCur) {
+      const p = APP.pls.find((x) => x.id === APP.plCur);
+      if (p) { p.ids.sort(cmpId); savePls(); }
+    } else if (APP.mode === "duet" && APP.plTab !== "lib") {
+      APP.tracks.sort(cmpT);
+      opSort();
+    } else {
+      APP.lib.sort(cmpT);
+    }
+    renderPlaylist();
+    toast("已恢复加入顺序");
+    return;
+  }
+  if (APP.mode === "duet" && APP.plTab !== "lib") {
+    if (!APP.tracks.length) return;
+    APP.tracks.sort(cmpH);
+    renderPlaylist();
+    opSort();
+  } else if (APP.plTab === "pl" && APP.plCur) {
+    const p = APP.pls.find((x) => x.id === APP.plCur);
+    if (!p) return;
+    const sorted = plsTracks(p.id).slice().sort(cmpH);
+    p.ids = sorted.map((t) => t.id);
+    savePls();
+    renderPlaylist();
+  } else {
+    APP.lib.sort(cmpH);
+    renderPlaylist();
+  }
+  toast(kind === "dur" ? "已按时长排序" : kind === "recent" ? "已按最近播放排序" : "已按名称排序");
+}
+
+/* ---------- 共同歌单合并视图：把「我这边」和「对方那边」的文件缺口一次看清 ---------- */
+function hasLocalFile(t) {
+  return !!(t && (t.url || t.blob || t.ref));
+}
+function mergeGroups() {
+  const both = [], mine = [], theirs = [];
+  APP.tracks.forEach((t) => {
+    if (!hasLocalFile(t)) { theirs.push(t); return; }
+    if (t.mine || t.owner === APP.me) mine.push(t);
+    else both.push(t);
+  });
+  return { both, mine, theirs };
+}
+function mergeSendAll() {
+  const { mine } = mergeGroups();
+  const list = mine.filter((t) => t.blob);
+  const peers = peerList();
+  if (!list.length) { toast("没有需要推给对方的歌"); return; }
+  if (!peers.length) { toast("还没连上对方，等连上再推"); return; }
+  list.forEach((t) => peers.forEach((p) => queueTrackSend(t, p.id)));
+  toast("正在把 " + list.length + " 首推给对方");
+}
+function mergePullAll() {
+  const { theirs } = mergeGroups();
+  if (!theirs.length) { toast("没有缺的歌，这边都齐了"); return; }
+  theirs.forEach((t) => requestTrackFile(t.id, t.owner));
+  toast("正在向对方要 " + theirs.length + " 首");
+}
+function renderMergeView(box) {
+  const { both, mine, theirs } = mergeGroups();
+  if (UI.plFilterCount) UI.plFilterCount.textContent = APP.tracks.length ? APP.tracks.length + " 首" : "";
+  if (!APP.tracks.length) {
+    box.innerHTML = '<div class="plEmpty">一起听歌单还是空的<br>先去「我的歌曲」点 ＋ 加歌</div>';
+    renderNextUp();
+    return;
+  }
+  const sec = (title, arr, act, actText, tip) => {
+    if (!arr.length) return "";
+    return '<div class="mergeHead"><b>' + title + '</b><span>' + arr.length + " 首</span>" +
+      (act ? '<button class="topBtn" data-act="' + act + '">' + actText + "</button>" : "") + "</div>" +
+      arr.map((t) =>
+        '<div class="plItem" data-id="' + t.id + '">' +
+        '<div class="plIdx">' + (act === "msendall" ? "↑" : act === "mpullall" ? "↓" : "✓") + "</div>" +
+        coverSlot(t) +
+        '<div class="plMain" data-act="mno"><div class="plName">' + esc(t.name) + "</div>" +
+        '<div class="plMeta">' + esc(tip) + "</div></div></div>").join("");
+  };
+  box.innerHTML =
+    sec("双方都有", both, "", "", "两边都有文件，点歌直接播") +
+    sec("只有我有", mine, "msendall", "全部推给对方", "对方还缺文件，推过去就能播") +
+    sec("只有对方有", theirs, "mpullall", "全部拉下来", "这边缺文件，向对方要一下") +
+    '<p class="plsTip">这里按「本机有没有这份文件」分组。两边都补齐后，任何一首都能直接播放。</p>';
+  coverLazy(box, APP.tracks);
+  renderNextUp();
+}
+
+function renderPlaylistBody() {
+  syncListCount();
+  const box = UI.playlist;
+  const q = String(APP.plQuery || "").trim();
+
+  /* ---------- 单机听歌：全部音乐 / 我的歌单 / 收藏 / 最近 ---------- */
+  if (APP.mode === "solo") {
+    if (APP.plTab === "stat") { renderStats(box); renderNextUp(); return; }
+    if (APP.plTab === "pls") { renderPlaylistIndex(box); renderNextUp(); return; }
+
+    let list;
+    let emptyText;
+    if (APP.plTab === "pl" && APP.plCur) {
+      if (!APP.pls.some((x) => x.id === APP.plCur)) { APP.plTab = "pls"; renderPlaylistIndex(box); renderNextUp(); return; }
+      list = plsTracks(APP.plCur);
+      emptyText = "这个歌单还是空的<br>点上面「📁 导入文件夹」整夹加，或去「全部音乐」点 ＋ 一首首加";
+    } else if (APP.plTab === "fav") {
+      list = applyFavTag(APP.lib.filter((t) => t.fav));
+      emptyText = "还没有收藏的歌";
+    } else if (APP.plTab === "recent") {
+      list = soloRecentTracks();
+      emptyText = "还没有最近播放";
+    } else if (APP.plTab === "unheard") {
+      list = APP.lib.filter((t) => !isPlayed(t));
+      emptyText = "每首歌都听过了";
+    } else {
+      APP.plTab = "all";
+      list = visibleLib();
+      emptyText = "我的音乐还是空的<br>点上面「添加歌曲 / 扫描本地歌曲」";
+    }
+    if (q) list = list.filter((t) => matchQuery(t, q.toLowerCase()));
+    list = applyPlFilter(list);
+    /* 计数挪到标题行后要保证每个视图都有值：以前这里不写，切到「全部音乐」右边是空的 */
+    if (UI.plFilterCount) UI.plFilterCount.textContent = q ? "匹配 " + list.length + " 首" : list.length + " 首";
+
+    const head = (APP.plTab === "pl" && APP.plCur ? plHeadHtml() : "") +
+      (APP.plTab === "fav" ? favTagBarHtml() : "");
+    if (!list.length) {
+      const noMatch = q || (APP.plFilter && APP.plFilter !== "all");
+      box.innerHTML = head + '<div class="plEmpty">' +
+        (noMatch ? "没有符合条件的歌" : (APP.plTab === "fav" && APP.favTag ? "这个分组里还没有歌" : emptyText)) +
+        "</div>";
+      renderNextUp();
+      return;
+    }
+
+    const inPl = APP.plTab === "pl" && APP.plCur;
+    const pg = pageSlice(list);
+    box.innerHTML = head + virtTopHtml(pg) + pg.shown.map((t, i) => {
+      const meta = [];
+      if (t.dur) meta.push(fmtTime(t.dur));
+      if (t.lrc && t.lrc.length) meta.push("有歌词");
+      if (t.state === "sending") meta.push("发送中 " + (t.pct || 0) + "%");
+      else if (t.state === "relay") meta.push("上传中转 " + (t.pct || 0) + "%");
+      const tagBtn = APP.plTab === "fav"
+        ? '<button class="miniBtn" data-act="tag" title="分组标签">🏷</button>' : "";
+      const tail = inPl
+        ? '<button class="miniBtn del" data-act="plrm" title="移出歌单">✕</button>'
+        : '<button class="miniBtn fav ' + (t.fav ? "on" : "off") + '" data-act="fav" title="收藏">' +
+            (t.fav ? "★" : "☆") + "</button>" +
+          '<button class="miniBtn" data-act="qadd" title="加入自建歌单">＋</button>' + tagBtn;
+      return '<div class="plItem' + (t.id === APP.curId ? " cur" : "") + (isPlayed(t) ? " played" : "") +
+        '" data-id="' + t.id + '">' +
+        idxCell(t, pg, i) +
+        coverSlot(t) +
+        '<div class="plMain" data-act="play">' +
+          '<div class="plName">' + esc(t.name) + "</div>" + noteHtml(t) +
+          '<div class="plMeta">' + esc(meta.join(" · ")) + "</div>" +
+        "</div>" + tail + "</div>";
+    }).join("") + virtBottomHtml(pg) + moreHtml(pg.rest);
+    coverLazy(box, pg.shown);
+    renderNextUp();
+    return;
+  }
+
+  /* ---------- 一起听：自建歌单（和单机共用同一份，可整单或逐首导进房间） ---------- */
+  if (APP.plTab === "pls") { renderPlaylistIndex(box); renderNextUp(); return; }
+  if (APP.plTab === "pl" && APP.plCur) {
+    const p = APP.pls.find((x) => x.id === APP.plCur);
+    if (!p) { APP.plTab = "pls"; renderPlaylistIndex(box); renderNextUp(); return; }
+    let list = plsTracks(APP.plCur);
+    const pq = String(APP.plQuery || "").trim().toLowerCase();
+    if (pq) list = list.filter((t) => matchQuery(t, pq));
+    list = applyPlFilter(list);
+    if (UI.plFilterCount) UI.plFilterCount.textContent = list.length + " 首";
+    if (!list.length) {
+      box.innerHTML = plHeadHtml() +
+        '<div class="plEmpty">这个歌单还是空的<br>点上面「📁 导入文件夹」整夹加，或去「全部音乐」点行尾 ＋ 收进来</div>';
+      renderNextUp();
+      return;
+    }
+    const pg = pageSlice(list);
+    box.innerHTML = plHeadHtml() + virtTopHtml(pg) + pg.shown.map((t, i) => {
+      const inQ = !!findInQueue(t.id);
+      const meta = [];
+      if (t.dur) meta.push(fmtTime(t.dur));
+      if (t.lrc && t.lrc.length) meta.push("有歌词");
+      if (t.missing) meta.push("文件已释放 · 点一下重选");
+      if (inQ) meta.push("已在一起听");
+      return '<div class="plItem' + (inQ ? " cur" : "") + (isPlayed(t) ? " played" : "") +
+        '" data-id="' + t.id + '">' +
+        '<div class="plIdx">' + plIndex(pg, i) + "</div>" +
+        coverSlot(t) +
+        '<div class="plMain" data-act="qadd">' +
+          '<div class="plName">' + esc(t.name) + "</div>" + noteHtml(t) +
+          '<div class="plMeta">' + esc(meta.join(" · ")) + "</div>" +
+        "</div>" +
+        '<button class="miniBtn' + (inQ ? " fav on" : "") + '" data-act="qadd" title="加入一起听">' +
+          (inQ ? "✓" : "＋") + "</button></div>";
+    }).join("") + virtBottomHtml(pg) + moreHtml(pg.rest);
+    coverLazy(box, pg.shown);
+    renderNextUp();
+    return;
+  }
+
+  /* ---------- 一起听：一起听歌单 / 我的歌曲 / 收藏 / 最近 ---------- */
+  /* 「我的歌曲」= 长期保存的本地列表，「一起听」= 本次房间的歌单 */
+  if (APP.plTab === "lib") {
+    const list = applyPlFilter(visibleLib());
+    if (UI.plFilterCount) UI.plFilterCount.textContent = APP.plQuery ? "匹配 " + list.length + " 首" : list.length + " 首";
+    if (!APP.lib.length) {
+      box.innerHTML = '<div class="plEmpty">我的列表还是空的，点上面「添加歌曲 / 扫描本地歌曲」</div>';
+      renderNextUp();
+      return;
+    }
+    if (!list.length) {
+      box.innerHTML = '<div class="plEmpty">没有符合条件的歌</div>';
+      renderNextUp();
+      return;
+    }
+    const pg = pageSlice(list);
+    const addable = list.filter((t) => !findInQueue(t.id) && (t.blob || t.url || t.ref)).length;
+    box.innerHTML = addAllHtml(addable) + roomImportHtml() + virtTopHtml(pg) + pg.shown.map((t, i) => {
+      const inQ = !!findInQueue(t.id);
+      const meta = [];
+      if (t.dur) meta.push(fmtTime(t.dur));
+      if (t.lrc && t.lrc.length) meta.push("有歌词");
+      if (t.state === "sending") meta.push("发送中 " + (t.pct || 0) + "%");
+      else if (t.state === "relay") meta.push("上传中转 " + (t.pct || 0) + "%");
+      if (t.missing) meta.push("文件已释放 · 点一下重选");
+      if (!t.mine) meta.push("对方给的");
+      if (inQ) meta.push("已在一起听");
+      return '<div class="plItem' + (inQ ? " cur" : "") + (isPlayed(t) ? " played" : "") + '" data-id="' + t.id + '">' +
+        '<div class="plIdx">' + plIndex(pg, i) + "</div>" +
+        coverSlot(t) +
+        '<div class="plMain" data-act="qadd">' +
+          '<div class="plName">' + esc(t.name) + "</div>" + noteHtml(t) +
+          '<div class="plMeta">' + esc(meta.join(" · ")) + "</div>" +
+        "</div>" +
+        '<button class="miniBtn' + (inQ ? " fav on" : "") + '" data-act="qadd" title="加入一起听">' +
+          (inQ ? "✓" : "＋") + "</button>" +
+        "</div>";
+    }).join("") + virtBottomHtml(pg) + moreHtml(pg.rest);
+    coverLazy(box, pg.shown);
+    renderNextUp();
+    return;
+  }
+
+  const list = applyPlFilter(visibleTracks());
+  if (APP.plTab === "merge") { renderMergeView(box); return; }
+  if (UI.plFilterCount) {
+    UI.plFilterCount.textContent = (APP.plTab === "duet" && !APP.plQuery) ? "" : "显示 " + list.length + " 首";
+  }
+  if (!APP.tracks.length) {
+    box.innerHTML = '<div class="plEmpty">一起听歌单还是空的<br>切到「我的歌曲」或「歌单」点 ＋ 加进来</div>';
+    renderNextUp();
+    return;
+  }
+  if (!list.length) {
+    box.innerHTML = '<div class="plEmpty">没有符合条件的歌</div>';
+    renderNextUp();
+    return;
+  }
+  const pg = pageSlice(list);
+  const favHead = APP.plTab === "fav" ? favTagBarHtml() : "";
+  box.innerHTML = favHead + virtTopHtml(pg) + pg.shown.map((t, i) => {
+    const meta = [];
+    if (t.dur) meta.push(fmtTime(t.dur));
+    if (t.lrc && t.lrc.length) meta.push("有歌词");
+    if (t.state === "sending") meta.push("发送中 " + (t.pct || 0) + "%");
+    else if (t.state === "recv") meta.push("接收中 " + (t.pct || 0) + "%");
+    else if (t.ref) meta.push("在本机，播放时读取");
+    else if (t.missing) meta.push("文件已释放");
+    else if (!t.url) meta.push("等待对方传输");
+    if (t.reqId || t.req) meta.push((t.reqId === APP.me ? "我" : (t.req || "好友")) + " 点歌");
+    if (APP.reorder) meta.push("按住 ☰ 上下拖动");
+
+    const head = '<div class="plItem' + (t.id === APP.curId ? " cur" : "") + (APP.reorder ? " reorder" : "") +
+      (isPlayed(t) ? " played" : "") + '" data-id="' + t.id + '">' +
+      '<div class="plIdx' + (APP.reorder ? " grip" : "") + '">' + (APP.reorder ? "☰" : plIndex(pg, i)) + "</div>";
+    const main = '<div class="plMain" data-act="play">' +
+      '<div class="plName">' + esc(t.name) + "</div>" + noteHtml(t) +
+      '<div class="plMeta">' + esc(meta.join(" · ")) + "</div>" +
+      "</div>";
+    const tagBtn = APP.plTab === "fav"
+      ? '<button class="miniBtn" data-act="tag" title="分组标签">🏷</button>' : "";
+    const tail = APP.reorder
+      ? '<button class="miniBtn" data-act="up">↑</button><button class="miniBtn" data-act="down">↓</button>'
+      : '<button class="miniBtn fav ' + (t.fav ? "on" : "off") + '" data-act="fav" title="收藏">' +
+        (t.fav ? "★" : "☆") + "</button>" +
+        '<button class="miniBtn del" data-act="del" title="从歌单删除">✕</button>' + tagBtn;
+    return head + coverSlot(t) + main + tail + "</div>";
+  }).join("") + virtBottomHtml(pg) + moreHtml(pg.rest);
+  coverLazy(box, pg.shown);
+  renderNextUp();
+}
+
+/* 传歌过程中只改这一行的进度文字；整表重绘在长歌单上会明显掉帧 */
+function paintTrackPct(t) {
+  if (!t || !UI.playlist) return false;
+  const row = UI.playlist.querySelector('.plItem[data-id="' + String(t.id).replace(/"/g, "") + '"]');
+  if (!row) return false;
+  const meta = row.querySelector(".plMeta");
+  if (!meta) return false;
+  const label = t.state === "sending" ? "发送中 " : t.state === "recv" ? "接收中 " : "";
+  if (!label) return false;
+  const want = label + (t.pct || 0) + "%";
+  const parts = meta.textContent ? meta.textContent.split(" · ") : [];
+  for (let i = 0; i < parts.length; i++) {
+    if (parts[i].indexOf("发送中 ") === 0 || parts[i].indexOf("接收中 ") === 0) {
+      if (parts[i] === want) return true;
+      parts[i] = want;
+      meta.textContent = parts.join(" · ");
+      return true;
+    }
+  }
+  /* 还没有进度这一项（刚开始传），就地补上，避免整表重绘 */
+  parts.push(want);
+  meta.textContent = parts.join(" · ");
+  return true;
+}
+
+/* 长歌单：超过阈值时按滚动位置只渲染可视窗口（虚拟滚动）；短列表仍分批 */
+const VIRT_MIN = 200;
+const VIRT = { rowH: 74, on: false, mKey: "" };
+function virtBody() {
+  return UI.sheetList ? UI.sheetList.querySelector(".sheetBody") : null;
+}
+function virtOffset() {
+  const body = virtBody();
+  if (!body || !UI.playlist) return 0;
+  return Math.max(0, UI.playlist.getBoundingClientRect().top - body.getBoundingClientRect().top + body.scrollTop);
+}
+function virtMeasure(total) {
+  if (!UI.playlist) return;
+  /* 行高只和「当前页 + 歌曲数量」有关：同一屏滚动时不再重复读取布局，
+     避免每次 scroll 都触发强制回流（长歌单滚动更跟手） */
+  const key = (APP.plTab || "") + "|" + (APP.plCur || "") + "|" + (APP.favTag || "") + "|" + (total || 0);
+  if (key === VIRT.mKey) return;
+  const row = UI.playlist.querySelector(".plItem");
+  if (!row) return;
+  const h = row.offsetHeight + 8;
+  if (h > 40 && Math.abs(h - VIRT.rowH) > 3) VIRT.rowH = h;
+  VIRT.mKey = key;
+}
+function pageSlice(list) {
+  VIRT.on = false;
+  /* 排序模式要能看到全部歌曲才能拖动，不做分批 */
+  if (APP.reorder) return { shown: list, rest: 0, virt: null };
+  const total = list.length;
+  if (total <= VIRT_MIN) {
+    /* 直接全画出来，不再分 120 首一批让人一路点「显示更多」。
+       封面有 IntersectionObserver 兜着，不会因为行多了就一次性发一堆请求。 */
+    return { shown: list, rest: 0, virt: null };
+  }
+  VIRT.on = true;
+  virtMeasure(total);
+  const body = virtBody();
+  /* rel = 歌单顶部已经滚出可视区的高度 */
+  const rel = Math.max(0, (body ? body.scrollTop : 0) - virtOffset());
+  const vh = (body && body.clientHeight) || 640;
+  const over = 8;
+  let start = Math.max(0, Math.floor(rel / VIRT.rowH) - over);
+  let end = Math.min(total, Math.ceil((rel + vh) / VIRT.rowH) + over);
+  if (end - start < 40) end = Math.min(total, start + 40);
+  return { shown: list.slice(start, end), rest: 0, virt: { start: start, end: end, total: total } };
+}
+function virtTopHtml(pg) {
+  if (!pg.virt || !pg.virt.start) return "";
+  return '<div class="virtGap" style="height:' + Math.round(pg.virt.start * VIRT.rowH) + 'px"></div>';
+}
+function virtBottomHtml(pg) {
+  if (!pg.virt) return "";
+  const rest = pg.virt.total - pg.virt.end;
+  if (rest <= 0) return "";
+  return '<div class="virtGap" style="height:' + Math.round(rest * VIRT.rowH) + 'px"></div>';
+}
+/* 虚拟滚动时行内序号要接着全局位置，不能从 1 重新开始 */
+function plIndex(pg, i) {
+  return (pg && pg.virt ? pg.virt.start : 0) + i + 1;
+}
+/* 正在播放的那首：序号位置换成跳动的小音量条 */
+function idxCell(t, pg, i) {
+  if (t && APP.curId && t.id === APP.curId) {
+    return '<div class="plIdx eq" title="正在播放"><i></i><i></i><i></i></div>';
+  }
+  return '<div class="plIdx">' + plIndex(pg, i) + "</div>";
+}
+function moreHtml(rest) {
+  return rest > 0
+    ? '<button class="plMore" data-act="more">显示更多（还有 ' + rest + ' 首）</button>'
+    : "";
+}
+/* 「我的歌曲」里还没进一起听的歌，给一个一键全加 */
+function addAllHtml(n) {
+  return n > 0
+    ? '<button class="plMore addAll" data-act="addall">一键全部加入一起听（' + n + ' 首）</button>'
+    : "";
+}
+/* 一起听：「我的歌曲」页顶部给一个按自建歌单整单导入的入口 */
+function roomImportHtml() {
+  return APP.pls.length
+    ? '<button class="plMore addAll" data-act="roomimport">按歌单导入房间（' + APP.pls.length + ' 个歌单）</button>'
+    : "";
+}
+
+function toggleFav(id) {
+  const t = findTrack(id);
+  if (!t) return;
+  t.fav = !t.fav;
+  saveTrack(t);
+  renderPlaylist();
+  toast(t.fav ? "已收藏「" + t.name + "」" : "已取消收藏");
+  /* 一起听：同一首歌的收藏状态同步给房间里的人 */
+  if (APP.mode === "duet" && APP.room) {
+    const q = findInQueue(t.id) || findInQueue(localId(t.id));
+    if (q) publish({ k: "fav", id: q.id, on: !!t.fav, name: t.name, size: t.size || 0 });
+  }
+}
+/* 房主把当前一起听歌单里的收藏整包发一份，方便中途进来的人看到一致的收藏 */
+function publishFavList() {
+  if (!APP.room || APP.mode !== "duet") return;
+  const list = APP.tracks.filter((t) => t.fav).slice(0, 300)
+    .map((t) => ({ id: t.id, name: t.name, size: t.size || 0 }));
+  if (list.length) publish({ k: "fav_list", list: list });
+}
+
+function setPlTab(tab) {
+  APP.plTab = tab;
+  if (tab !== "pl") APP.plCur = "";
+  if (tab !== "fav") APP.favTag = "";
+  APP.plLimit = 120;      // 切页回到首屏行数，避免上一页滚到底后新页面一次性画太多
+  try { closeToolsMore(); } catch (e) {}   // 选完工具就把面板收起来
+  syncTabs();
+  renderPlaylist();
+}
+
+function setReorder(on) {
+  APP.reorder = on;
+  const b = $("#btnReorder");
+  if (b) b.textContent = on ? "完成" : "排序";
+  if (on) {
+    APP.plQuery = "";
+    if (UI.plSearch) UI.plSearch.value = "";
+    setPlTab(APP.mode === "solo" ? "all" : "duet");
+    toast("拖动 ☰ 调整顺序，也可以用 ↑ ↓", 3000);
+  } else {
+    renderPlaylist();
+  }
+}
+
+/* 排序模式：按住左边的 ☰ 上下拖动 */
+let _rdrag = null;
+UI.playlist.addEventListener("pointerdown", (e) => {
+  if (!APP.reorder) return;
+  if (!e.target.closest(".plIdx")) return;
+  const item = e.target.closest(".plItem");
+  if (!item) return;
+  _rdrag = { item, moved: false };
+  item.classList.add("dragging");
+  try { item.setPointerCapture(e.pointerId); } catch (err) {}
+});
+UI.playlist.addEventListener("pointermove", (e) => {
+  if (!_rdrag) return;
+  const y = e.clientY;
+  const others = Array.from(UI.playlist.querySelectorAll(".plItem")).filter((x) => x !== _rdrag.item);
+  let before = null;
+  for (const el of others) {
+    const r = el.getBoundingClientRect();
+    if (y < r.top + r.height / 2) { before = el; break; }
+  }
+  if (before) {
+    if (_rdrag.item.nextElementSibling !== before) UI.playlist.insertBefore(_rdrag.item, before);
+  } else if (UI.playlist.lastElementChild !== _rdrag.item) {
+    UI.playlist.appendChild(_rdrag.item);
+  }
+  _rdrag.moved = true;
+});
+function endDrag() {
+  if (!_rdrag) return;
+  _rdrag.item.classList.remove("dragging");
+  const moved = _rdrag.moved;
+  _rdrag = null;
+  if (!moved) return;
+  const map = {};
+  APP.tracks.forEach((t) => { map[t.id] = t; });
+  const ids = Array.from(UI.playlist.querySelectorAll(".plItem")).map((el) => el.getAttribute("data-id"));
+  const next = ids.map((id) => map[id]).filter(Boolean);
+  if (next.length !== APP.tracks.length) { renderPlaylist(); return; }
+  APP.tracks = next;
+  saveOrder();
+  renderPlaylist();
+  opSort();
+}
+UI.playlist.addEventListener("pointerup", endDrag);
+UI.playlist.addEventListener("pointercancel", endDrag);
+
+/* 整份歌单顺序同步（一次发全量，比一条条 move 更稳） */
+function opSort() {
+  if (!APP.mqs.length) return;
+  APP.plVer++;
+  APP.plBy = APP.me;
+  const msg = {
+    k: "pl_op", from: APP.me, ver: APP.plVer, by: APP.plBy, op: "sort",
+    ids: APP.tracks.map((t) => t.id),
+  };
+  publish(msg);
+  setTimeout(() => publish(msg), 400);
+}
+
+/* ===================== 歌词（.lrc） ===================== */
+/* 解析成 [{t: 秒, text: 歌词}]，同一句有多个时间标签也能处理 */
+function parseLrc(text) {
+  const out = [];
+  String(text || "").split(/\r?\n/).forEach((raw) => {
+    let body = raw.replace(/\[[^\]]*\]/g, "").trim();
+    if (!body) return;
+    /* 增强 LRC：<mm:ss.xx> 是逐字时间轴，用来做逐字高亮；
+       普通 LRC 没有这些标签，words 为 null，退回整行渐变填充 */
+    const words = parseLrcWords(body);
+    if (words) body = body.replace(/<[^>]*>/g, "").trim();
+    if (!body) return;
+    const re = /\[(\d{1,2}):(\d{1,2})(?:[.:](\d{1,3}))?\]/g;
+    let mm;
+    while ((mm = re.exec(raw))) {
+      let t = Number(mm[1]) * 60 + Number(mm[2]);
+      if (mm[3]) t += Number("0." + mm[3].slice(0, 2).padEnd(2, "0"));
+      out.push({ t, text: body, words: words || undefined, raw: raw.replace(/\[[^\]]*\]/g, "").trim() });
+    }
+  });
+  out.sort((a, b) => a.t - b.t);
+  /* 双语 LRC：同一个时间戳连着两行，通常是「原文 + 译文」，把后一行并成 tr 显示 */
+  const merged = [];
+  for (let i = 0; i < out.length; i++) {
+    const l = out[i];
+    const prev = merged[merged.length - 1];
+    if (prev && !prev.tr && Math.abs(prev.t - l.t) < 0.02 && prev.text !== l.text) {
+      prev.tr = l.text;
+      continue;
+    }
+    merged.push(l);
+  }
+  return merged.slice(0, 2000);
+}
+
+/* 解析一行里的 <mm:ss.xx> 逐字时间戳；没有两个以上就当作普通歌词 */
+function parseLrcWords(s) {
+  const re = /<(\d{1,2}):(\d{1,2})(?:[.:](\d{1,3}))?>/g;
+  const words = [];
+  let last = 0, cur = null, mm, any = false;
+  const secOf = (a, b, c) => {
+    let t = Number(a) * 60 + Number(b);
+    if (c) t += Number("0." + String(c).slice(0, 2).padEnd(2, "0"));
+    return t;
+  };
+  while ((mm = re.exec(s))) {
+    any = true;
+    if (cur != null) {
+      const w = s.slice(last, mm.index);
+      if (w) words.push({ t: cur, text: w });
+    }
+    cur = secOf(mm[1], mm[2], mm[3]);
+    last = re.lastIndex;
+  }
+  if (!any) return null;
+  if (cur != null) {
+    const tail = s.slice(last);
+    if (tail) words.push({ t: cur, text: tail });
+  }
+  return words.length > 1 ? words : null;
+}
+
+/* 把已解析的歌词还原成 .lrc 文本，用来补给后来进房间的人 */
+function lrcStamp(sec) {
+  const m = Math.floor(sec / 60);
+  const s = sec - m * 60;
+  return String(m).padStart(2, "0") + ":" + s.toFixed(2).padStart(5, "0");
+}
+function lrcTextOf(t) {
+  if (!t || !Array.isArray(t.lrc) || !t.lrc.length) return "";
+  return t.lrc.map((l) => {
+    const head = "[" + lrcStamp(l.t) + "]" + (l.raw != null ? l.raw : (l.text || ""));
+    return l.tr ? head + "\n[" + lrcStamp(l.t) + "]" + l.tr : head;
+  }).join("\n");
+}
+/* 刚连上时把歌单里已有的歌词单独发给对方（新加歌词时也会实时同步） */
+function sendLrcToPeer(p) {
+  if (!p || !p.paired) return;
+  APP.tracks.forEach((t) => {
+    const text = lrcTextOf(t);
+    const plain = text ? "" : String(t.lrcText || "");
+    if (!text && !plain) return;
+    publish({
+      k: "lrc", from: APP.me, to: p.id, id: t.id, plain: !text,
+      name: t.name, size: t.size || 0, text: text || plain,
+    });
+  });
+}
+
+/* 歌词偏移：正数让歌词延后，负数让歌词提前（只影响本机显示，不改变音频） */
+const LRC_OFF_KEY = "duet_lrcOff_v1";
+const LRC_SIZE_KEY = "duet_lrcsize_v1";
+APP.lrcOff = 0;
+try { APP.lrcOff = clamp(Number(JSON.parse(localStorage.getItem(LRC_OFF_KEY) || "0")) || 0, -5, 5); } catch (e) {}
+try { const v = localStorage.getItem(LRC_SIZE_KEY); if (v === "s" || v === "m" || v === "l") APP.lrcSize = v; } catch (e) {}
+function applyLrcSize() {
+  if (UI.lyrics) {
+    UI.lyrics.classList.remove("lyrS", "lyrL");
+    if (APP.lrcSize === "s") UI.lyrics.classList.add("lyrS");
+    else if (APP.lrcSize === "l") UI.lyrics.classList.add("lyrL");
+  }
+  if (UI.btnLrcSize) UI.btnLrcSize.textContent = "字号 " + ({ s: "小", m: "中", l: "大" }[APP.lrcSize] || "中");
+}
+function cycleLrcSize() {
+  APP.lrcSize = APP.lrcSize === "s" ? "m" : APP.lrcSize === "m" ? "l" : "s";
+  try { localStorage.setItem(LRC_SIZE_KEY, APP.lrcSize); } catch (e) {}
+  applyLrcSize();
+  updateLyric(true);
+}
+
+function renderLrcOff() {
+  const el = $("#lrcOff");
+  const v = Number(APP.lrcOff) || 0;
+  if (el) el.textContent = "歌词偏移 " + (v > 0 ? "+" : "") + v.toFixed(1) + " 秒";
+  const cal = $("#lrcCalVal");
+  if (cal) cal.textContent = (v > 0 ? "+" : "") + v.toFixed(1) + " 秒";
+  const slider = $("#lrcCalSlider");
+  if (slider && Math.abs(Number(slider.value) - v) > 0.001) slider.value = String(v);
+}
+
+function setLrcOff(v) {
+  APP.lrcOff = clamp(Math.round((Number(v) || 0) * 10) / 10, -5, 5);
+  try { localStorage.setItem(LRC_OFF_KEY, JSON.stringify(APP.lrcOff)); } catch (e) {}
+  renderLrcOff();
+  updateLyric(true);
+  renderLrcCal();
+}
+
+/* 可视化校准：拖滑块实时改偏移；「以当前句校准」把当前播放位置对到正在唱的那句 */
+function calcLrcOff(cur, lineT) {
+  return clamp(Math.round((Number(cur) - Number(lineT)) * 10) / 10, -5, 5);
+}
+function toggleLrcCal(force) {
+  const el = $("#lrcCal");
+  if (!el) return;
+  const on = force === undefined ? el.classList.contains("hidden") : !!force;
+  el.classList.toggle("hidden", !on);
+  const adv = $("#lrcAdv");            // 微调按钮跟着一起展开，收起后不占一屏
+  if (adv) adv.classList.toggle("hidden", !on);
+  const b = $("#btnLrcCal");
+  if (b) b.classList.toggle("on", on);
+  if (on) renderLrcCal();
+}
+function renderLrcCal() {
+  const el = $("#lrcCal");
+  if (!el || el.classList.contains("hidden")) return;
+  const t = findTrack(APP.curId);
+  const lines = t && Array.isArray(t.lrc) ? t.lrc : [];
+  const line = APP.lrcIdx >= 0 && lines[APP.lrcIdx] ? lines[APP.lrcIdx] : null;
+  const l = $("#lrcCalLine");
+  if (l) l.textContent = line ? line.text : "（还没走到歌词行）";
+  const n = $("#lrcCalTime");
+  if (n) n.textContent = audio.src && isFinite(audio.currentTime)
+    ? "当前位置 " + fmtTime(Math.max(0, audio.currentTime - (APP.lrcOff || 0))) : "未播放";
+  const v = Number(APP.lrcOff) || 0;
+  const vv = $("#lrcCalVal");
+  if (vv) vv.textContent = (v > 0 ? "+" : "") + v.toFixed(1) + " 秒";
+  const s = $("#lrcCalSlider");
+  if (s && Math.abs(Number(s.value) - v) > 0.001) s.value = String(v);
+}
+function alignLrcToCurrentLine() {
+  const t = findTrack(APP.curId);
+  if (!t || !Array.isArray(t.lrc) || !t.lrc.length) { hint("这首歌还没有滚动歌词"); return; }
+  if (!audio.src || !isFinite(audio.currentTime)) { hint("先播放这首歌，再校准"); return; }
+  if (APP.lrcIdx < 0) { hint("等歌词唱到第一句，再点「以当前句校准」"); return; }
+  const off = calcLrcOff(audio.currentTime, t.lrc[APP.lrcIdx].t);
+  setLrcOff(off);
+  hint("已校准：偏移 " + (off > 0 ? "+" : "") + off.toFixed(1) + " 秒（只影响本机显示）", 4000);
+}
+function seekLrcLineStart() {
+  const t = findTrack(APP.curId);
+  if (!t || !Array.isArray(t.lrc) || APP.lrcIdx < 0) { hint("先让它唱到一句歌词"); return; }
+  if (!audio.src || !isFinite(audio.duration) || audio.duration <= 0) return;
+  APP.localIntentTs = Date.now();
+  audio.currentTime = Math.max(0, Math.min(audio.duration, t.lrc[APP.lrcIdx].t + (APP.lrcOff || 0)));
+  updateLyric(true);
+  onLocalAction();
+}
+
+function renderLyrics() {
+  const t = findTrack(APP.curId);
+  const lines = t && Array.isArray(t.lrc) && t.lrc.length ? t.lrc : null;
+  const plain = t && !lines && t.lrcText ? String(t.lrcText) : "";
+  APP.lrcIdx = -1;
+  if (!lines && !plain) {
+    UI.lyrics.innerHTML = "";
+    show(UI.lyrics, false);
+    const tools = $("#lrcTools");
+    if (tools) show(tools, false);
+    return;
+  }
+  if (lines) {
+    UI.lyrics.innerHTML = lines.map((l, i) => {
+      const tr = l.tr ? '<span class="lyrTr">' + esc(l.tr) + "</span>" : "";
+      if (l.words && l.words.length > 1) {
+        return '<div class="lyrLine wl" data-i="' + i + '" title="点一下跳到这句">' +
+          l.words.map((w) => '<span class="lyrWord" data-t="' + w.t + '">' + esc(w.text) + "</span>").join("") +
+          tr + "</div>";
+      }
+      return '<div class="lyrLine" data-i="' + i + '" title="点一下跳到这句"><span class="lyrFill">' + esc(l.text) + "</span>" + tr + "</div>";
+    }).join("");
+    show(UI.lyrics, true);
+    const tools = $("#lrcTools");
+    if (tools) show(tools, true);
+    renderLrcOff();
+    updateLyric(true);
+    return;
+  }
+  /* 只有纯文本歌词：能看，但没有时间轴，不自动滚动 */
+  UI.lyrics.innerHTML = plain.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
+    .map((l) => '<div class="lyrLine">' + esc(l) + "</div>").join("");
+  show(UI.lyrics, true);
+  const tools = $("#lrcTools");
+  if (tools) show(tools, false);
+}
+
+/* 播放页迷你歌词：当前句 + 下一句，点一下进歌词页 */
+function renderMiniLyr(t, idx) {
+  const box = $("#miniLyr");
+  if (!box) return;
+  if (!t || !Array.isArray(t.lrc) || !t.lrc.length || idx < 0 || !t.lrc[idx]) {
+    box.classList.add("hidden");
+    return;
+  }
+  box.classList.remove("hidden");
+  const a = $("#miniLyrNow"), b = $("#miniLyrNext");
+  if (a) a.textContent = t.lrc[idx].text || "";
+  if (b) b.textContent = (t.lrc[idx + 1] && t.lrc[idx + 1].text) || "";
+}
+
+function updateLyric(force) {
+  const t = findTrack(APP.curId);
+  if (!t || !Array.isArray(t.lrc) || !t.lrc.length) {
+    if (UI.stageLyr) UI.stageLyr.textContent = "";
+    renderMiniLyr(t, -1);
+    return;
+  }
+  if (!audio.src) return;
+  const cur = audio.currentTime - (APP.lrcOff || 0);
+  let idx = -1;
+  for (let i = 0; i < t.lrc.length; i++) {
+    if (t.lrc[i].t <= cur + 0.05) idx = i;
+    else break;
+  }
+  renderMiniLyr(t, idx);
+  if (UI.stageLyr) UI.stageLyr.textContent = idx >= 0 ? t.lrc[idx].text : "";
+  if (!UI.lyrics.children.length) return;
+  const rows = UI.lyrics.querySelectorAll(".lyrLine");
+  if (idx !== APP.lrcIdx || force) {
+    APP.lrcIdx = idx;
+    rows.forEach((el, i) => {
+      const on = i === idx;
+      el.classList.toggle("active", on);
+      if (!on) {
+        el.style.setProperty("--p", "0%");
+        el.querySelectorAll(".lyrWord").forEach((w) => w.classList.remove("done", "now"));
+      }
+    });
+    if (idx >= 0 && rows[idx] && UI.lyrics.clientHeight > 0) {
+      /* 只滚歌词框自己的 scrollTop。用 scrollIntoView 会把外层整页一起滚动，
+         用户滑上去看封面/设置时，下一句歌词一来页面就被拽回歌词区 */
+      const box = UI.lyrics;
+      const br = box.getBoundingClientRect();
+      const rr = rows[idx].getBoundingClientRect();
+      const target = box.scrollTop + (rr.top - br.top) - (br.height - rr.height) / 2;
+      const max = Math.max(0, box.scrollHeight - box.clientHeight);
+      try { box.scrollTo({ top: Math.max(0, Math.min(max, target)), behavior: "smooth" }); }
+      catch (e) { box.scrollTop = Math.max(0, Math.min(max, target)); }
+    }
+  }
+  /* 按「这一行到下个时间戳」的进度，逐字把字染亮 */
+  if (idx >= 0 && rows[idx]) {
+    const start = t.lrc[idx].t;
+    const next = idx + 1 < t.lrc.length ? t.lrc[idx + 1].t : start + 4;
+    const span = Math.max(0.5, next - start);
+    const pct = Math.max(0, Math.min(100, ((cur - start) / span) * 100));
+    const fill = rows[idx].querySelector(".lyrFill");
+    if (fill) fill.style.setProperty("--p", pct.toFixed(1) + "%");
+    /* 逐字歌词：已唱过的字变亮，当前字用强调色 */
+    const ws = rows[idx].querySelectorAll(".lyrWord");
+    if (ws.length) {
+      let lastOn = -1;
+      for (let i = 0; i < ws.length; i++) {
+        if (Number(ws[i].getAttribute("data-t")) <= cur + 0.02) lastOn = i;
+      }
+      ws.forEach((el, i) => {
+        el.classList.toggle("done", i < lastOn);
+        el.classList.toggle("now", i === lastOn);
+      });
+    }
+    const cbar = $("#lrcCalBarFill");
+    if (cbar) cbar.style.width = pct.toFixed(1) + "%";
+  }
+  renderLrcCal();
+}
+
+/* 把匹配/手动的歌词装到指定歌曲上，并同步给对方 */
+function applyLrcHit(t, text, synced, silent) {
+  if (!t || !text) return false;
+  let payload = String(text);
+  if (synced) {
+    const lines = parseLrc(payload);
+    if (!lines.length) return false;
+    t.lrc = lines;
+    t.lrcText = "";
+    payload = lrcTextOf(t);
+  } else {
+    t.lrc = null;
+    t.lrcText = payload.trim();
+  }
+  saveTrack(t);
+  if (t.id === APP.curId) renderLyrics();
+  renderPlaylist();
+  publish({ k: "lrc", from: APP.me, id: t.id, plain: !synced, name: t.name, size: t.size || 0, text: payload });
+  if (!silent) hint(synced ? "歌词已加上，对方也会看到" : "歌词已加上（纯文本，不滚动），对方也会看到");
+  return true;
+}
+
+function applyLrcText(text) {
+  const t = findTrack(APP.curId);
+  if (!t) { hint("先在歌单里点一首歌，再给它加歌词"); return; }
+  if (!applyLrcHit(t, text, true, true)) { hint("没解析出歌词，看看是不是标准 [mm:ss] 格式的 .lrc"); return; }
+  hint("歌词已加上（" + t.lrc.length + " 行），对方也会看到");
+}
+
+/* ---------- 在线歌词自动匹配（LRCLIB 公开接口：多候选 + 智能挑选 + 纯文本兜底） ---------- */
+const LRC_MIN_SCORE = 0.7;
+const LRC_VER_WORD = /^(live|现场版?|演唱会版?|伴奏|纯音乐|翻唱|cover|remix|dj版?|demo|试听版?|片段|完整版?|无损|高音质|hq|hd|acoustic|清唱|合唱版?|对唱版?|混音|重制版?|新版|女声版|男声版|粤语版?|国语版?|英文版?|日语版?|台版|港版|剧场版?|演奏版?|慢摇|抖音版?)$/i;
+
+function isVerWord(s) {
+  return LRC_VER_WORD.test(String(s || "").trim().replace(/[\s·._\-()（）]/g, ""));
+}
+
+/* 只按分隔符切「歌手-歌名」，不把英文名里的连字符（G-Eazy）切坏 */
+function lrcSplitParts(s) {
+  const txt = String(s || "");
+  let parts = txt.split(/\s+[-–—－]\s*|\s*[-–—－]\s+/).filter(Boolean);
+  if (parts.length !== 2 && parts.length !== 3 && /[\u4e00-\u9fa5]/.test(txt)) {
+    parts = txt.split(/\s*[-–—－]\s*/).filter(Boolean);
+  }
+  parts = parts.map((x) => x.trim()).filter(Boolean);
+  return parts.length === 2 || parts.length === 3 ? parts : null;
+}
+
+/* 从文件名生成多个「歌名+歌手」候选：01.、艺人-歌名、歌名-艺人、【歌手】、括号版本词、feat.、繁简体 */
+function lyricCandidates(name) {
+  const raw = String(name || "").replace(/\.(mp3|m4a|aac|flac|wav|ogg|oga|opus|wma|ape|mka|amr|mp4)$/i, "").trim();
+  const brs = [];
+  const base = raw
+    .replace(/【([^】]{1,24})】/g, (m, s) => { brs.push(s); return " "; })
+    .replace(/\[([^\]]{1,24})\]/g, (m, s) => { brs.push(s); return " "; })
+    .replace(/[（(]([^)）]{1,24})[)）]/g, (m, s) => { brs.push(s); return " "; })
+    .replace(/^\s*\d{1,3}\s*[.、,，_\-–—\s]+/, "")
+    .replace(/[_]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const noFeat = base.replace(/\s*(?:feat\.?|ft\.?|with)\s+.*$/i, "").trim();
+  const out = [];
+  const seen = Object.create(null);
+  const push = (title, artist) => {
+    const tt = String(title || "").trim(), aa = String(artist || "").trim();
+    if (!tt || tt.length > 80) return;
+    [false, true].forEach((simp) => {
+      const t2 = simp ? toSimp(tt) : tt;
+      const a2 = simp ? toSimp(aa) : aa;
+      const key = (t2 + "|" + a2).toLowerCase();
+      if (key in seen) return;
+      seen[key] = 1;
+      out.push({ title: t2, artist: a2 });
+    });
+  };
+  const artists = brs.filter((s) => s && s.length <= 20 && !isVerWord(s));
+  if (artists.length) push(base, artists[0]);
+  const parts = lrcSplitParts(base);
+  if (parts) {
+    const put2 = (a, b) => {
+      /* 「歌名」通常比「歌手」长：让长的那个先当歌名，减少一次反向搜索 */
+      if (a.length >= b.length) { push(a, b); push(b, a); }
+      else { push(b, a); push(a, b); }
+    };
+    if (parts.length === 2) {
+      put2(parts[0], parts[1]);
+    } else {
+      push(parts[1], parts[0]);
+      push(parts[2], parts[1]);
+      push(parts[0], parts[1]);
+      push(parts[1], parts[2]);
+    }
+  }
+  push(noFeat || base, "");
+  push(base, "");
+  return out.slice(0, 10);
+}
+
+function fetchJsonRes(url, ms) {
+  return new Promise((res) => {
+    let done = false;
+    const finish = (v) => { if (!done) { done = true; res(v); } };
+    const ctl = typeof AbortController === "function" ? new AbortController() : null;
+    const timer = setTimeout(() => {
+      try { if (ctl) ctl.abort(); } catch (e) {}
+      finish({ ok: false, status: 0, data: null });
+    }, ms || 8000);
+    try {
+      const opt = { headers: { Accept: "application/json" } };
+      if (ctl) opt.signal = ctl.signal;
+      fetch(url, opt)
+        .then((r) => {
+          const status = r ? r.status : 0;
+          if (!r || !r.ok) { clearTimeout(timer); finish({ ok: false, status: status, data: null }); return null; }
+          return r.json().then((j) => { clearTimeout(timer); finish({ ok: true, status: status, data: j }); });
+        })
+        .catch(() => { clearTimeout(timer); finish({ ok: false, status: 0, data: null }); });
+    } catch (e) { clearTimeout(timer); finish({ ok: false, status: 0, data: null }); }
+  });
+}
+
+function lrcSim(a, b) {
+  const x = normTxt(a), y = normTxt(b);
+  if (!x || !y) return 0;
+  if (x === y) return 1;
+  if (x.indexOf(y) >= 0 || y.indexOf(x) >= 0) return 0.9;
+  return simRatio(x, y);
+}
+
+/* 歌名像不像（0~1，低于 0.62 直接不算）+ 歌手 + 时长接近程度，综合打分 */
+function lrcScoreOf(item, cand, dur) {
+  let ts = lrcSim(item.trackName, cand.title);
+  let as = cand.artist ? lrcSim(item.artistName, cand.artist) : 0.5;
+  /* 文件名顺序猜错时（歌名-歌手 / 歌手-歌名 都试过），把歌名和歌手交换再算一次，
+     否则明明搜到的是同一首歌，也会因为角色对调被判 0 分 */
+  if (cand.artist) {
+    const ts2 = lrcSim(item.trackName, cand.artist);
+    const as2 = lrcSim(item.artistName, cand.title);
+    if (ts2 * 0.65 + as2 * 0.35 > ts * 0.65 + as * 0.35) { ts = ts2; as = as2; }
+  }
+  if (ts < 0.62) return 0;
+  let ds = 0.5;
+  const d0 = Number(dur) || 0, d1 = Number(item.duration) || 0;
+  if (d0 > 0 && d1 > 0) {
+    const diff = Math.abs(d1 - d0);
+    ds = diff <= 2 ? 1 : diff <= 8 ? 0.75 : diff <= 20 ? 0.4 : 0;
+  }
+  let s = ts * 0.5 + as * 0.3 + ds * 0.2;
+  if (item.syncedLyrics) s += 0.06;
+  if (item.instrumental) s -= 0.4;
+  if (!item.syncedLyrics && !item.plainLyrics) s = 0;
+  /* 歌手过滤：设了「只看这位歌手」时，同名不同人的版本降权 */
+  const af = String(APP.lrcArtist || "").trim();
+  if (af && item.artistName) {
+    const am = lrcSim(item.artistName, af);
+    if (am >= 0.6) s += 0.1;
+    else if (am < 0.25) s -= 0.15;
+  }
+  return Math.min(1, s);
+}
+
+/* 礼貌限速：两次请求至少间隔 450ms，遇到 429 等 3 秒重试一次 */
+let _lrcAt = 0;
+async function lrcSearchOnce(url) {
+  for (let i = 0; i < 2; i++) {
+    const wait = Math.max(0, 450 - (Date.now() - _lrcAt));
+    if (wait) await new Promise((r) => setTimeout(r, wait));
+    _lrcAt = Date.now();
+    const res = await fetchJsonRes(url, 8000);
+    if (res.status === 429) { await new Promise((r) => setTimeout(r, 3000)); continue; }
+    if (!res.ok) return [];
+    return Array.isArray(res.data) ? res.data : [];
+  }
+  return [];
+}
+
+/* ---------- 多源歌词搜索：LRCLIB（同步）+ lyrics.ovh / Lyrist（纯文本兜底） ---------- */
+const LRC_SRC = { lrclib: "LRCLIB", ovh: "lyrics.ovh", lyrist: "Lyrist" };
+
+function lrcNormItem(source, title, artist, dur, syncedText, plainText) {
+  return {
+    trackName: title || "", artistName: artist || "", duration: Number(dur) || 0,
+    syncedLyrics: syncedText || "", plainLyrics: plainText || "", source,
+  };
+}
+
+/* 搜歌词框里「歌手 - 歌名」写法也能拆开 */
+function lrcParseQuery(q) {
+  const s = String(q || "").trim();
+  const m = s.match(/^(.{1,40}?)\s+[-–—]\s+(.+)$/);
+  if (m) return { artist: m[1].trim(), title: m[2].trim() };
+  return { artist: "", title: s };
+}
+
+async function lrcSrcLrclib(title, artist) {
+  const out = [];
+  const seen = Object.create(null);
+  const add = (arr) => {
+    (arr || []).forEach((x) => {
+      if (!x || !x.trackName) return;
+      const key = String(x.id || x.trackName + "|" + x.artistName + "|" + x.duration);
+      if (seen[key]) return;
+      seen[key] = 1;
+      out.push(lrcNormItem("lrclib", x.trackName, x.artistName, x.duration, x.syncedLyrics, x.plainLyrics));
+      if (x.instrumental) out[out.length - 1].instrumental = true;
+    });
+  };
+  const u1 = "https://lrclib.net/api/search?track_name=" + encodeURIComponent(title) +
+    (artist ? "&artist_name=" + encodeURIComponent(artist) : "");
+  add(await lrcSearchOnce(u1));
+  if (!out.length) {
+    const q = (title + " " + artist).trim();
+    add(await lrcSearchOnce("https://lrclib.net/api/search?q=" + encodeURIComponent(q)));
+  }
+  return out;
+}
+
+/* lyrics.ovh：先搜出「歌名 + 歌手」，再取歌词（纯文本） */
+async function lrcSrcOvh(title, artist) {
+  const out = [];
+  const picks = [];
+  if (artist) picks.push({ title, artist });
+  const sug = await fetchJsonRes("https://api.lyrics.ovh/suggest/" + encodeURIComponent(title), 7000);
+  if (sug.ok && sug.data && Array.isArray(sug.data.data)) {
+    sug.data.data.slice(0, 3).forEach((x) => {
+      const ti = x && x.title ? String(x.title) : "";
+      const ar = x && x.artist && x.artist.name ? String(x.artist.name) : "";
+      if (ti && ar) picks.push({ title: ti, artist: ar });
+    });
+  }
+  const seen = Object.create(null);
+  for (const p of picks.slice(0, 3)) {
+    const key = (p.title + "|" + p.artist).toLowerCase();
+    if (seen[key]) continue;
+    seen[key] = 1;
+    if (artist && lrcSim(p.artist, artist) < 0.42) continue;
+    const r = await fetchJsonRes("https://api.lyrics.ovh/v1/" +
+      encodeURIComponent(p.artist) + "/" + encodeURIComponent(p.title), 8000);
+    if (!r.ok || !r.data || !r.data.lyrics) continue;
+    out.push(lrcNormItem("ovh", p.title, p.artist, 0, "", r.data.lyrics));
+    if (out.length >= 2) break;
+    await new Promise((res) => setTimeout(res, 200));
+  }
+  return out;
+}
+
+/* Lyrist（纯文本，歌手可选） */
+async function lrcSrcLyrist(title, artist) {
+  const out = [];
+  const url = "https://lyrist.vercel.app/api/" + encodeURIComponent(title) +
+    (artist ? "/" + encodeURIComponent(artist) : "");
+  const r = await fetchJsonRes(url, 7000);
+  if (!r.ok || !r.data || !r.data.lyrics) return out;
+  out.push(lrcNormItem("lyrist", r.data.title || title, r.data.artist || artist || "", 0, "", r.data.lyrics));
+  return out;
+}
+
+/* 三源并发搜索，按歌词内容去重 */
+async function lrcSearchAllSources(title, artist) {
+  const lists = await Promise.all([
+    lrcSrcLrclib(title, artist).catch(() => []),
+    lrcSrcOvh(title, artist).catch(() => []),
+    lrcSrcLyrist(title, artist).catch(() => []),
+  ]);
+  const seen = Object.create(null);
+  const out = [];
+  lists.forEach((arr) => (arr || []).forEach((x) => {
+    const text = String(x.syncedLyrics || x.plainLyrics || "").trim();
+    if (!text) return;
+    const key = (normTxt(x.trackName) + "|" + normTxt(x.artistName) + "|" +
+      normTxt(text).slice(0, 60)).toLowerCase();
+    if (seen[key]) return;
+    seen[key] = 1;
+    out.push(x);
+  }));
+  return out;
+}
+
+/* 为一首歌找最合适的歌词：逐个候选搜，按歌名/歌手/时长综合挑，最后关键词兜底 */
+async function matchLyricForTrack(t) {
+  if (!t) return null;
+  const cands = lyricCandidates(t.name);
+  if (!cands.length) return null;
+  const dur = Number(t.dur) || (t.id === APP.curId ? Number(audio.duration) || 0 : 0) || 0;
+  let best = null, bs = 0;
+  const consider = (arr, cand) => {
+    (arr || []).forEach((item) => {
+      if (!item || !item.trackName) return;
+      const s = lrcScoreOf(item, cand, dur);
+      if (s > bs) { bs = s; best = item; }
+    });
+  };
+  /* 1) LRCLIB：按文件名生成的候选逐个搜（最多 6 个，兼顾速度） */
+  let tried = 0;
+  for (const c of cands) {
+    if (tried >= 6) break;
+    tried++;
+    consider(await lrcSrcLrclib(c.title, c.artist), c);
+    if (bs >= 0.9) break;
+  }
+  /* 2) LRCLIB 没找到高分版本时，再问 lyrics.ovh / Lyrist 两个纯文本源（试前 2 个带歌手的候选） */
+  if (!best || bs < 0.9) {
+    const pcs = [];
+    for (const c of cands) {
+      if (!c.artist) continue;
+      pcs.push(c);
+      if (pcs.length >= 2) break;
+    }
+    if (!pcs.length && cands[0]) pcs.push(cands[0]);
+    for (const pc of pcs) {
+      const lists = await Promise.all([
+        lrcSrcOvh(pc.title, pc.artist).catch(() => []),
+        lrcSrcLyrist(pc.title, pc.artist).catch(() => []),
+      ]);
+      lists.forEach((arr) => consider(arr, pc));
+      if (bs >= 0.9) break;
+    }
+  }
+  /* 3) 关键词兜底：用候选里的纯歌名搜，比拿整串文件名更准（歌名-歌手也能命中） */
+  if (!best || bs < LRC_MIN_SCORE) {
+    const kws = [];
+    cands.forEach((c) => {
+      const k = String(c.title || "").trim();
+      if (k && kws.indexOf(k) < 0) kws.push(k);
+    });
+    for (const kw of kws.slice(0, 3)) {
+      const arr = await lrcSearchOnce("https://lrclib.net/api/search?q=" + encodeURIComponent(kw));
+      const norm = (arr || []).map((x) =>
+        lrcNormItem("lrclib", x.trackName, x.artistName, x.duration, x.syncedLyrics, x.plainLyrics));
+      cands.forEach((c) => consider(norm, c));
+      if (bs >= 0.9) break;
+    }
+  }
+  if (!best || bs < LRC_MIN_SCORE) return null;
+  const text = String(best.syncedLyrics || best.plainLyrics || "").trim();
+  if (!text) return null;
+  return { text, synced: !!best.syncedLyrics, item: best, score: bs };
+}
+
+/* ---------- 歌词搜索抽屉：多源结果 + 歌手过滤 ---------- */
+const LRC_ARTIST_KEY = "duet_lrcArtist_v1";
+let _lrcHits = [];
+let _lrcSearchSeq = 0;
+try { APP.lrcArtist = String(localStorage.getItem(LRC_ARTIST_KEY) || ""); } catch (e) { APP.lrcArtist = ""; }
+
+function setLrcSearchStatus(text, state) {
+  const s = $("#lrcSearchText");
+  if (s) s.textContent = text;
+  const d = $("#lrcSearchDot");
+  if (d) d.className = "dot" + (state ? " " + state : "");
+}
+
+function renderLrcResults(items, msg, state) {
+  _lrcHits = items || [];
+  const box = $("#lrcResults");
+  if (box) {
+    box.innerHTML = _lrcHits.map((it, i) => {
+      const x = it.x || {};
+      const syn = !!x.syncedLyrics;
+      const dur = Number(x.duration) || 0;
+      return '<div class="lrcItem" data-i="' + i + '">' +
+        '<div class="liMain"><div class="liName">' + esc(x.trackName || "（无标题）") + "</div>" +
+        '<div class="liSub">' + esc(x.artistName || "未知歌手") + (dur ? " · " + fmtTime(dur) : "") +
+        " · 匹配 " + Math.round((it.score || 0) * 100) + "%</div></div>" +
+        '<div class="liTags"><span class="liTag ' + (syn ? "syn" : "") + '">' + (syn ? "同步" : "纯文本") + "</span>" +
+        '<span class="liTag src">' + esc(LRC_SRC[x.source] || "在线") + "</span></div></div>";
+    }).join("");
+  }
+  setLrcSearchStatus(msg || "", state || "");
+}
+
+function openLrcSheet() {
+  const t = findTrack(APP.curId);
+  const q = $("#lrcQ");
+  if (q) q.value = t ? biPretty(t.name) : "";
+  const a = $("#lrcArtist");
+  if (a) a.value = APP.lrcArtist || "";
+  const nm = $("#lrcCurName");
+  if (nm) nm.textContent = t ? "当前歌曲：" + biPretty(t.name) : "先点一首歌，再搜歌词";
+  const tag = $("#lrcCurTag");
+  if (tag) tag.textContent = t ? ((Array.isArray(t.lrc) && t.lrc.length) || t.lrcText ? "已有歌词" : "无歌词") : "";
+  /* 把当前歌词放进粘贴框，方便直接改错字/调时间轴 */
+  const paste = $("#lrcPaste");
+  if (paste) paste.value = t ? (lrcTextOf(t) || String(t.lrcText || "")) : "";
+  renderLrcResults([], t ? "点「搜索」查三个源，或直接「自动选最佳」" : "先回到播放页点一首歌", "");
+  openSheet("lrc");
+  if (t) runLrcSearch();
+}
+
+async function runLrcSearch() {
+  const t = findTrack(APP.curId);
+  const qEl = $("#lrcQ"), aEl = $("#lrcArtist");
+  const rawQ = String((qEl && qEl.value) || "").trim() || (t ? biPretty(t.name) : "");
+  if (!rawQ) { setLrcSearchStatus("先输入歌名再搜索", "warn"); return; }
+  const filter = String((aEl && aEl.value) || "").trim();
+  APP.lrcArtist = filter;
+  try { localStorage.setItem(LRC_ARTIST_KEY, filter); } catch (e) {}
+  const pq = lrcParseQuery(rawQ);
+  const title = pq.title || rawQ;
+  const artist = filter || pq.artist || "";
+  const seq = ++_lrcSearchSeq;
+  renderLrcResults([], "正在多源搜索「" + title + "」…", "warn");
+  const wrap = $("#lrcSearchProg"), bar = $("#lrcSearchProgBar");
+  if (wrap) wrap.classList.remove("hidden");
+  if (bar) bar.style.width = "35%";
+  let list = [];
+  try { list = await lrcSearchAllSources(title, artist); } catch (e) {}
+  if (seq !== _lrcSearchSeq) return;
+  if (bar) bar.style.width = "100%";
+  setTimeout(() => { if (wrap && seq === _lrcSearchSeq) wrap.classList.add("hidden"); }, 500);
+  const dur = t ? (Number(t.dur) || 0) : 0;
+  const scored = [];
+  (list || []).forEach((x) => {
+    if (artist && lrcSim(x.artistName || "", artist) < 0.42) return;
+    let s = lrcScoreOf(x, { title, artist }, dur);
+    if (!s) s = lrcSim(x.trackName, title) * 0.8;
+    if (!s) return;
+    if (x.syncedLyrics) s = Math.min(1, s + 0.05);
+    scored.push({ x, score: s });
+  });
+  scored.sort((a, b) => b.score - a.score ||
+    (b.x.syncedLyrics ? 1 : 0) - (a.x.syncedLyrics ? 1 : 0));
+  const top = scored.slice(0, 24);
+  if (!top.length) {
+    renderLrcResults([], "没搜到匹配的歌词；换个歌名，或清空歌手过滤再试", "err");
+    return;
+  }
+  const nSyn = top.filter((z) => z.x.syncedLyrics).length;
+  renderLrcResults(top, "找到 " + top.length + " 条（同步 " + nSyn + " 条），点一条即可套用", "ok");
+}
+
+function applyLrcResult(i) {
+  const hit = _lrcHits[i];
+  const t = findTrack(APP.curId);
+  if (!hit || !t) return;
+  const text = String((hit.x && (hit.x.syncedLyrics || hit.x.plainLyrics)) || "").trim();
+  const synced = !!(hit.x && hit.x.syncedLyrics);
+  if (!text || !applyLrcHit(t, text, synced, false)) {
+    setLrcSearchStatus("这条歌词是空的，换一条试试", "err");
+    return;
+  }
+  document.querySelectorAll("#lrcResults .lrcItem").forEach((el) => {
+    el.classList.toggle("cur", Number(el.getAttribute("data-i")) === i);
+  });
+  const tag = $("#lrcCurTag");
+  if (tag) tag.textContent = "已有歌词";
+  setLrcSearchStatus("已套用「" + ((hit.x && hit.x.trackName) || t.name) + "」的" +
+    (synced ? "滚动" : "纯文本") + "歌词", "ok");
+}
+
+async function runLrcBest() {
+  const t = findTrack(APP.curId);
+  if (!t) { setLrcSearchStatus("先点一首歌，再找歌词", "warn"); return; }
+  setLrcSearchStatus("正在三个源里找最合适的歌词…", "warn");
+  const wrap = $("#lrcSearchProg"), bar = $("#lrcSearchProgBar");
+  if (wrap) wrap.classList.remove("hidden");
+  if (bar) bar.style.width = "60%";
+  let hit = null;
+  try { hit = await matchLyricForTrack(t); } catch (e) {}
+  if (bar) bar.style.width = "100%";
+  setTimeout(() => { if (wrap) wrap.classList.add("hidden"); }, 500);
+  if (!hit) { setLrcSearchStatus("没找到合适的歌词；换歌名或选手动 .lrc", "err"); return; }
+  if (applyLrcHit(t, hit.text, hit.synced, false)) {
+    setLrcSearchStatus("已用「" + (hit.item.trackName || t.name) + "」的" +
+      (hit.synced ? "滚动" : "纯文本") + "歌词（对方也会看到）", "ok");
+    renderLrcResults(_lrcHits, "已套用最佳结果，也可以继续从下面挑别的", "ok");
+    closeSheets();
+  }
+}
+
+/* ---------- 整单批量：找歌词 / 补全歌词+封面 ---------- */
+const LRC_JOB = { busy: false, stop: false };
+const FILL_JOB = { busy: false, stop: false };
+
+function lrcMissingList(list) {
+  return (list || []).filter((t) => t && t.url &&
+    !(Array.isArray(t.lrc) && t.lrc.length) && !t.lrcText);
+}
+
+function refreshFillInfo() {
+  const el = $("#fillDesc");
+  if (!el) return;
+  const list = activeTracks().filter((t) => t && t.url);
+  if (!list.length) { el.textContent = "当前列表还没有歌"; return; }
+  const nl = lrcMissingList(list).length;
+  const nc = list.filter((t) => !t.coverUrl).length;
+  el.textContent = nl || nc
+    ? "按当前列表：缺歌词 " + nl + " 首，缺封面 " + nc + " 首"
+    : "歌词和封面都齐了";
+}
+
+/* 当前列表里所有缺歌词的歌依次找；再点按钮可中途停止 */
+async function runLyricBatch() {
+  if (LRC_JOB.busy) { LRC_JOB.stop = true; hint("正在停止整单找歌词…", 3000); return; }
+  const todo = lrcMissingList(activeTracks());
+  if (!todo.length) { hint("当前列表里的歌都已经有歌词了"); return; }
+  LRC_JOB.busy = true;
+  LRC_JOB.stop = false;
+  const btn = $("#btnLrcAll");
+  const oldText = btn ? btn.textContent : "整单找歌词";
+  const bar = $("#lrcAllProg"), fill = $("#lrcAllProgBar");
+  if (bar) bar.classList.remove("hidden");
+  if (fill) fill.style.width = "0%";
+  let ok = 0, synced = 0;
+  try {
+    for (let i = 0; i < todo.length; i++) {
+      if (LRC_JOB.stop) break;
+      const t = todo[i];
+      if (btn) btn.textContent = "停止（" + (i + 1) + "/" + todo.length + "）";
+      if (fill) fill.style.width = ((i / todo.length) * 100).toFixed(1) + "%";
+      hint("正在找歌词 " + (i + 1) + "/" + todo.length + "：" + biPretty(t.name), 9000);
+      const hit = await matchLyricForTrack(t);
+      if (hit && applyLrcHit(t, hit.text, hit.synced, true)) { ok++; if (hit.synced) synced++; }
+      await new Promise((r) => setTimeout(r, 300));
+    }
+  } finally {
+    LRC_JOB.busy = false;
+    if (btn) btn.textContent = oldText;
+    if (fill) fill.style.width = "100%";
+    setTimeout(() => { if (bar && !LRC_JOB.busy) bar.classList.add("hidden"); }, 1500);
+  }
+  hint("整单歌词：缺 " + todo.length + " 首，成功 " + ok + " 首（滚动 " + synced +
+    "，纯文本 " + (ok - synced) + "）" + (LRC_JOB.stop ? "，已手动停止" : ""), 8000);
+  refreshFillInfo();
+}
+
+function findLyricsAll() { return runLyricBatch(); }
+
+/* 整单补全：先补歌词，再补封面；设置页和播放页都能触发 */
+async function completeAllTracks() {
+  if (FILL_JOB.busy) { FILL_JOB.stop = true; hint("正在停止补全…", 3000); return; }
+  const list = activeTracks().filter((t) => t && t.url);
+  const needLrc = lrcMissingList(list);
+  const needCov = list.filter((t) => !t.coverUrl);
+  if (!needLrc.length && !needCov.length) { hint("当前列表的歌词和封面都齐了"); return; }
+  FILL_JOB.busy = true;
+  FILL_JOB.stop = false;
+  const wrap = $("#fillProg"), fill = $("#fillProgBar");
+  const desc = $("#fillDesc");
+  const btn1 = $("#btnFillAll"), btn2 = $("#btnFillAll2");
+  if (wrap) wrap.classList.remove("hidden");
+  if (fill) fill.style.width = "0%";
+  if (btn1) btn1.textContent = "停止";
+  if (btn2) btn2.textContent = "点击停止补全";
+  const total = needLrc.length + needCov.length;
+  let done = 0, okL = 0, okC = 0;
+  const tick = (text) => {
+    done++;
+    if (fill) fill.style.width = ((done / total) * 100).toFixed(1) + "%";
+    if (desc) desc.textContent = text;
+  };
+  try {
+    for (let i = 0; i < needLrc.length; i++) {
+      if (FILL_JOB.stop) break;
+      const t = needLrc[i];
+      const hit = await matchLyricForTrack(t);
+      if (hit && applyLrcHit(t, hit.text, hit.synced, true)) okL++;
+      tick("补歌词 " + (i + 1) + "/" + needLrc.length + "：" + biPretty(t.name));
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    for (let i = 0; i < needCov.length; i++) {
+      if (FILL_JOB.stop) break;
+      const t = needCov[i];
+      try {
+        await resolveCover(t);
+        if (t.coverUrl) okC++;
+      } catch (e) {}
+      tick("补封面 " + (i + 1) + "/" + needCov.length + "：" + biPretty(t.name));
+      await new Promise((r) => setTimeout(r, 280));
+    }
+  } finally {
+    FILL_JOB.busy = false;
+    if (btn1) btn1.textContent = "补全";
+    if (btn2) btn2.textContent = "整单补全歌词+封面";
+    if (fill) fill.style.width = "100%";
+    setTimeout(() => { if (wrap && !FILL_JOB.busy) wrap.classList.add("hidden"); }, 1800);
+    refreshFillInfo();
+  }
+  hint("整单补全：歌词 " + okL + "/" + needLrc.length + "，封面 " + okC + "/" + needCov.length +
+    (FILL_JOB.stop ? "（已停止）" : ""), 8000);
+}
+
+/* ===================== 曲库体检 ===================== */
+const CHECK_JOB = { busy: false };
+function checkDupGroups(list) {
+  const map = new Map();
+  (list || []).forEach((t) => {
+    const k = String(t.name || "").trim().toLowerCase();
+    if (!k) return;
+    if (!map.has(k)) map.set(k, []);
+    map.get(k).push(t);
+  });
+  const out = [];
+  map.forEach((arr) => { if (arr.length > 1) out.push(arr); });
+  return out;
+}
+function checkDeadList(list) {
+  return (list || []).filter((t) => t && (t.missing || (!t.url && !t.ref && !t.blob)));
+}
+function checkReport() {
+  const list = APP.lib.slice();
+  return {
+    list: list,
+    dead: checkDeadList(list),
+    dups: checkDupGroups(list),
+    nolrc: list.filter((t) => !(Array.isArray(t.lrc) && t.lrc.length) && !t.lrcText),
+    nocover: list.filter((t) => !t.coverUrl),
+  };
+}
+function renderCheck() {
+  const box = $("#chkStats"), listBox = $("#chkList");
+  if (!box || !listBox) return;
+  const r = checkReport();
+  const chip = (n, label) => '<span class="chip' + (n ? " on" : "") + '">' + label + " " + n + "</span>";
+  box.innerHTML = chip(r.list.length, "曲库") + chip(r.dead.length, "失效") +
+    chip(r.dups.length, "重复组") + chip(r.nolrc.length, "缺歌词") + chip(r.nocover.length, "缺封面");
+  const rows = [];
+  const deadIds = new Set(r.dead.map((t) => t.id));
+  r.dead.slice(0, 20).forEach((t) => rows.push('<div class="storRow"><span>失效 · ' +
+    esc(t.name) + '</span><b style="color:var(--err)">打不开</b></div>'));
+  r.dups.slice(0, 15).forEach((g) => rows.push('<div class="storRow"><span>重复 · ' +
+    esc(g[0].name) + "</span><b>" + g.length + " 份</b></div>"));
+  r.nolrc.slice(0, 20).forEach((t) => {
+    if (!deadIds.has(t.id)) rows.push('<div class="storRow"><span>缺歌词 · ' + esc(t.name) + "</span><b>—</b></div>");
+  });
+  r.nocover.slice(0, 20).forEach((t) => {
+    if (!deadIds.has(t.id)) rows.push('<div class="storRow"><span>缺封面 · ' + esc(t.name) + "</span><b>—</b></div>");
+  });
+  listBox.innerHTML = rows.length ? rows.join("")
+    : '<div class="plEmpty">曲库很干净，没有发现问题</div>';
+}
+function openCheck() { openSheet("check"); renderCheck(); }
+function checkDedup() {
+  const r = checkReport();
+  if (!r.dups.length) { hint("没有重复歌曲", 3000); return; }
+  let extra = 0;
+  r.dups.forEach((g) => { extra += g.length - 1; });
+  if (!confirm("发现 " + r.dups.length + " 组同名歌曲，共 " + extra + " 条多余记录。每组保留第一条，删掉其余的？")) return;
+  const drop = new Set();
+  r.dups.forEach((g) => g.slice(1).forEach((t) => drop.add(t.id)));
+  APP.lib = APP.lib.filter((t) => !drop.has(t.id));
+  drop.forEach((id) => dropTrackRec(localId(id)));
+  saveOrder();
+  renderPlaylist();
+  renderCheck();
+  toast("已移除 " + drop.size + " 条重复记录");
+}
+function checkDead() {
+  const r = checkReport();
+  const ids = r.dead.filter((t) => !t.ref).map((t) => t.id);
+  if (!ids.length) { hint("没有可清理的失效记录", 3000); return; }
+  if (!confirm("清理 " + ids.length + " 条打不开、又没有文件位置的记录？有文件位置的会保留，方便重新选文件。")) return;
+  const gone = new Set(ids);
+  APP.lib = APP.lib.filter((t) => !gone.has(t.id));
+  ids.forEach((id) => dropTrackRec(localId(id)));
+  saveOrder();
+  renderPlaylist();
+  renderCheck();
+  toast("已清理 " + ids.length + " 条");
+}
+async function checkFill() {
+  if (CHECK_JOB.busy) { hint("正在体检补全中…", 2500); return; }
+  const r = checkReport();
+  const needL = r.nolrc.filter((t) => t.url);
+  const needC = r.nocover.filter((t) => t.url);
+  if (!needL.length && !needC.length) { hint("歌词和封面都齐了", 3000); return; }
+  CHECK_JOB.busy = true;
+  const btn = $("#chkFill"), bar = $("#chkProg"), fill = $("#chkProgBar");
+  const oldText = btn ? btn.textContent : "";
+  if (bar) bar.classList.remove("hidden");
+  const total = needL.length + needC.length;
+  let done = 0, okL = 0, okC = 0;
+  const tick = (txt) => {
+    done++;
+    if (fill) fill.style.width = ((done / total) * 100).toFixed(1) + "%";
+    if (btn) btn.textContent = "补全中 " + done + "/" + total;
+    if (txt) hint(txt, 6000);
+  };
+  try {
+    for (let i = 0; i < needL.length; i++) {
+      const t = needL[i];
+      const hit = await matchLyricForTrack(t);
+      if (hit && applyLrcHit(t, hit.text, hit.synced, true)) okL++;
+      tick("补歌词 " + (i + 1) + "/" + needL.length + "：" + biPretty(t.name));
+      await new Promise((res) => setTimeout(res, 260));
+    }
+    for (let i = 0; i < needC.length; i++) {
+      const t = needC[i];
+      try { await resolveCover(t); if (t.coverUrl) okC++; } catch (e) {}
+      tick("补封面 " + (i + 1) + "/" + needC.length + "：" + biPretty(t.name));
+      await new Promise((res) => setTimeout(res, 280));
+    }
+  } finally {
+    CHECK_JOB.busy = false;
+    if (btn) btn.textContent = oldText || "补全歌词 + 封面";
+    if (fill) fill.style.width = "100%";
+    setTimeout(() => { if (bar && !CHECK_JOB.busy) bar.classList.add("hidden"); }, 1600);
+    renderCheck();
+  }
+  toast("体检补全完成：歌词 " + okL + "/" + needL.length + "，封面 " + okC + "/" + needC.length);
+}
+
+/* 自动找歌词：开播就查，下一首提前查；同一首 10 分钟内只试一次，避免反复打接口 */
+const _lrcBusy = new Set();
+async function autoLyric(t, quiet) {
+  /* 歌词接口只是几百字节的文本，弱网也照样自动查，不再因为 NETQ.slow 直接放弃 */
+  if (!t || !t.name) return;
+  if ((Array.isArray(t.lrc) && t.lrc.length) || t.lrcText) return;
+  if (_lrcBusy.has(t.id)) return;
+  if (Date.now() - (t._lrcTry || 0) < 10 * 60 * 1000) return;
+  t._lrcTry = Date.now();
+  _lrcBusy.add(t.id);
+  try {
+    const hit = await matchLyricForTrack(t);
+    if (hit) {
+      applyLrcHit(t, hit.text, hit.synced, true);
+      if (!quiet) {
+        hint(hit.synced
+          ? "已自动匹配歌词：" + (hit.item.trackName || t.name)
+          : "找到纯文本歌词：" + (hit.item.trackName || t.name) + "（不滚动）", 5000);
+      }
+    }
+  } catch (e) {
+    /* 网络异常不算「试过了」，下次开播还能再自动查 */
+    t._lrcTry = 0;
+  } finally { _lrcBusy.delete(t.id); }
+}
+
+/* ===================== 边听边聊 ===================== */
+APP.chatReply = null;   // 正在引用回复的那条消息 {name,text}
+
+const CHAT_KEY = "duet_chat_v1";        // 聊天记录（本机）
+const CHAT_NOTIFY_KEY = "duet.chat_notify";
+const CHAT_MAX = 80;                    // 最多保留 80 条
+const CHAT_IMG_KEEP = 8;                // 持久化时最多保留 8 张图片
+const CHAT_RECALL_MS = 2 * 60 * 1000;   // 2 分钟内可撤回
+try {
+  const n = JSON.parse(localStorage.getItem(CHAT_NOTIFY_KEY) || "null");
+  if (n && typeof n === "object") {
+    if (typeof n.vib === "boolean") APP.notify.vib = n.vib;
+    if (typeof n.snd === "boolean") APP.notify.snd = n.snd;
+  }
+} catch (e) {}
+
+function chatNewId() { return "c" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6); }
+function chatById(id) {
+  for (let i = APP.chatMsgs.length - 1; i >= 0; i--) {
+    if (APP.chatMsgs[i].id === id) return APP.chatMsgs[i];
+  }
+  return null;
+}
+let _chatQuotaWarned = false;
+function chatSave() {
+  try {
+    const arr = APP.chatMsgs.slice(-CHAT_MAX).map((m) => Object.assign({}, m));
+    /* 图片最占空间：只留最近 8 张，更早的标记为已清理 */
+    let imgs = 0;
+    for (let i = arr.length - 1; i >= 0; i--) {
+      if (!arr[i].img) continue;
+      imgs++;
+      if (imgs > CHAT_IMG_KEEP) { arr[i].img = ""; arr[i].imgGone = true; }
+    }
+    localStorage.setItem(CHAT_KEY, JSON.stringify(arr));
+  } catch (e) {
+    /* 空间不足：先丢掉图片再试一次，并明确告诉用户图片被清理了 */
+    try {
+      const hadImg = APP.chatMsgs.some((m) => m.img);
+      const arr = APP.chatMsgs.slice(-CHAT_MAX).map((m) =>
+        Object.assign({}, m, { img: "", imgGone: !!(m.img || m.imgGone) }));
+      localStorage.setItem(CHAT_KEY, JSON.stringify(arr));
+      if (hadImg && !_chatQuotaWarned) {
+        _chatQuotaWarned = true;
+        toast("本地空间快满了，聊天里较早的图片已自动清理", 4000);
+      }
+    } catch (e2) {
+      try { localStorage.removeItem(CHAT_KEY); } catch (e3) {}
+      if (!_chatQuotaWarned) {
+        _chatQuotaWarned = true;
+        toast("本地空间不足，聊天记录这次没能保存", 4000);
+      }
+    }
+  }
+}
+function chatLoad() {
+  try {
+    const arr = JSON.parse(localStorage.getItem(CHAT_KEY) || "[]");
+    return Array.isArray(arr)
+      ? arr.filter((m) => m && m.id && (m.text || m.img || m.imgGone || m.del)) : [];
+  } catch (e) { return []; }
+}
+function chatAvatar(rec) {
+  if (rec.mine) return APP.pf.avatar || AVATARS[rec.av] || defaultAvatar();
+  return AVATARS[rec.av] || defaultAvatar();
+}
+
+/* 一条消息 → DOM；撤回后显示为灰色占位 */
+function chatLineEl(rec) {
+  const mine = !!rec.mine;
+  const line = document.createElement("div");
+  line.className = "chatLine " + (mine ? "me" : "peer");
+  line.setAttribute("data-id", rec.id);
+  const ava = document.createElement("img");
+  ava.className = "chatAva";
+  ava.src = chatAvatar(rec);
+  ava.alt = "";
+  const el = document.createElement("div");
+  el.className = "chatMsg " + (mine ? "me" : "peer");
+  el.setAttribute("data-id", rec.id);
+  el.setAttribute("data-nm", mine ? (APP.pf.name || "我") : (rec.nm || "对方"));
+  if (rec.del) {
+    el.classList.add("chatTomb");
+    el.textContent = mine ? "你撤回了一条消息" : ((rec.nm || "对方") + "撤回了一条消息");
+    line.appendChild(el);
+    return line;
+  }
+  el.setAttribute("data-tx", rec.img ? "[图片]" : String(rec.text || "").slice(0, 60));
+  if (rec.quote && rec.quote.text) {
+    const q = document.createElement("div");
+    q.className = "chatQuote";
+    q.textContent = (rec.quote.name || "") + "：" + rec.quote.text;
+    el.appendChild(q);
+  }
+  if (rec.img) {
+    const im = document.createElement("img");
+    im.className = "chatImg";
+    im.src = rec.img;
+    im.alt = "图片";
+    el.appendChild(im);
+  } else if (rec.imgGone) {
+    const gone = document.createElement("div");
+    gone.className = "chatGone";
+    gone.textContent = "[图片已清理]";
+    el.appendChild(gone);
+  }
+  if (rec.text) {
+    const body = document.createElement("div");
+    body.textContent = rec.text;
+    el.appendChild(body);
+  }
+  if (mine) {
+    const ack = document.createElement("span");
+    ack.className = "chatAck";
+    ack.textContent = rec.read ? "已读" : "送达";
+    line.appendChild(ack);
+    line.appendChild(el);
+    line.appendChild(ava);
+  } else {
+    line.appendChild(ava);
+    line.appendChild(el);
+  }
+  return line;
+}
+
+function addChat(text, mine, fromId, quote, opt) {
+  if (!UI.chatList) return null;
+  const o = opt || {};
+  const body = String(text == null ? "" : text).slice(0, 200);
+  const img = (typeof o.img === "string" && o.img.indexOf("data:image/") === 0 && o.img.length < 400000)
+    ? o.img : "";
+  if (!body && !img) return null;
+  const rec = {
+    id: String(o.id || chatNewId()),
+    mine: !!mine,
+    text: body,
+    img: img,
+    ts: Number(o.ts) || Date.now(),
+    quote: (quote && quote.text)
+      ? { name: String(quote.name || "").slice(0, 20), text: String(quote.text).slice(0, 60) } : null,
+    read: !!o.read,
+    del: false,
+    nm: mine ? "" : String(o.nm || (fromId ? nameOf(fromId) : "对方")).slice(0, 20),
+    av: "",
+  };
+  if (!mine) {
+    /* 内置头像只存 key，避免把整段 SVG 写进 localStorage */
+    const pava = fromId ? peerPfOf(fromId).avatar : "";
+    const k = Object.keys(AVATARS).find((x) => AVATARS[x] === pava);
+    if (k) rec.av = k;
+  }
+  const old = chatById(rec.id);
+  if (old) return old;
+  const empty = UI.chatList.querySelector(".chatEmpty");
+  if (empty) empty.remove();
+  UI.chatList.appendChild(chatLineEl(rec));
+  while (UI.chatList.children.length > 40) UI.chatList.removeChild(UI.chatList.firstChild);
+  UI.chatList.scrollTop = UI.chatList.scrollHeight;
+  APP.chatMsgs.push(rec);
+  while (APP.chatMsgs.length > CHAT_MAX) APP.chatMsgs.shift();
+  chatSave();
+  /* 最近两条同步露在主界面，红点之外还能直接看到内容 */
+  APP.chatRecent.push({
+    name: mine ? (APP.pf.name || "我") : rec.nm,
+    text: (rec.text || (rec.img ? "[图片]" : "[图片已清理]")).slice(0, 80),
+  });
+  while (APP.chatRecent.length > 2) APP.chatRecent.shift();
+  renderChatPeek();
+  /* 弹幕屏：开了就把这条消息飘到播放页上 */
+  if (rec.text && danmuOn()) floatDanmu(rec.text, mine, mine ? "" : rec.nm);
+  return rec;
+}
+
+/* 刷新后把本机聊天记录放回消息面板 */
+function restoreChat() {
+  const arr = chatLoad();
+  if (!arr.length || !UI.chatList) return;
+  APP.chatMsgs = arr.slice(-CHAT_MAX);
+  const empty = UI.chatList.querySelector(".chatEmpty");
+  if (empty) empty.remove();
+  APP.chatMsgs.forEach((rec) => UI.chatList.appendChild(chatLineEl(rec)));
+  while (UI.chatList.children.length > 40) UI.chatList.removeChild(UI.chatList.firstChild);
+  UI.chatList.scrollTop = UI.chatList.scrollHeight;
+  APP.chatRecent = APP.chatMsgs.slice(-2).map((r) => ({
+    name: r.mine ? "我" : (r.nm || "对方"),
+    text: r.del ? "撤回了一条消息" : (r.img ? "[图片]" : (r.text || "[图片已清理]").slice(0, 80)),
+  }));
+  renderChatPeek();
+}
+
+/* 关键控制消息（撤回/已读）：多站冗余发出，用同一个 mid 去重 */
+function chatPublishCtl(msg) {
+  const m = Object.assign({}, msg);
+  if (!m.mid) m.mid = APP.me + "-" + (APP.midSeq++).toString(36);
+  if (!m.from) m.from = APP.me;
+  publish(m);
+  setTimeout(() => publish(m), 450);
+  setTimeout(() => publish(m), 1100);
+}
+
+/* 我看完了对方的哪些消息 → 回执（对方那边变「已读」） */
+function chatAckSend() {
+  const ids = [];
+  APP.chatMsgs.forEach((m) => {
+    if (!m.mine && !m.read && !m.del) { m.read = true; ids.push(m.id); }
+  });
+  if (!ids.length) return;
+  chatSave();
+  if (APP.room) chatPublishCtl({ k: "chatRead", ids: ids.slice(-30) });
+}
+function chatApplyRead(ids) {
+  let changed = false;
+  (Array.isArray(ids) ? ids : []).forEach((id) => {
+    const rec = chatById(String(id));
+    if (!rec || !rec.mine || rec.read) return;
+    rec.read = true;
+    changed = true;
+    const el = UI.chatList.querySelector('.chatMsg[data-id="' + String(id) + '"]');
+    const ack = el && el.parentNode ? el.parentNode.querySelector(".chatAck") : null;
+    if (ack) ack.textContent = "已读";
+  });
+  if (changed) chatSave();
+}
+function chatMarkDel(rec) {
+  rec.del = true;
+  rec.text = "";
+  rec.img = "";
+  rec.imgGone = false;
+  rec.quote = null;
+  chatSave();
+  const old = UI.chatList.querySelector('.chatMsg[data-id="' + rec.id + '"]');
+  if (old && old.parentNode) old.parentNode.replaceWith(chatLineEl(rec));
+}
+function recallChat(id) {
+  const rec = chatById(id);
+  if (!rec || !rec.mine || rec.del) return;
+  if (Date.now() - rec.ts > CHAT_RECALL_MS) { toast("超过 2 分钟，不能撤回了"); return; }
+  chatMarkDel(rec);
+  chatPublishCtl({ k: "chatDel", id: rec.id });
+  toast("已撤回", 1600);
+}
+
+/* 长按自己的消息 → 浮出「撤回」按钮（2 分钟内） */
+let _recallPop = null;
+function hideRecallPop() {
+  if (_recallPop) { try { _recallPop.remove(); } catch (e) {} _recallPop = null; }
+}
+function showRecallPop(el) {
+  hideRecallPop();
+  const rec = chatById(el.getAttribute("data-id"));
+  if (!rec || !rec.mine || rec.del) return;
+  if (Date.now() - rec.ts > CHAT_RECALL_MS) { toast("超过 2 分钟，不能撤回了"); return; }
+  haptic("longPress");
+  APP._recallHold = Date.now();
+  const pop = document.createElement("div");
+  pop.className = "recallPop";
+  const b = document.createElement("button");
+  b.type = "button";
+  b.textContent = "撤回这条消息";
+  b.onclick = (ev) => { ev.stopPropagation(); const id = rec.id; hideRecallPop(); recallChat(id); };
+  pop.appendChild(b);
+  document.body.appendChild(pop);
+  const r = el.getBoundingClientRect();
+  const w = 120;
+  pop.style.left = Math.max(8, Math.min(window.innerWidth - w - 8, r.left + r.width / 2 - w / 2)) + "px";
+  pop.style.top = Math.max(8, r.top - 46) + "px";
+  _recallPop = pop;
+}
+
+/* 新消息提醒：震动 + 提示音，各自可关 */
+function chatNotifySave() {
+  try { localStorage.setItem(CHAT_NOTIFY_KEY, JSON.stringify(APP.notify)); } catch (e) {}
+}
+function chatApplyNotifyUI() {
+  const v = $("#chatVibBtn");
+  const s = $("#chatSndBtn");
+  if (v) v.classList.toggle("on", !!APP.notify.vib);
+  if (s) s.classList.toggle("on", !!APP.notify.snd);
+}
+let _chatActx = null;
+function chatBeep() {
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    _chatActx = _chatActx || new AC();
+    if (_chatActx.state === "suspended") { try { _chatActx.resume(); } catch (e) {} }
+    const t = _chatActx.currentTime;
+    const o = _chatActx.createOscillator();
+    const g = _chatActx.createGain();
+    o.type = "sine";
+    o.frequency.setValueAtTime(880, t);
+    o.frequency.setValueAtTime(1180, t + 0.1);
+    g.gain.setValueAtTime(0.0001, t);
+    g.gain.exponentialRampToValueAtTime(0.16, t + 0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + 0.26);
+    o.connect(g);
+    g.connect(_chatActx.destination);
+    o.start(t);
+    o.stop(t + 0.28);
+  } catch (e) {}
+}
+function chatNotifyPing() {
+  if (APP.notify.vib) { try { if (navigator.vibrate) navigator.vibrate([90, 60, 90]); } catch (e) {} }
+  if (APP.notify.snd) chatBeep();
+}
+
+/* 发图片：先压到 480px，再大就压到 320px，尽量让消息能过中转 */
+async function sendChatImage(file) {
+  if (!file || !/^image\//.test(file.type || "")) { toast("请选择图片文件"); return; }
+  try {
+    let blob = await shrinkImage(file, 480, 480);
+    if (!blob) throw new Error("shrink");
+    let data = await blobToDataUrl(blob);
+    if (data.length > 140000) {
+      const small = await shrinkImage(blob, 320, 320);
+      if (small) data = await blobToDataUrl(small);
+    }
+    if (data.length > 400000) { toast("图片太大，换一张试试"); return; }
+    const id = chatNewId();
+    const ts = Date.now();
+    addChat("", true, "", null, { id: id, img: data, ts: ts });
+    publish({ k: "chat", from: APP.me, id: id, img: data, ts: ts });
+  } catch (e) {
+    toast("图片处理失败，换一张试试");
+  }
+}
+
+/* 系统消息时间线：进房 / 退房 / 切歌 / 暂停 / 房主变更，只写聊天流，不进未读红点 */
+function addSys(text) {
+  if (!UI.chatList || !text) return;
+  const empty = UI.chatList.querySelector(".chatEmpty");
+  if (empty) empty.remove();
+  const el = document.createElement("div");
+  el.className = "chatSys";
+  el.textContent = text;
+  UI.chatList.appendChild(el);
+  while (UI.chatList.children.length > 24) UI.chatList.removeChild(UI.chatList.firstChild);
+  if (sheetOn("chat")) UI.chatList.scrollTop = UI.chatList.scrollHeight;
+}
+
+/* 表情飘屏：整屏从下往上飘，本机先飘，再广播给房间里其他人 */
+function floatEmoji(e, fromId) {
+  if (!UI.emojiFly || !e) return;
+  const i = document.createElement("i");
+  i.textContent = String(e).slice(0, 8);
+  i.style.left = (6 + Math.random() * 82).toFixed(1) + "%";
+  i.style.fontSize = (30 + Math.random() * 22).toFixed(0) + "px";
+  i.style.setProperty("--r", (Math.random() * 50 - 25).toFixed(0) + "deg");
+  const ms = 2600 + Math.random() * 900;
+  i.style.animationDuration = ms + "ms";
+  UI.emojiFly.classList.add("on");
+  UI.emojiFly.appendChild(i);
+  setTimeout(() => {
+    try { i.remove(); } catch (err) {}
+    if (UI.emojiFly && !UI.emojiFly.children.length) UI.emojiFly.classList.remove("on");
+  }, ms + 120);
+  if (fromId && fromId !== APP.me) {
+    const nm = nameOf(fromId);
+    if (nm && nm !== "对方") {
+      const last = APP._lastFlyTs || 0;
+      if (Date.now() - last > 1200) {
+        APP._lastFlyTs = Date.now();
+        toast(nm + " 发来 " + e, 1200);
+      }
+    }
+  }
+}
+function sendFloatEmoji(e) {
+  if (!e) return;
+  floatEmoji(e);
+  publish({ k: "emoji", from: APP.me, e: String(e).slice(0, 8) });
+}
+
+
+/* 引用回复：点聊天里任意一条，把它挂到输入框上面的引用条 */
+function setChatReply(q) {
+  APP.chatReply = q || null;
+  const bar = $("#chatReplyBar");
+  const txt = $("#chatReplyText");
+  if (!bar || !txt) return;
+  bar.classList.toggle("hidden", !q);
+  txt.textContent = q ? "回复 " + (q.name || "对方") + "：" + String(q.text || "").slice(0, 24) : "";
+  if (q) { try { UI.chatInput.focus(); } catch (e) {} }
+}
+function clearChatReply() { setChatReply(null); }
+
+function sendChat() {
+  const text = (UI.chatInput.value || "").trim();
+  if (!text) return;
+  UI.chatInput.value = "";
+  const q = APP.chatReply;
+  const id = chatNewId();
+  const ts = Date.now();
+  addChat(text, true, "", q, { id: id, ts: ts });
+  const msg = { k: "chat", from: APP.me, id: id, text: text.slice(0, 200), ts: ts };
+  if (q) msg.quote = { name: String(q.name || "").slice(0, 20), text: String(q.text || "").slice(0, 60) };
+  publish(msg);
+  clearChatReply();
+}
+
+/* ===================== 专辑封面：自动联网匹配 + 本地缓存 + 手动更换 ===================== */
+const COVER_Q = [];
+const _coverQueued = Object.create(null);
+let _coverBusy = 0;
+
+/* 台区/美区曲库常混用繁体，做一份常用「繁 → 简」映射，只用于匹配歌名 */
+const T2S_PAIRS = ("來来 見见 記记 這这 說说 愛爱 時时 後后 聽听 裡里 裏里 麼么 無无 與与 為为 夢梦 長长 門门 "
+  + "問问 間间 車车 東东 樂乐 聲声 歲岁 開开 關关 會会 動动 風风 雲云 電电 話话 語语 誰谁 認认 讓让 請请 "
+  + "過过 還还 進进 遠远 邊边 變变 沒没 現现 實实 點点 熱热 燈灯 獨独 貓猫 頭头 覺觉 親亲 書书 畫画 處处 "
+  + "別别 對对 應应 總总 結结 給给 經经 紅红 綠绿 藍蓝 黃黄 銀银 鐵铁 鐘钟 錢钱 錯错 難难 頁页 飛飞 飯饭 "
+  + "飲饮 馬马 鳥鸟 魚鱼 龍龙 龜龟 兩两 買买 賣卖 貴贵 貝贝 閃闪 閉闭 陽阳 陰阴 隊队 階阶 際际 陸陆 險险 "
+  + "隨随 雖虽 雙双 髮发 發发 臺台 係系 繫系 隻只 乾干 幹干 鬆松 麵面 鬥斗 倫伦 們们 嗎吗 從从 樣样 種种 "
+  + "帶带 張张 亞亚 業业 產产 傳传 傷伤 價价 億亿 優优 兒儿 內内 軍军 農农 決决 況况 淨净 減减 幾几 鳳凤 "
+  + "劉刘 則则 剛刚 創创 刪删 凱凯 劍剑 劇剧 勝胜 勞劳 勢势 勵励 勸劝 區区 協协 單单 卻却 厲厉 壓压 參参 "
+  + "葉叶 號号 嘆叹 啟启 吳吴 員员 嗚呜 響响 啞哑 喚唤 團团 園园 圍围 國国 圖图 圓圆 場场 壞坏 塊块 堅坚 "
+  + "壇坛 墊垫 墳坟 墜坠 壘垒 墾垦 殼壳 媽妈 嬌娇 嬰婴 孫孙 學学 寧宁 寶宝 寫写 寬宽 審审 寵宠 將将 專专 "
+  + "尋寻 導导 屆届 層层 屬属 岡冈 島岛 嶺岭 峽峡 嶼屿 幣币 帥帅 師师 帳帐 幫帮 廣广 莊庄 慶庆 廬庐 彎弯 "
+  + "彈弹 強强 歸归 當当 錄录 彌弥 徑径 復复 徵征 憂忧 懷怀 態态 憐怜 憑凭 懶懒 戲戏 擠挤 擬拟 擴扩 擺摆 "
+  + "擾扰 攏拢 攔拦 攜携 攝摄 斂敛 斷断 舊旧 曠旷 疊叠 艙舱 藝艺 節节 範范 築筑 簡简 籃篮 籠笼 糾纠 紀纪 "
+  + "約约 級级 純纯 紗纱 紙纸 紛纷 終终 組组 細细 織织 繪绘 繼继 續续 罷罢 羨羡 習习 聯联 聰聪 肅肃 腸肠 "
+  + "膚肤 膽胆 臨临 艱艰 藥药 蟲虫 衝冲 補补 裝装 褲裤 觀观 觸触 計计 訂订 討讨 訓训 訊讯 託托 訪访 設设 "
+  + "許许 訴诉 診诊 註注 詞词 試试 詩诗 詳详 誇夸 誠诚 誕诞 誘诱 誤误 課课 調调 談谈 諾诺 謀谋 謊谎 謝谢 "
+  + "證证 識识 譜谱 讚赞 負负 財财 貢贡 貧贫 貨货 販贩 貪贪 責责 貸贷 費费 賀贺 資资 賈贾 賓宾 賜赐 賞赏 "
+  + "賠赔 賢贤 賤贱 賦赋 質质 賴赖 購购 賽赛 贏赢 趙赵 趕赶 趨趋 躍跃 軌轨 軒轩 軟软 載载 輔辅 輕轻 輛辆 "
+  + "輝辉 輸输 轉转 辦办 辭辞 迴回 週周 遊游 運运 達达 違违 遙遥 適适 選选 遺遗 遼辽 邁迈 邏逻 郵邮 鄉乡 "
+  + "鄧邓 鄭郑 鄰邻 釋释 針针 鈔钞 銅铜 鋼钢 錶表 鍵键 鎖锁 鎮镇 鏡镜 閱阅 闆板 陣阵 陳陈 隱隐 雞鸡 離离 "
+  + "霧雾 靈灵 靜静 頂顶 項项 順顺 須须 頑顽 頓顿 頻频 顆颗 題题 顏颜 願愿 類类 顧顾 顯显 飄飘 飾饰 養养 "
+  + "餓饿 餘余 館馆 駕驾 騎骑 驚惊 體体 鳴鸣 鴻鸿 鵬鹏 鶴鹤 麗丽 麥麦 黨党 齊齐 齒齿 "
+  + "氣气 誌志 於于 爾尔 妳你 牠它 蹟迹 佔占 麼么 佈布 喫吃 裏里 燦灿 灑洒 儘尽 嚮向 昇升 妝妆 "
+  + "準准 揹背 傢家 們们 齣出 剋克 捨舍 掛挂 採采 捲卷 掙挣 揀拣 揹背 撐撑 撈捞 撿捡 擡抬 "
+  + "燙烫 燭烛 燦灿 爍烁 犧牺 猶犹 獄狱 狹狭 獅狮 獎奖 瑣琐 瑤瑶 璽玺 甕瓮 暢畅 疊叠 禪禅 "
+  + "穀谷 窯窑 竄窜 竅窍 筍笋 篩筛 簾帘 籤签 粵粤 糰团 紮扎 絲丝 絨绒 綁绑 綿绵 緞缎 縛缚 "
+  + "繃绷 繩绳 繡绣 繳缴 罈坛 翹翘 耬耧 聳耸 膾脍 臘腊 艦舰 芻刍 萊莱 萵莴 蕭萧 薑姜 薦荐 "
+  + "薩萨 藍蓝 蘿萝 處处 號号 蟲虫 蠟蜡 衊蔑 襪袜 覓觅 覷觑 詛诅 詭诡 誣诬 諧谐 諒谅 諮咨 "
+  + "諱讳 譏讥 譚谭 讒谗 譯译 豈岂 豎竖 豬猪 貓猫 賜赐 賓宾 軀躯 軋轧 軸轴 較较 載载 輯辑 "
+  + "轄辖 醜丑 釀酿 鈍钝 鈴铃 鉤钩 銜衔 銳锐 鋪铺 錄录 錐锥 錘锤 鍛锻 鍋锅 鍍镀 鍾钟 隱隐 "
+  + "霽霁 韌韧 韻韵 頒颁 頌颂 頗颇 頰颊 頸颈 顆颗 颱台 颳刮 餚肴 餵喂 驅驱 驟骤 鬍胡 鰓鳃 "
+  + "鱗鳞 鴿鸽 鵝鹅 鷹鹰 鹽盐 麵面 黴霉 齣出 龐庞 慘惨 慚惭 懼惧 攔拦 敘叙 淨净 涼凉 淩凌 "
+  + "滷卤 濫滥 瀟潇 灘滩 燄焰 犢犊 猻狲 瑯琅 痠酸 癡痴 礙碍 祕秘 稅税 穌稣 窪洼 篤笃 糉粽 "
+  + "緝缉 纔才 罌罂 羨羡 翺翱 聶聂 脅胁 腎肾 膠胶 蔥葱 藹蔼 蘆芦 蝕蚀 蠅蝇 蠶蚕 衚胡 覬觊 "
+  + "諭谕 謀谋 謎谜 譁哗 讚赞 豔艳 貍狸 賸剩 蹌跄 軀躯 轎轿 迺乃 邨村 醃腌 釐厘 鈕钮 鉅巨 "
+  + "鎗枪 鏟铲 鐮镰 鑰钥 閒闲 雋隽 靦腆 鞦秋 韁缰 頹颓 餵喂 馥郁 驛驿 髒脏 鬚须 鯉鲤 鴛鸳 "
+  + "鵲鹊 鶯莺 鷗鸥 鸚鹦 鹵卤 麼么 黷黩 鼴鼹").split(" ");
+const T2S = Object.create(null);
+T2S_PAIRS.forEach((p) => { if (p.length === 2) T2S[p[0]] = p[1]; });
+const T2S_RE = new RegExp("[" + T2S_PAIRS.map((p) => p[0]).join("") + "]", "g");
+
+function toSimp(s) {
+  return String(s || "").replace(T2S_RE, (c) => T2S[c] || c);
+}
+
+function normTxt(s) {
+  return toSimp(String(s || "").toLowerCase().replace(/[\s\-_—–·,，。.、'’"“”()（）\[\]【】]/g, ""));
+}
+
+/* 字符重合度：兜底处理繁简表没覆盖到的字（如「告白氣球 / 告白气球」） */
+function simRatio(a, b) {
+  if (!a || !b) return 0;
+  const rest = Array.from(b);
+  let hit = 0;
+  Array.from(a).forEach((ch) => {
+    const i = rest.indexOf(ch);
+    if (i >= 0) { rest.splice(i, 1); hit++; }
+  });
+  return (2 * hit) / (a.length + b.length);
+}
+
+let _coverLast = 0;
+let _coverCool = 0;   /* 被限流时进入冷却，避免一直重试 */
+
+async function timedFetch(url, ms) {
+  const ctl = new AbortController();
+  const to = setTimeout(() => { try { ctl.abort(); } catch (e) {} }, ms || 8000);
+  try {
+    return await fetch(url, { mode: "cors", signal: ctl.signal });
+  } finally {
+    clearTimeout(to);
+  }
+}
+
+/* 封面打分：用「候选歌名 + 候选歌手」判断，歌名对得准就算高，歌手对上再加分 */
+function coverScore(x, title, artist) {
+  const tn = normTxt(x.trackName || "");
+  const ct = normTxt(title || "");
+  if (!tn || !ct) return 0;
+  let ts = 0;
+  if (tn === ct) ts = 1;
+  else if (tn.indexOf(ct) >= 0 || (ct.indexOf(tn) >= 0 && tn.length >= 2)) ts = 0.9;
+  else if (tn.length >= 2 && ct.length >= 2 && simRatio(tn, ct) >= 0.72) ts = 0.84;
+  if (!ts) return 0;
+  const an = normTxt(x.artistName || ""), ca = normTxt(artist || "");
+  let as = 0;
+  if (ca && an) {
+    if (an === ca || an.indexOf(ca) >= 0 || ca.indexOf(an) >= 0) as = 1;
+    else if (simRatio(an, ca) >= 0.6) as = 0.7;
+  }
+  return Math.min(1, ts * 0.8 + as * 0.2);
+}
+
+/* 把文件名拆成「歌名 歌手」的搜索词：带歌手的组合优先，纯歌名兜底，两种顺序都试 */
+function coverQueries(t) {
+  const name = typeof t === "string" ? t : ((t && t.name) || "");
+  const cands = lyricCandidates(name);
+  const out = [];
+  const seen = Object.create(null);
+  const add = (title, artist) => {
+    const tt = String(title || "").trim();
+    if (!tt) return;
+    const q = (tt + " " + String(artist || "").trim()).trim();
+    const k = q.toLowerCase();
+    if (seen[k]) return;
+    seen[k] = 1;
+    out.push({ q, title: tt, artist: String(artist || "").trim() });
+  };
+  cands.forEach((c) => { if (c.artist) add(c.title, c.artist); });
+  cands.forEach((c) => add(c.title, ""));
+  return out.slice(0, 3);
+}
+
+async function searchCover(t) {
+  if (Date.now() < _coverCool) throw new Error("HTTP 429");
+  const queries = coverQueries(t);
+  if (!queries.length) return null;
+  let best = null, bs = 0, reqs = 0;
+  /* 台区/港区的中文曲库最全，美区兜底；找到很匹配的就提前收工 */
+  for (const q of queries) {
+    for (const country of ["tw", "us"]) {
+      if (reqs >= 5) break;
+      const wait = Math.max(0, 320 - (Date.now() - _coverLast));
+      if (wait) await new Promise((r) => setTimeout(r, wait));
+      _coverLast = Date.now();
+      reqs++;
+      const url = "https://itunes.apple.com/search?term=" + encodeURIComponent(q.q) +
+        "&entity=song&limit=6&country=" + country + "&lang=zh_cn";
+      const r = await timedFetch(url, 8000);
+      if (r.status === 403 || r.status === 429) {
+        _coverCool = Date.now() + 90000;
+        throw new Error("HTTP " + r.status);
+      }
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      const j = await r.json();
+      ((j && j.results) || []).forEach((x) => {
+        if (!x || !x.artworkUrl100) return;
+        const score = coverScore(x, q.title, q.artist);
+        if (score > bs) { bs = score; best = x; }
+      });
+      if (bs >= 0.9) break;
+    }
+    if (bs >= 0.9) break;
+  }
+  if (!best || bs < 0.72) return null;
+  return {
+    artwork: String(best.artworkUrl100).replace(/\/\d+x\d+bb\.(jpg|png)$/i, "/300x300bb.jpg"),
+    artist: best.artistName || "",
+  };
+}
+
+/* 压成 300×300 小图再存，省空间；大图裁成正方形 */
+async function shrinkImage(blob, w, h) {
+  let bmp;
+  try { bmp = await createImageBitmap(blob); }
+  catch (e) {
+    bmp = await new Promise((res, rej) => {
+      const img = new Image();
+      const u = URL.createObjectURL(blob);
+      img.onload = () => { res(img); setTimeout(() => { try { URL.revokeObjectURL(u); } catch (e) {} }, 0); };
+      img.onerror = (ev) => { try { URL.revokeObjectURL(u); } catch (e) {} rej(ev); };
+      img.src = u;
+    });
+  }
+  const cv = document.createElement("canvas");
+  cv.width = w; cv.height = h;
+  const ctx = cv.getContext("2d");
+  const scale = Math.max(w / bmp.width, h / bmp.height);
+  const dw = bmp.width * scale, dh = bmp.height * scale;
+  ctx.drawImage(bmp, (w - dw) / 2, (h - dh) / 2, dw, dh);
+  if (bmp.close) try { bmp.close(); } catch (e) {}
+  return await new Promise((res) => cv.toBlob((b) => res(b), "image/jpeg", 0.82));
+}
+
+async function fetchCoverBlob(url) {
+  const r = await timedFetch(url, 8000);
+  if (!r.ok) throw new Error("img " + r.status);
+  const b = await r.blob();
+  if (!b || b.size < 512) throw new Error("small");
+  const out = await shrinkImage(b, 300, 300);
+  if (!out || out.size < 512) throw new Error("shrink");
+  return out;
+}
+
+function coverGet(k) {
+  return openDB().then((db) => new Promise((res) => {
+    const tx = db.transaction("covers", "readonly");
+    const rq = tx.objectStore("covers").get(k);
+    rq.onsuccess = () => res(rq.result || null);
+    rq.onerror = () => res(null);
+  })).catch(() => null);
+}
+
+function coverPut(k, blob, src, artist) {
+  return dbDo("covers", "readwrite", (st) =>
+    st.put({ k: k, blob: blob, src: src || "auto", artist: artist || "", at: Date.now() })).catch(() => {});
+}
+
+function coverDel(k) {
+  dbDo("covers", "readwrite", (st) => st.delete(k)).catch(() => {});
+}
+/* 1.17.3 起换用 covmiss2 前缀：旧的「找不到封面」记录是按老逻辑写的，不能继续挡住新匹配 */
+const COVER_MISS_DAYS = 7;
+function coverMissGet(k) {
+  return openDB().then((db) => new Promise((res) => {
+    const tx = db.transaction("meta", "readonly");
+    const rq = tx.objectStore("meta").get("covmiss2:" + k);
+    rq.onsuccess = () => {
+      const rec = rq.result;
+      res(!!(rec && rec.at && Date.now() - rec.at < COVER_MISS_DAYS * 86400000));
+    };
+    rq.onerror = () => res(false);
+  })).catch(() => false);
+}
+function coverMissPut(k) {
+  return dbDo("meta", "readwrite", (st) => st.put({ k: "covmiss2:" + k, at: Date.now() })).catch(() => {});
+}
+function coverMissDel(k) {
+  dbDo("meta", "readwrite", (st) => st.delete("covmiss2:" + k)).catch(() => {});
+}
+/* 封面缓存统计：张数 + 总体积 */
+function coversInfo() {
+  return openDB().then((db) => new Promise((res) => {
+    const tx = db.transaction("covers", "readonly");
+    const rq = tx.objectStore("covers").openCursor();
+    let n = 0, bytes = 0;
+    rq.onsuccess = () => {
+      const cur = rq.result;
+      if (!cur) { res({ n: n, bytes: bytes }); return; }
+      const v = cur.value || {};
+      n++;
+      if (v.blob && v.blob.size) bytes += v.blob.size;
+      cur.continue();
+    };
+    rq.onerror = () => res({ n: n, bytes: bytes });
+  })).catch(() => ({ n: 0, bytes: 0 }));
+}
+function cleanCovers() {
+  return dbDo("covers", "readwrite", (st) => st.clear()).catch(() => {});
+}
+
+function coverSlot(t) {
+  return '<span class="plCover" data-id="' + t.id + '">' +
+    (t.coverUrl ? '<img src="' + t.coverUrl + '" alt="">' : "♪") + "</span>";
+}
+
+function updateRowCover(t) {
+  if (!t || !t.coverUrl) return;
+  document.querySelectorAll(".plCover").forEach((s) => {
+    if (s.dataset.id !== t.id) return;
+    if (!s.firstElementChild || s.firstElementChild.tagName !== "IMG") {
+      s.innerHTML = '<img src="' + t.coverUrl + '" alt="">';
+    }
+  });
+}
+
+function applyCoverUI(t) {
+  if (!t) return;
+  updateRowCover(t);
+  if (t.id !== APP.curId) return;
+  if (UI.stage && !UI.stage.classList.contains("hidden")) renderStage();
+  const card = $("#cardPlayer"), bg = $("#coverBg"), img = $("#coverImg"), ph = $("#coverPh"), ar = $("#songArtist");
+  if (t.coverUrl) {
+    if (img) {
+      /* 切歌时旧封面先淡出，新封面加载完成再淡入，避免硬切闪一下 */
+      if (img.getAttribute("src") !== t.coverUrl) {
+        img.classList.add("fadeIn");
+        img.onload = () => { img.classList.remove("fadeIn"); img.onload = null; };
+        img.src = t.coverUrl;
+      }
+      img.classList.remove("hidden");
+      if (img.complete) img.classList.remove("fadeIn");
+    }
+    if (ph) ph.classList.add("hidden");
+    if (bg) bg.style.backgroundImage = 'url("' + t.coverUrl + '")';
+    if (card) card.classList.add("hasCover");
+    /* 动态配色：从新封面重新取色 */
+    applyDynFromCover(t.coverUrl);
+  } else {
+    if (img) { img.removeAttribute("src"); img.classList.add("hidden"); }
+    if (ph) ph.classList.remove("hidden");
+    if (bg) bg.style.backgroundImage = "";
+    if (card) card.classList.remove("hasCover");
+  }
+  if (ar) {
+    if (t.coverArtist) { ar.textContent = t.coverArtist; ar.classList.remove("hidden"); }
+    else { ar.textContent = ""; ar.classList.add("hidden"); }
+  }
+  /* 浏览器里同步到系统媒体面板；App 里由原生服务负责 */
+  syncMediaSession();
+  if (MCTL) setTimeout(mediaSync, 80);
+}
+
+/* ===================== 系统媒体面板（v1.14.0） ===================== */
+function mediaArtwork(t) {
+  return t && t.coverUrl
+    ? [{ src: t.coverUrl, sizes: "512x512", type: "image/jpeg" }]
+    : [{ src: "icon-512.png", sizes: "512x512", type: "image/png" }];
+}
+function syncMediaSession() {
+  if (MCTL || !("mediaSession" in navigator)) return;
+  const t = findTrack(APP.curId);
+  const ms = navigator.mediaSession;
+  if (t) {
+    try {
+      ms.metadata = new MediaMetadata({
+        title: biPretty(t.name) || "一起听",
+        artist: t.coverArtist || "双人同步播放器",
+        album: "一起听",
+        artwork: mediaArtwork(t),
+      });
+    } catch (e) {}
+  }
+  try { ms.playbackState = audio.paused ? "paused" : "playing"; } catch (e) {}
+  syncMediaPosition();
+}
+/* 锁屏/通知栏的进度条：duration + position + 播放速率 */
+let _posTs = 0;
+function syncMediaPosition() {
+  if (MCTL || !("mediaSession" in navigator)) return;
+  const ms = navigator.mediaSession;
+  if (!ms.setPositionState) return;
+  const d = Number(audio.duration) || 0;
+  const p = Number(audio.currentTime) || 0;
+  if (!d || !isFinite(d) || p < 0 || p > d) return;
+  try {
+    ms.setPositionState({ duration: d, playbackRate: audio.playbackRate || 1, position: p });
+  } catch (e) {}
+}
+
+/* ===================== 全屏播放页 ===================== */
+let _stageColorUrl = "";
+function openStage() {
+  const t = findTrack(APP.curId);
+  if (!UI.stage) return;
+  if (!t ) { hint("先选一首歌再打开全屏播放页", 3000); return; }
+  UI.stage.classList.remove("hidden");
+  renderStage();
+  applyStageColor(t.coverUrl || "");
+  syncBackGuard();
+}
+function closeStage() {
+  if (UI.stage) UI.stage.classList.add("hidden");
+  syncBackGuard();
+}
+function renderStage() {
+  if (!UI.stage || UI.stage.classList.contains("hidden")) return;
+  const t = findTrack(APP.curId);
+  if (!t) return;
+  if (UI.stageName) UI.stageName.textContent = biPretty(t.name) || "—";
+  if (UI.stageArtist) UI.stageArtist.textContent = t.coverArtist || "";
+  if (UI.stageCover) {
+    if (t.coverUrl) {
+      if (UI.stageCover.getAttribute("src") !== t.coverUrl) UI.stageCover.src = t.coverUrl;
+      UI.stageCover.classList.remove("hidden");
+      if (UI.stagePh) UI.stagePh.classList.add("hidden");
+    } else {
+      UI.stageCover.removeAttribute("src");
+      UI.stageCover.classList.add("hidden");
+      if (UI.stagePh) UI.stagePh.classList.remove("hidden");
+    }
+  }
+  if (t.coverUrl && t.coverUrl !== _stageColorUrl) applyStageColor(t.coverUrl);
+  const d = audio.duration || 0;
+  if (UI.stageSeek && document.activeElement !== UI.stageSeek) {
+    UI.stageSeek.value = d > 0 ? Math.round((audio.currentTime / d) * 1000) : 0;
+  }
+  if (UI.stageCur) UI.stageCur.textContent = fmtTime(audio.currentTime || 0);
+  if (UI.stageDur) UI.stageDur.textContent = fmtTime(d);
+  if (UI.stagePlay) UI.stagePlay.textContent = audio.paused ? "▶" : "❚❚";
+  if (UI.stagePeer) {
+    UI.stagePeer.textContent = (UI.peerStat && !UI.peerStat.classList.contains("hidden") && UI.peerStatText)
+      ? UI.peerStatText.textContent : "";
+  }
+  if (UI.stageLyr) {
+    if (!Array.isArray(t.lrc) || !t.lrc.length) {
+      UI.stageLyr.textContent = t.lrcText ? "（纯文本歌词，可在主界面查看）" : "";
+    } else {
+      const cur = audio.currentTime - (APP.lrcOff || 0);
+      let idx = -1;
+      for (let i = 0; i < t.lrc.length; i++) {
+        if (t.lrc[i].t <= cur + 0.05) idx = i; else break;
+      }
+      UI.stageLyr.textContent = idx >= 0 ? t.lrc[idx].text : "";
+    }
+  }
+  renderSpeed();
+  try { renderStageExtra(); } catch (e) {}
+}
+/* 从封面取一个主色，给全屏页做渐变背景；取不到就回退到默认深色 */
+function applyStageColor(url) {
+  const st = UI.stage;
+  if (!st) return;
+  _stageColorUrl = url || "";
+  if (!url) {
+    st.style.removeProperty("--stageA");
+    st.style.removeProperty("--stageB");
+    st.style.removeProperty("--stageImg");
+    return;
+  }
+  st.style.setProperty("--stageImg", 'url("' + url + '")');
+  const img = new Image();
+  img.crossOrigin = "anonymous";
+  img.onload = () => {
+    try {
+      const cv = document.createElement("canvas");
+      cv.width = 24; cv.height = 24;
+      const ctx = cv.getContext("2d");
+      ctx.drawImage(img, 0, 0, 24, 24);
+      const data = ctx.getImageData(0, 0, 24, 24).data;
+      let r = 0, g = 0, b = 0, n = 0;
+      let best = { r: 0, g: 0, b: 0, s: 0 };
+      for (let i = 0; i < data.length; i += 4) {
+        if (data[i + 3] < 128) continue;
+        const rr = data[i], gg = data[i + 1], bb = data[i + 2];
+        r += rr; g += gg; b += bb; n++;
+        const mx = Math.max(rr, gg, bb), mn = Math.min(rr, gg, bb);
+        const s = mx ? (mx - mn) / mx : 0;
+        if (s > best.s) best = { r: rr, g: gg, b: bb, s: s };
+      }
+      if (!n) return;
+      const avg = { r: r / n, g: g / n, b: b / n };
+      const pick = best.s > 0.25 ? best : avg;
+      const mix = (c, k) => Math.round(Math.min(255, Math.max(0, c * k)));
+      st.style.setProperty("--stageA", "rgb(" + mix(pick.r, 0.9) + "," + mix(pick.g, 0.9) + "," + mix(pick.b, 0.9) + ")");
+      st.style.setProperty("--stageB", "rgb(" + mix(avg.r, 0.3) + "," + mix(avg.g, 0.3) + "," + mix(avg.b, 0.3) + ")");
+    } catch (e) {
+      st.style.removeProperty("--stageA");
+      st.style.removeProperty("--stageB");
+    }
+  };
+  img.onerror = () => {
+    st.style.removeProperty("--stageA");
+    st.style.removeProperty("--stageB");
+  };
+  img.src = url;
+}
+
+/* ============ 手势：双击切歌 / 上下滑音量 / 左右滑进度 / 长按 2× 试听 ============ */
+function bindPlayerGestures(el, isStage) {
+  if (!el) return;
+  let sx = 0, sy = 0, t0 = 0, moved = false, holdTimer = null, holding = false;
+  let volStart = 100, lastTap = 0, tapTimer = null;
+  let axis = "", seekFrom = 0, seekTo = 0, seekDur = 0;
+  const tip = isStage ? $("#seekTip") : null;
+  const tipMain = isStage ? $("#seekTipMain") : null;
+  const tipSub = isStage ? $("#seekTipSub") : null;
+  const hideTip = () => { if (tip) tip.classList.remove("on"); };
+  const skip = (t) => {
+    if (!t || !t.closest) return false;
+    if (t.closest("input,textarea,select")) return true;
+    if (isStage && t.closest(".stageHead,.stageCtrl,.stageSpeedRow")) return true;
+    return false;
+  };
+  el.addEventListener("touchstart", (e) => {
+    if (e.touches.length !== 1 || skip(e.target)) return;
+    const tc = e.touches[0];
+    sx = tc.clientX; sy = tc.clientY;
+    t0 = Date.now(); moved = false; holding = false; axis = "";
+    seekFrom = Number(audio.currentTime) || 0;
+    seekDur = Number(audio.duration) || 0;
+    volStart = Number((UI.vol && UI.vol.value) || 100);
+    hideTip();
+    clearTimeout(holdTimer);
+    const holdZone = isStage ? e.target.closest(".stageCoverBox") : e.target.closest("#coverBox");
+    if (holdZone) {
+      holdTimer = setTimeout(() => {
+        if (moved) return;
+        holding = true;
+        holdSpeed2x(true);
+        hint("2× 试听中，松手恢复", 1800);
+      }, 500);
+    }
+  }, { passive: true });
+  el.addEventListener("touchmove", (e) => {
+    if (holding || !e.touches.length) return;
+    const tc = e.touches[0];
+    const dx = tc.clientX - sx, dy = tc.clientY - sy;
+    if (!moved && (Math.abs(dx) > 12 || Math.abs(dy) > 12)) {
+      moved = true;
+      clearTimeout(holdTimer);
+    }
+    if (!moved) return;
+    /* 先锁定方向：横向=调进度（仅全屏页），纵向=调音量，避免两种手势互相打架 */
+    if (!axis) {
+      if (Math.abs(dx) > Math.abs(dy) * 1.2) axis = "seek";
+      else if (Math.abs(dy) > Math.abs(dx) * 1.2) axis = "vol";
+    }
+    if (axis === "seek") {
+      if (!isStage || !seekDur) return;
+      const delta = Math.max(-seekDur, Math.min(seekDur, dx * 0.5));  // 每滑 1px ≈ 0.5 秒
+      seekTo = Math.max(0, Math.min(seekDur - 0.3, seekFrom + delta));
+      if (tipMain) tipMain.textContent = fmtTime(seekTo);
+      if (tipSub) tipSub.textContent = (delta >= 0 ? "+" : "−") + fmtTime(Math.abs(delta)) + " / " + fmtTime(seekDur);
+      if (tip) tip.classList.add("on");
+      try { e.preventDefault(); } catch (err) {}
+      return;
+    }
+    if (axis === "vol") {
+      const h = Math.max(240, window.innerHeight || 600);   // 按屏幕高度算，小区域滑动也不会太灵敏
+      const next = Math.round(Math.max(0, Math.min(100, volStart - dy / h * 100)));
+      if (UI.vol && Number(UI.vol.value) !== next) {
+        UI.vol.value = next;
+        applyVol();
+      }
+      try { e.preventDefault(); } catch (err) {}
+    }
+  }, { passive: false });
+  el.addEventListener("touchend", (e) => {
+    clearTimeout(holdTimer);
+    const dt = Date.now() - t0;
+    APP._tapGuard = Date.now();
+    if (holding) { holding = false; holdSpeed2x(false); return; }
+    if (moved) {
+      hideTip();
+      if (axis === "seek" && isStage) {
+        const ex = e.changedTouches && e.changedTouches[0] ? e.changedTouches[0].clientX : sx;
+        const dx = ex - sx;
+        /* 快速甩动（短距离内大位移）仍然切歌，慢慢拖才是调进度 */
+        if (Math.abs(dx) > 150 && dt < 220) {
+          stepTrack(dx < 0 ? 1 : -1);
+          hint(dx < 0 ? "下一首" : "上一首", 900);
+          return;
+        }
+        try { audio.currentTime = Math.max(0, Math.min(seekTo, (audio.duration || seekTo) - 0.05)); } catch (err) {}
+        UI.tCur.textContent = fmtTime(audio.currentTime);
+        if (UI.stageCur) UI.stageCur.textContent = fmtTime(audio.currentTime);
+        updateLyric(true);
+        onLocalAction();
+        return;
+      }
+      if (UI.vol) hint("音量 " + Math.round(Number(UI.vol.value) || 0) + "%", 1200);
+      return;
+    }
+    if (dt > 280) return;
+    const tc = e.changedTouches && e.changedTouches[0];
+    const x = tc ? tc.clientX : sx;
+    const rect = el.getBoundingClientRect();
+    const now = Date.now();
+    if (now - lastTap < 300) {
+      lastTap = 0;
+      clearTimeout(tapTimer);
+      const rel = (x - rect.left) / Math.max(1, rect.width);
+      if (rel < 0.35) stepTrack(-1);
+      else if (rel > 0.65) stepTrack(1);
+      else { UI.btnPlay.click(); hint("双击中间：播放 / 暂停", 900); }
+      return;
+    }
+    lastTap = now;
+    /* 主界面上轻点封面/歌名：延时打开全屏页（等一下看是不是双击） */
+    if (!isStage) {
+      clearTimeout(tapTimer);
+      tapTimer = setTimeout(() => openStage(), 290);
+    }
+  }, { passive: true });
+}
+
+function blobDataUrl(blob) {
+  return new Promise((res) => {
+    try {
+      const fr = new FileReader();
+      fr.onload = () => res(String(fr.result || ""));
+      fr.onerror = () => res("");
+      fr.readAsDataURL(blob);
+    } catch (e) { res(""); }
+  });
+}
+
+function setCover(t, blob, src, artist) {
+  if (!t || !blob) return;
+  if (t.coverUrl) { try { URL.revokeObjectURL(t.coverUrl); } catch (e) {} }
+  t.cover = blob;
+  t.coverSrc = src || "auto";
+  if (artist) t.coverArtist = artist;
+  t.coverUrl = URL.createObjectURL(blob);
+  /* 当前这首才转 base64 交给锁屏通知，避免给整个歌单都转一遍 */
+  if (t.id === APP.curId && MCTL) {
+    t.coverArt = "";
+    blobDataUrl(blob).then((u) => {
+      if (u && t.id === APP.curId) {
+        t.coverArt = u;
+        mediaSync();
+      }
+    });
+  }
+  applyCoverUI(t);
+}
+
+async function resolveCover(t) {
+  if (!t || t.coverUrl || t._coverBusy) return;
+  const k = trackKey(t);
+  t._coverBusy = true;
+  try {
+    const rec = await coverGet(k);
+    if (rec && rec.blob) {
+      setCover(t, rec.blob, rec.src || "auto", rec.artist || "");
+      return;
+    }
+    if (t._coverMiss) return;
+    if (await coverMissGet(k)) { t._coverMiss = true; return; }
+    const item = await searchCover(t);
+    if (!item) { t._coverMiss = true; coverMissPut(k); return; }
+    const blob = await fetchCoverBlob(item.artwork);
+    await coverPut(k, blob, "auto", item.artist);
+    setCover(t, blob, "auto", item.artist);
+  } catch (e) {
+    /* 被限流时先别判死刑，下次打开还能再试 */
+    if (!/HTTP (403|429)/.test(String(e && e.message || e))) {
+      t._coverMiss = true;
+      coverMissPut(trackKey(t));
+    }
+  } finally {
+    t._coverBusy = false;
+  }
+}
+
+function pumpCoverQ() {
+  while (_coverBusy < 2 && COVER_Q.length) {
+    const t = COVER_Q.shift();
+    const k = trackKey(t);
+    _coverBusy++;
+    resolveCover(t).finally(() => {
+      _coverBusy--;
+      _coverQueued[k] = false;
+      pumpCoverQ();
+    });
+  }
+}
+
+function queueCover(t, front) {
+  if (!t || !t.id) return;
+  if (Date.now() < _coverCool) return;
+  const k = trackKey(t);
+  if (t.coverUrl || t._coverMiss || t._coverBusy || _coverQueued[k]) return;
+  _coverQueued[k] = true;
+  if (front) COVER_Q.unshift(t); else COVER_Q.push(t);
+  pumpCoverQ();
+}
+
+/* 歌单里一次最多自动找 10 首，避免一次打开歌单就发几百个请求 */
+function scheduleCovers(list) {
+  if (NETQ.slow) return;      /* 弱网时先不抢封面请求 */
+  let n = 0;
+  for (const t of list || []) {
+    if (n >= 10) break;
+    if (t.coverUrl || t._coverMiss || t._coverBusy) continue;
+    queueCover(t);
+    n++;
+  }
+}
+
+/* v1.17.0 封面懒加载：只给滚进视口的行取封面，长歌单不再一次性发请求 */
+let _covIO = null;
+function coverLazy(box, list) {
+  if (!box || !list || !list.length) return;
+  if (!("IntersectionObserver" in window) || NETQ.slow) {
+    scheduleCovers(list);
+    return;
+  }
+  const byId = Object.create(null);
+  list.forEach((t) => { if (t && t.id && !byId[t.id]) byId[t.id] = t; });
+  const targets = [];
+  box.querySelectorAll("[data-id]").forEach((el) => {
+    const t = byId[el.getAttribute("data-id")];
+    if (!t || t.coverUrl || t._coverMiss || t._coverBusy) return;
+    targets.push(el);
+  });
+  if (!targets.length) return;
+  try { if (_covIO) _covIO.disconnect(); } catch (e) {}
+  const io = new IntersectionObserver((ents) => {
+    for (const en of ents) {
+      if (!en.isIntersecting) continue;
+      const t = byId[en.target.getAttribute("data-id") || ""];
+      try { io.unobserve(en.target); } catch (e) {}
+      if (t && !t.coverUrl && !t._coverMiss && !t._coverBusy && COVER_Q.length < 12) queueCover(t);
+    }
+  }, { rootMargin: "200px 0px" });
+  _covIO = io;
+  targets.forEach((el) => io.observe(el));
+}
+
+/* 启动时把本地缓存的封面先装回内存，歌单一打开就能看到 */
+async function preloadCovers() {
+  if (document.hidden) return;   /* 后台不预取封面：省流量、省电 */
+  try {
+    const db = await openDB();
+    const recs = await new Promise((res) => {
+      const tx = db.transaction("covers", "readonly");
+      const rq = tx.objectStore("covers").getAll();
+      rq.onsuccess = () => res(rq.result || []);
+      rq.onerror = () => res([]);
+    });
+    const map = Object.create(null);
+    recs.forEach((r) => { if (r && r.k && r.blob) map[r.k] = r; });
+    APP.lib.forEach((t) => {
+      const r = map[trackKey(t)];
+      if (r && !t.coverUrl) {
+        t.cover = r.blob;
+        t.coverSrc = r.src || "auto";
+        t.coverArtist = r.artist || "";
+        t.coverUrl = URL.createObjectURL(r.blob);
+      }
+    });
+    if (APP.curId) applyCoverUI(findTrack(APP.curId));
+    renderPlaylist();
+  } catch (e) {}
+}
+
+/* ===================== 音频加载 ===================== */
+function loadTrackAudio(t, silent, startPlay) {
+  if (!t || !t.url) return;
+  t._retried = false;
+  _resumeTries = 0;
+  APP.curId = t.id;
+  /* 听过历史 + 随机本轮记录 */
+  notePlayed(t);
+  statPlay(t);
+  if (APP.shuffle) { APP.shufflePlayed.add(trackKey(t)); renderShuffleBtn(); }
+  try { if (!APP.duck) audio.volume = 0; } catch (e) {}  // 新歌从 0 开始，第一次 playing 时淡入
+  APP.fadeArmed = true;
+  audio.src = t.url;
+  audio.load();
+  /* 换源记账：播完时的判重靠「本次播放序号 + 源地址」，不再依赖 audio.ended */
+  APP.playN = (APP.playN || 0) + 1;
+  APP.endSrc = audio.src;
+  /* 每首歌可以有自己的倍速；这首歌没单独设过就沿用当前倍速 */
+  if (Number(t.spd) > 0) APP.speed = normSpeed(Number(t.spd));
+  applySpeedToAudio();
+  /* 点歌/自动连播：先把声音接上，再做封面、歌词、歌单这些界面工作，
+     避免界面渲染把出声拖后几百毫秒，听感上就像「断开了一下」 */
+  if (startPlay) { APP.wantPlaying = true; playSafe(); }
+  renderSpeed();
+  APP.remoteBase = null;
+  APP.pendApply = null;
+  /* 只在「单机 / 房间里」才切到播放页。首页（APP.mode 为空）边听边逛时，
+     自动接下一首也会走到这里，以前会突然把播放页弹出来盖住首页——迷你播放条才是首页该有的样子。 */
+  if (!silent && APP.mode) enterMain();
+  UI.songName.textContent = t.name;
+  /* 切歌过渡：封面和歌名轻微上浮淡入，避免硬切 */
+  if (UI.cardPlayer) {
+    UI.cardPlayer.classList.remove("trackSwap");
+    void UI.cardPlayer.offsetWidth;
+    UI.cardPlayer.classList.add("trackSwap");
+    setTimeout(() => { if (UI.cardPlayer) UI.cardPlayer.classList.remove("trackSwap"); }, 520);
+  }
+  applyCoverUI(t);
+  queueCover(t, true);
+  UI.seek.value = 0;
+  seekPaint();
+  UI.tCur.textContent = "0:00";
+  UI.tDur.textContent = fmtTime(t.dur || 0);
+  UI.btnPlay.textContent = startPlay ? "❚❚" : "▶";
+  /* 界面渲染挪到下一个任务：切歌瞬间先把解码和出声让出来。
+     大曲库时 renderPlaylist 一次要建上百个节点，同步跑会让起播顿一下。 */
+  setTimeout(() => {
+    if (APP.curId !== t.id) return;   // 期间又切歌了，别再画旧的
+    try { noteRecent(t); renderPlaylist(); renderLyrics(); mediaSync(); } catch (e) {}
+    try { ensureBuffer(); } catch (e) {}   // 提前把「下一首」拉下来
+    if (t.url) autoLyric(t);               // 歌词自动匹配（当前这首开播就查）
+  }, 0);
+}
+
+/* ---------- 播放进度记忆：下次打开接着上次的位置 ---------- */
+function saveProgress() {
+  const t = findTrack(APP.curId);
+  if (!t || !t.name) return;
+  try {
+    localStorage.setItem("duet_pos_v1", JSON.stringify({
+      key: trackKey(t), name: t.name,
+      pos: audio.ended ? 0 : Math.max(0, audio.currentTime || 0),
+      ts: Date.now(),
+    }));
+  } catch (e) {}
+}
+
+function readResume() {
+  try {
+    const rec = JSON.parse(localStorage.getItem("duet_pos_v1") || "null");
+    return rec && rec.key ? rec : null;
+  } catch (e) { return null; }
+}
+
+async function restoreProgress() {
+  /* 只在「我的音乐」里找上次那首：一起听歌单每次都是空的 */
+  if (!APP.lib.length) return;
+  const rec = readResume();
+  if (!rec) return;
+  /* 引用模式的歌启动时还没有 url，要先把手机里的文件读出来 */
+  const t = APP.lib.find((x) => (x.url || x.ref) && trackKey(x) === rec.key);
+  if (!t) return;
+  const pos = Number(rec.pos) || 0;
+  if (pos < 3) return;
+  if (!t.url) {
+    if (!t.ref || !FREF) return;
+    try { if (!(await ensureUrl(t))) return; } catch (e) { return; }
+  }
+  loadTrackAudio(t, true);
+  try { audio.pause(); } catch (e) {}
+  APP.pendApply = { pos, playing: false };
+  UI.txtListText.textContent = "上次听到「" + t.name + "」" + fmtTime(pos) + "，点播放继续";
+  renderResumeCard(t, pos);
+}
+
+/* 首页「接着上次听」入口：显示上次的歌和位置，点一下直接续播 */
+function renderResumeCard(t, pos) {
+  const b = $("#btnResume");
+  if (!b) return;
+  if (!t) { b.classList.add("hidden"); return; }
+  if ($("#resumeName")) $("#resumeName").textContent = "接着听「" + biPretty(t.name) + "」";
+  if ($("#resumeInfo")) $("#resumeInfo").textContent = "上次听到 " + fmtTime(pos || 0);
+  b.classList.remove("hidden");
+}
+
+async function resumeLast() {
+  const rec = readResume();
+  if (!rec) { renderResumeCard(null); return; }
+  const t = APP.lib.find((x) => (x.url || x.ref) && trackKey(x) === rec.key);
+  if (!t) { hint("上次那首歌已经不在「我的音乐」里了", 4000); renderResumeCard(null); return; }
+  const pos = Number(rec.pos) || 0;
+  enterSolo();
+  renderResumeCard(null);
+  if (!t.url) {
+    hint("正在读取「" + t.name + "」…", 2500);
+    try { if (!(await ensureUrl(t))) { hint("这个文件打不开了，重新选一次文件再试", 5000); return; } } catch (e) { return; }
+  }
+  loadTrackAudio(t);
+  /* metadata 一就绪就跳到上次的位置并接着播 */
+  APP.pendApply = { pos, playing: true };
+  APP.wantPlaying = true;
+}
+
+setInterval(saveProgress, 5000);
+audio.addEventListener("pause", saveProgress);
+audio.addEventListener("ended", saveProgress);
+window.addEventListener("pagehide", saveProgress);
+document.addEventListener("visibilitychange", () => { if (document.hidden) saveProgress(); });
+
+/* 播放失败时把原因显示出来，而不是静默 */
+function playSafe() {
+  const p = audio.play();
+  armPlayWatchdog();
+  if (!p || !p.catch) return;
+  p.catch((e) => {
+    const name = (e && e.name) || "UnknownError";
+    if (name === "AbortError") {
+      /* 只是被 pause()/重新加载打断了，不是真的坏。
+         只有「本机现在还该播」才重试；对方刚按了暂停就绝不能自己又响起来。 */
+      if (APP.wantPlaying !== false && audio.paused && APP.curId && (APP._playRetry || 0) < 2) {
+        APP._playRetry = (APP._playRetry || 0) + 1;
+        setTimeout(() => {
+          if (APP.wantPlaying !== false && audio.paused && APP.curId) playSafe();
+        }, 500);
+      }
+      return;
+    }
+    if (name === "NotAllowedError") {
+      hint("浏览器拦住了自动播放，请再点一下播放键");
+    } else if (name === "NotSupportedError") {
+      const t = findTrack(APP.curId);
+      const ext = (String((t && t.name) || "").match(/\.([a-z0-9]{2,5})$/i) || [])[1];
+      hint(t
+        ? "「" + t.name + "」解不了（" + (ext ? "." + ext.toLowerCase() : "未知格式") +
+          "）：可能是格式不支持，或文件没传完整。建议转成 MP3，或让对方重新发一次"
+        : "这首歌的格式浏览器解不了，建议先转成 MP3 再添加", 8000);
+    } else {
+      hint("播放失败：" + name);
+    }
+  });
+}
+
+/* 点播放却没真的响：真机上偶发的那种「play() 不报错也不出声」（WebView 音频管线休眠、
+   音频焦点被别的 App 抢走）。这时 paused 甚至已经变成 false，状态一广播，对方也跟着
+   停在原地看着——表现就是「点开始播放，两台都没反应」。
+   这里点播后盯 1.2 秒：进度一点没走就重挂一次源再播，最多救两次。 */
+var _playWdTimer = 0, _resumeTries = 0;
+function armPlayWatchdog() {
+  clearTimeout(_playWdTimer);
+  const ct0 = Number(audio.currentTime) || 0;
+  _playWdTimer = setTimeout(() => {
+    if (APP.wantPlaying === false || !audio.src || audio.ended) return;
+    if (!audio.paused && (Number(audio.currentTime) || 0) - ct0 > 0.15) return;  // 真在放
+    resumeByReload();
+  }, 1200);
+}
+function resumeByReload() {
+  const t = findTrack(APP.curId);
+  if (!t) return false;
+  if (_resumeTries >= 2) {
+    hint("这台设备放不出声：换一首歌试试，或者退出 App 重新打开", 6000);
+    return false;
+  }
+  _resumeTries++;
+  const pos = Number(audio.currentTime) || 0;
+  /* 旧地址不立刻 revoke：时长探测和锁屏可能还捏着它，马上收走会让那边读到空。
+     但一直不收就是泄漏（卡一次多一个），所以 30 秒后再释放。 */
+  const _oldUrl = t.url;
+  try { if (t.blob) t.url = URL.createObjectURL(t.blob); } catch (e) {}
+  if (_oldUrl && _oldUrl !== t.url && _oldUrl.indexOf("blob:") === 0) {
+    setTimeout(() => { try { URL.revokeObjectURL(_oldUrl); } catch (e) {} }, 30000);
+  }
+  if (!t.url || !t.blob) return false;
+  APP.fadeArmed = true;
+  audio.src = t.url;
+  audio.load();
+  APP.endSrc = audio.src;
+  audio.addEventListener("loadedmetadata", () => {
+    try { if (pos > 0.2 && isFinite(audio.duration)) audio.currentTime = Math.min(pos, audio.duration - 0.2); } catch (e) {}
+  }, { once: true });
+  APP.wantPlaying = true;
+  applyVol();
+  playSafe();
+  /* 救回来以后补一次状态广播，让对方也跟上（上一条可能报的是「暂停」） */
+  setTimeout(() => { try { onLocalAction(); } catch (e) {} }, 220);
+  return true;
+}
+
+/* 有些电脑上 audio 会卡在「显示正在播放，但 readyState 一直是 0、duration 读不到」，
+   表现就是进度条完全不动、也没有声音。这里定时自检，命中就重建 blob 地址自愈。 */
+/* 卡住自愈：以前只看 readyState===0，某些机型上 duration 一时读不到就误判成卡死，
+   于是重载 blob —— 听感上就是「播着播着顿一下」。现在改成看进度有没有真的不动。 */
+let _stuckTicks = 0, _stuckPos = -1;
+function audioLoadingStuck() {
+  if (!audio.src || audio.paused || audio.ended) { _stuckPos = -1; return false; }
+  const p = Number(audio.currentTime) || 0;
+  const frozen = Math.abs(p - _stuckPos) < 0.05 && audio.readyState < 3;
+  _stuckPos = p;
+  return frozen;
+}
+function reloadStuckAudio() {
+  const t = findTrack(APP.curId);
+  if (!t || !t.blob) return false;
+  if ((t._heals || 0) >= 2) return false;   // 每首歌最多自愈两次，避免死循环
+  t._heals = (t._heals || 0) + 1;
+  const pos = audio.currentTime || 0;
+  try { if (t.url) URL.revokeObjectURL(t.url); } catch (e) {}
+  t.url = URL.createObjectURL(new Blob([t.blob]));
+  APP.pendApply = pos > 0 ? { pos: pos, playing: true } : null;
+  audio.src = t.url;
+  audio.load();
+  APP.endSrc = audio.src;      // 自愈换了源，播完还要能接下一首
+  playSafe();
+  hint("音频加载卡住了，已自动重新加载「" + t.name + "」");
+  return true;
+}
+setInterval(() => {
+  if (!audioLoadingStuck()) { _stuckTicks = 0; return; }
+  if (++_stuckTicks < 3) return;            // 连续 6 秒都卡着才算真的卡住
+  _stuckTicks = 0;
+  if (!reloadStuckAudio()) {
+    hint("音频一直加载不出来：请检查电脑有没有可用的扬声器/音频输出设备，或刷新页面重试", 6000);
+  }
+}, 2000);
+
+/* 另一种卡法：数据够（readyState>=3）、界面也显示在播，但 currentTime 就是不走 ——
+   解码器卡死、音频输出被别的 App 抢走、或 WebView 把 blob 悄悄废弃了。
+   上面那个只看 readyState<3 的检测抓不到这种。连续 9 秒一秒都没前进才介入，
+   先重试一次 play()（多数情况是 play 的 Promise 被静默吞了），还不动再重建地址。 */
+let _stallAt = 0, _stallPos = -1, _stallN = 0;
+function watchPlayStall(el, now) {
+  const a = el || audio;
+  if (!a || !a.src || a.paused || a.ended || a.seeking) { _stallAt = 0; _stallPos = -1; _stallN = 0; return; }
+  if (a.readyState < 3) { _stallAt = 0; return; }          // 还在正常缓冲，不算停滞
+  if (!now) now = Date.now();
+  const p = Number(a.currentTime) || 0;
+  if (_stallPos < 0 || Math.abs(p - _stallPos) > 0.05) { _stallAt = now; _stallPos = p; return; }
+  if (now - _stallAt < 9000) return;
+  _stallAt = now;
+  _stallN++;
+  try { DIAG.push("播放", "进度停滞 9 秒（第 " + _stallN + " 次），开始自愈"); } catch (e) {}
+  if (_stallN === 1) {
+    /* 先别动源：多数情况是 play() 的 Promise 被 WebView 静默吞了，重发一次就好 */
+    try { const pr = a.play(); if (pr && pr.catch) pr.catch(() => {}); } catch (e) {}
+    return;
+  }
+  if (!reloadStuckAudio()) _stallN = 0;
+}
+setInterval(() => { try { watchPlayStall(); } catch (e) {} }, 3000);
+
+audio.onerror = () => {
+  if (!APP.curId) return; // 主动停歌时 clear src 也会触发，这里忽略
+  const t = findTrack(APP.curId);
+  // 本地有文件但播不了时，重建一次 Blob 地址再试（地址被作废/异常的情况能自愈）
+  if (t && t.blob && !t._retried) {
+    t._retried = true;
+    try {
+      if (t.url) URL.revokeObjectURL(t.url);
+      const mime = t.type || guessMime(t.name);
+      t.url = URL.createObjectURL(new Blob([t.blob], { type: mime }));
+      audio.src = t.url;
+      audio.load();
+      playSafe();
+      UI.txtListText.textContent = "已自动重新加载「" + t.name + "」…";
+      return;
+    } catch (e) {}
+  }
+  const e = audio.error;
+  const code = e ? e.code : 0;
+  hint("「" + (t ? t.name : "这首歌") + "」打不开（错误码 " +
+    (code || "?") + "）：格式可能不被支持，或文件不完整", 6000);
+  /* 解码失败/格式不支持：单机模式自动跳下一首，别卡在原地；连续坏 3 首就停 */
+  if ((code === 3 || code === 4) && APP.mode === "solo") {
+    if ((APP.badStreak = (APP.badStreak || 0) + 1) <= 3) {
+      setTimeout(() => {
+        if (APP.curId !== (t && t.id)) return;   /* 用户已经自己切走了 */
+        if (!skipBrokenTrack()) APP.badStreak = 0;
+      }, 400);
+    } else {
+      APP.badStreak = 0;
+      hint("连续几首都播不了，先停在这里；检查一下文件是否完整", 7000);
+    }
+  }
+};
+
+/* 播不了就按当前模式换下一首（顺序/随机/循环都算上），换不了就说明原因 */
+function skipBrokenTrack() {
+  const nx = peekNext();
+  if (!nx || nx.id === APP.curId) return false;
+  if (!nx.url) {
+    playWhenReady(nx, "下一首「" + nx.name + "」正在准备，好了会自动接上");
+    return false;
+  }
+  hint("这首播不了，已跳到「" + nx.name + "」", 5000);
+  selectTrack(nx.id, true, true);
+  return true;
+}
+
+/* 正常出声就把「连续失败」计数清零 */
+audio.addEventListener("playing", () => { APP.badStreak = 0; });
+
+audio.onloadedmetadata = () => {
+  UI.tDur.textContent = fmtTime(audio.duration);
+  const t = findTrack(APP.curId);
+  if (t && !t.dur) t.dur = audio.duration || 0;
+  if (APP.pendApply) {
+    const p = APP.pendApply;
+    APP.pendApply = null;
+    try { audio.currentTime = Math.min(p.pos, audio.duration || p.pos); } catch (e) {}
+    if (p.playing) playSafe();
+    else audio.pause();
+  }
+};
+
+/* 选择/切换歌曲（用户主动） */
+/* keepQueue：自动接下一首 / 上一首下一首按钮时用。
+   以前每次 selectTrack 都拿「当前界面上的列表」重算播放队列，
+   于是听着听着切到收藏/最近/未听，队列就被换成那个列表（可能只有一首，或者把
+   刚播完的歌挤出去），歌一播完就找不到下一首，直接停在那里 —— 单机不自动切歌的根源。 */
+async function selectTrack(id, startPlay, keepQueue) {
+  // 本机用户主动选歌：记下意图，2 秒内压过对方补发的旧状态
+  APP.localIntentTs = Date.now();
+  APP._playRetry = 0;
+  _resumeTries = 0;
+  /* 手动换歌：取消「播完这首就停」的等待 */
+  if (APP.sleepPending) { APP.sleepPending = false; renderSleepChip(); }
+  /* 已经切到别的歌了：取消「等下一首准备好」的排队，避免过一会儿又自己跳回来 */
+  cancelPendingNext();
+  const t = findTrack(id);
+  if (!t) return;
+  /* 换了歌：之前为别的歌排队/重试的预取全部作废，优先保证这一首 */
+  if (id !== APP.curId) APP.prepEpoch = (APP.prepEpoch || 0) + 1;
+  if (trackUnsupported(t)) {
+    hint(unsupportedHint(t), 8000);
+    return;
+  }
+  /* 引用模式的歌：第一次播放现场从手机里读出来，会多等 1-2 秒 */
+  if (!t.url && t.ref) {
+    hint("正在读取「" + t.name + "」…", 2500);
+    await ensureUrl(t);
+  }
+  if (!t.url) {
+    if (adoptLocal(t)) {
+      if (!t.url) await ensureUrl(t);
+      if (!t.url) { hint("这首歌没能从手机里读出来，重新选一次文件再试", 5000); return; }
+      /* 自己列表里就有同一个文件：直接播，不用等对方传 */
+      if (startPlay) APP.wantPlaying = true;
+      loadTrackAudio(t, false, startPlay);
+      ensureBuffer();
+      setTimeout(onLocalAction, 40);
+      return;
+    }
+    if (t.missing) {
+      hint("「" + t.name + "」的音频副本已经释放，重新选一次这个文件就能听", 6000);
+      pickRefs();
+      return;
+    }
+    if (t.state === "recv" || t.state === "waiting") {
+      APP.pendPlayId = id;   // 加载好之后自动开始播
+      requestTrackFile(t.id, t.owner || "");
+      hint("「" + t.name + "」还在加载，进度到 100% 会自己开始播放");
+    } else {
+      hint("这首歌还没传到你设备上，先别急（可以让对方用微信把歌发给你，再用「添加歌曲」加进来）");
+    }
+    return;
+  }
+  /* 单机：用户点歌那一刻看到的列表就是连播队列；自动接歌保持原队列不动 */
+  if (APP.mode === "solo" && !keepQueue) { APP.playQ = playQueueList().map((x) => x.id); APP.playQOn = true; }
+  if (startPlay) APP.wantPlaying = true;
+  loadTrackAudio(t, false, startPlay);
+  ensureBuffer();
+  setTimeout(onLocalAction, 40);
+}
+
+/* ---------- 随机播放：两端用同一个种子洗牌，保证选中同一首 ---------- */
+function trackKey(t) {
+  return (t.name || "") + "|" + (t.size || 0);
+}
+/* 本地「我的列表」里已经有同一个文件时直接借用，不用再等对方传一遍 */
+function adoptLocal(t) {
+  if (!t || t.url) return !!t;
+  /* 本机列表里同名同大小的歌：有音频就直接用，只有引用位置就接过来按需读 */
+  const mine = APP.lib.find((x) => (x.url || x.ref) && trackKey(x) === trackKey(t));
+  if (!mine) return false;
+  if (mine.url) { t.blob = mine.blob; t.url = mine.url; }
+  else { t.ref = mine.ref; t.missing = false; }
+  t.size = mine.size || t.size;
+  t.dur = t.dur || mine.dur || 0;
+  t.type = t.type || mine.type;
+  t.state = "local";
+  t.pct = 0;
+  t.sending = false;
+  if (!t.owner) t.owner = APP.me;
+  return true;
+}
+
+function shuffleOrder(list) {
+  const src = list || APP.tracks;
+  const keys = src.map(trackKey);
+  let s = (APP.shuffleSeed || 1) >>> 0;
+  const rnd = () => {
+    s = (s + 0x6D2B79F5) >>> 0;
+    let x = s;
+    x = Math.imul(x ^ (x >>> 15), x | 1);
+    x ^= x + Math.imul(x ^ (x >>> 7), x | 61);
+    return ((x ^ (x >>> 14)) >>> 0) / 4294967296;
+  };
+  for (let i = keys.length - 1; i > 0; i--) {
+    const j = Math.floor(rnd() * (i + 1));
+    const tmp = keys[i];
+    keys[i] = keys[j];
+    keys[j] = tmp;
+  }
+  return keys;
+}
+
+function shuffleNeighbor(dir, list) {
+  const src = list || APP.tracks;
+  const perm = shuffleOrder(src);
+  if (!perm.length) return null;
+  const cur = src.find((t) => t.id === APP.curId);
+  let i = cur ? perm.indexOf(trackKey(cur)) : -1;
+  if (i < 0) i = dir > 0 ? -1 : 0;
+  /* 随机本轮不重复：向后只挑还没听过的那首；整轮听完就自动重开一轮 */
+  if (dir > 0 && APP.shufflePlayed && APP.shufflePlayed.size) {
+    for (let n = 1; n <= perm.length; n++) {
+      const key = perm[(i + n) % perm.length];
+      if (APP.shufflePlayed.has(key)) continue;
+      const t = src.find((x) => trackKey(x) === key);
+      if (t) return t;
+    }
+    APP.shufflePlayed.clear();
+    if (cur) APP.shufflePlayed.add(trackKey(cur));
+    hint("随机这一轮听完了，重新开始一轮", 2600);
+    for (let n = 1; n <= perm.length; n++) {
+      const key = perm[(i + n) % perm.length];
+      if (cur && key === trackKey(cur)) continue;
+      const t = src.find((x) => trackKey(x) === key);
+      if (t) return t;
+    }
+    return null;
+  }
+  for (let n = 0; n < perm.length; n++) {
+    i = (i + dir + perm.length) % perm.length;
+    const key = perm[i];
+    const t = src.find((x) => trackKey(x) === key);
+    if (t) return t;
+  }
+  return null;
+}
+
+function shuffleRoundText() {
+  const total = activeTracks().length;
+  const n = Math.min(APP.shufflePlayed ? APP.shufflePlayed.size : 0, total);
+  return "随机播放 · 本轮 " + n + "/" + total;
+}
+/* 随机开启/种子变化时重置本轮，当前这首算已经听过 */
+function resetShuffleRound() {
+  APP.shufflePlayed = new Set();
+  const cur = findTrack(APP.curId);
+  if (APP.shuffle && cur) APP.shufflePlayed.add(trackKey(cur));
+}
+
+function renderShuffleBtn() {
+  const b = $("#btnShuffle");
+  if (b) {
+    b.classList.toggle("on", APP.shuffle);
+    /* 固定写「随机」，用高亮表示开关，避免和「循环：顺序」看起来像两个重复按钮 */
+    b.textContent = "随机";
+    b.title = APP.shuffle ? shuffleRoundText() : "随机播放开关：点一下开启（和对方同步）";
+  }
+  renderPlayModeBtn();
+  renderModeHint();
+}
+
+function renderRepeatBtn() {
+  const b = $("#btnRepeat");
+  if (!b) return;
+  b.textContent = APP.repeat === 2 ? "单曲" : APP.repeat === 1 ? "列表" : "顺序";
+  b.classList.toggle("on", APP.repeat > 0);
+  b.title = APP.repeat === 0 ? "顺序播放：播完最后一首停止"
+    : APP.repeat === 1 ? "列表循环：最后一首播完回到第一首"
+    : "单曲循环：一直重复当前这首";
+  renderPlayModeBtn();
+  renderModeHint();
+}
+
+/* 一个按钮走完四种模式：顺序 → 列表 → 单曲 → 随机。底层仍用 shuffle / repeat 两个状态，同步逻辑不变 */
+const PLAY_MODE_ORDER = ["seq", "list", "one", "shuffle"];
+function currentPlayMode() {
+  if (APP.shuffle) return "shuffle";
+  return APP.repeat === 2 ? "one" : APP.repeat === 1 ? "list" : "seq";
+}
+function renderPlayModeBtn() {
+  const b = $("#btnPlayMode");
+  if (!b) return;
+  const m = currentPlayMode();
+  b.textContent = m === "shuffle" ? "随机" : m === "one" ? "单曲" : m === "list" ? "列表" : "顺序";
+  b.classList.toggle("on", m !== "seq");
+  b.title = m === "shuffle" ? (shuffleRoundText() || "随机播放")
+    : m === "one" ? "单曲循环：一直重复当前这首"
+    : m === "list" ? "列表循环：最后一首播完回到第一首"
+    : "顺序播放：播完最后一首停止";
+}
+function setPlayMode(m) {
+  const sh = m === "shuffle";
+  APP.shuffle = sh;
+  APP.shuffleSeed = sh ? (Math.floor(Math.random() * 2147483000) + 1) : 0;
+  APP.repeat = m === "one" ? 2 : m === "seq" ? 0 : 1;   // 随机按列表循环走，播到底继续
+  resetShuffleRound();
+  APP.shuffleVer++;
+  renderShuffleBtn();
+  renderRepeatBtn();
+  renderPlayModeBtn();
+  saveMode();
+  try { renderQueue(); } catch (e) {}   // 歌单页当场换成随机后的顺序，不用退出重进
+  publishMode();
+  toast(modeText());
+}
+function cyclePlayMode() {
+  const i = PLAY_MODE_ORDER.indexOf(currentPlayMode());
+  setPlayMode(PLAY_MODE_ORDER[(i + 1) % PLAY_MODE_ORDER.length]);
+}
+
+function modeText() {
+  if (APP.shuffle) return "已切到随机播放（两边同步）";
+  if (APP.repeat === 2) return "已切到单曲循环（两边同步）";
+  if (APP.repeat === 1) return "已切到列表循环（两边同步）";
+  return "已切到顺序播放（两边同步）";
+}
+
+function renderModeHint() {
+  const h = $("#modeHint");
+  if (!h) return;
+  h.textContent = APP.shuffle ? shuffleRoundText()
+    : APP.repeat === 2 ? "单曲循环"
+    : APP.repeat === 1 ? "列表循环"
+    : "顺序播放";
+}
+
+function saveMode() {
+  try {
+    localStorage.setItem("duet_mode_v1", JSON.stringify({
+      shuffle: APP.shuffle, seed: APP.shuffleSeed, repeat: APP.repeat,
+    }));
+  } catch (e) {}
+}
+
+function loadMode() {
+  try {
+    const m = JSON.parse(localStorage.getItem("duet_mode_v1") || "null");
+    if (!m) return;
+    APP.shuffle = !!m.shuffle;
+    APP.shuffleSeed = Number(m.seed) || 0;
+    APP.repeat = clamp(Number(m.repeat) || 0, 0, 2);
+  } catch (e) {}
+}
+
+function publishMode() {
+  publish({ k: "mode", from: APP.me, ver: APP.shuffleVer, on: APP.shuffle, seed: APP.shuffleSeed, repeat: APP.repeat });
+}
+
+function toggleShuffle() {
+  APP.shuffle = !APP.shuffle;
+  APP.shuffleSeed = APP.shuffle ? (Math.floor(Math.random() * 2147483000) + 1) : 0;
+  resetShuffleRound();
+  APP.shuffleVer++;
+  renderShuffleBtn();
+  saveMode();
+  try { renderQueue(); } catch (e) {}
+  publishMode();
+  toast(modeText());
+}
+
+function toggleRepeat() {
+  APP.repeat = (APP.repeat + 1) % 3;
+  APP.shuffleVer++;
+  renderRepeatBtn();
+  saveMode();
+  publishMode();
+  toast(modeText());
+}
+
+function stepTrack(dir) {
+  const list = activeTracks();
+  if (!list.length) return;
+  haptic("switch");
+
+  let t;
+  if (APP.shuffle) {
+    t = shuffleNeighbor(dir, list);
+    if (!t) { hint("随机列表里没有能播的歌"); return; }
+  } else {
+    let i = list.findIndex((x) => x.id === APP.curId);
+    if (i < 0) i = 0;
+    let j = i + dir;
+    if (j < 0) j = 0;
+    if (j >= list.length) j = list.length - 1;
+    t = list[j];
+  }
+  if (!t) return;
+  /* 手动跳歌：抢占传输/读取顺序，旧预取任务作废 */
+  APP.prepEpoch = (APP.prepEpoch || 0) + 1;
+  /* 还没地址（引用歌没读出来 / 对方的歌没传完）：当场开始准备，好了自动播，
+     不再只弹一句「还没加载好」然后什么都不做 */
+  if (!t.url) {
+    playWhenReady(t, APP.mode === "solo"
+      ? "正在准备「" + t.name + "」，好了会自动播放"
+      : "「" + t.name + "」还没传完，好了会自动播放");
+    return;
+  }
+  selectTrack(t.id, true, true);   /* 上/下一首：沿用当前队列，别按界面重排 */
+}
+
+/* ===================== 一首播完：接下一首 =====================
+   这里以前有两处硬伤：
+   1) 守卫写成 `if (!audio.ended) return`。部分 WebView（尤其是接了 WebAudio 音量归一化
+      的播放链路）ended 事件已经派发、ended 属性还是 false，于是每次都直接 return，
+      表现就是「单机听歌不会自动切下一首」。现在改用「源地址 + 本次播放序号」判重。
+   2) 接歌依赖 300ms 轮询等待文件读出，锁屏/切后台时定时器被节流，下一首迟迟不开始。 */
+function endKeyNow() {
+  return (APP.playN || 0) + "|" + (audio.src || "");
+}
+function onTrackEnded() {
+  const src = audio.src || "";
+  /* 旧源迟到的 ended：当前元素已经换成新歌了，别再跳一首 */
+  if (APP.endSrc && src && src !== APP.endSrc) return;
+  /* 同一次播放只处理一次（ended 事件与下面的看门狗可能同时到） */
+  const key = endKeyNow();
+  if (APP._endDoneKey === key) return;
+  APP._endDoneKey = key;
+
+  /* 睡眠定时选了「播完当前这首」：到点后不再自动接下一首 */
+  if (APP.sleepPending) {
+    APP.sleepPending = false;
+    APP.wantPlaying = false;
+    APP.remoteBase = null;
+    UI.btnPlay.textContent = "▶";
+    applyVol();
+    renderSleepChip();
+    setTimeout(onLocalAction, 60);
+    hint("睡眠定时到了，已自动暂停", 4000);
+    return;
+  }
+  /* 对方刚改过状态时先别抢着推进，但也绝不能直接停在末尾——
+     延后一点再处理，保证歌与歌之间始终能接上 */
+  const wait = 1500 - (Date.now() - APP.lastStateApplyTs);
+  if (wait > 0 && (APP._endTries || 0) < 6) {
+    APP._endTries = (APP._endTries || 0) + 1;
+    if (APP._endTimer) clearTimeout(APP._endTimer);
+    APP._endTimer = setTimeout(() => {
+      APP._endTimer = null;
+      APP._endDoneKey = "";          // 这是重试，允许再进一次
+      onTrackEnded();
+    }, wait + 40);
+    return;
+  }
+  APP._endTries = 0;
+
+  if (APP.repeat === 2) {
+    // 单曲循环：原地重播（各自重播，再把状态广播过去对齐）
+    try { audio.currentTime = 0; } catch (e) {}
+    APP.remoteBase = { pos: 0, ts: Date.now(), playing: true };
+    playSafe();
+    onLocalAction();
+    return;
+  }
+
+  const list = activeTracks();
+  if (APP.shuffle) {
+    const t = shuffleNeighbor(1, list);
+    if (t) {
+      /* 有地址就立刻切；没有地址（引用歌还没读出来 / 对方的歌没传完）
+         记下这首并当场开始准备，好了自动接上，绝不把「暂停」广播给对方 */
+      playWhenReady(t, "下一首「" + t.name + "」正在准备，好了会自动接着播");
+      ensureBuffer();
+    }
+    return;
+  }
+
+  const i = list.findIndex((t) => t.id === APP.curId);
+  let next = list[i + 1];
+  if (!next && APP.repeat === 1 && list.length) next = list[0];
+  if (next) {
+    /* 关键：下一首还没准备好时不能停播，更不能把「暂停」广播给对方——
+       对方收到后也会停住，两边就都卡在上一首末尾了。
+       这里会继续读引用文件 / 催对方传歌，拿到地址后自动开播。 */
+    playWhenReady(next, "下一首「" + next.name + "」正在准备，好了会自动接着播");
+    ensureBuffer();
+    return;
+  }
+  // 顺序播放到底：停下
+  UI.btnPlay.textContent = "▶";
+  APP.remoteBase = null;
+  onLocalAction();
+  ensureBuffer();
+}
+audio.onended = onTrackEnded;
+
+/* 重新从头开始播（用户再点播放 / 单曲循环 / 自愈重载）时清掉判重钥匙 */
+audio.addEventListener("playing", () => { if ((Number(audio.currentTime) || 0) < 1.2) APP._endDoneKey = ""; });
+
+/* 看门狗：ended 事件偶发丢失（锁屏、WebView 节流、切换音频输出设备）也照样接下一首 */
+setIntervalNative(() => {
+  if (!audio.src || APP.wantPlaying === false) return;
+  const dur = Number(audio.duration) || 0;
+  if (dur < 1.5) return;
+  const atEnd = audio.ended || (audio.paused && (Number(audio.currentTime) || 0) >= dur - 0.35);
+  if (!atEnd) return;
+  if (APP._endDoneKey === endKeyNow()) return;   // 已经处理过了，别重复跳歌
+  onTrackEnded();
+}, 1000);
+
+/* ===================== 倍速播放（两端同步） ===================== */
+const SPEED_KEY = "duet_speed_v1";
+APP.speed = 1;
+APP.tempSpeed = null;       // 长按 2× 试听时的临时倍速（不持久、不广播）
+APP.speedBeforeHold = 1;
+try {
+  const sv = Number(JSON.parse(localStorage.getItem(SPEED_KEY) || "1"));
+  if (isFinite(sv) && sv >= 0.25 && sv <= 3) APP.speed = sv;
+} catch (e) {}
+
+function normSpeed(v) {
+  const n = Number(v);
+  if (!isFinite(n)) return 1;
+  /* 自定义倍速范围：0.25×–3×，按 0.05 取整 */
+  return Math.min(3, Math.max(0.25, Math.round(n * 20) / 20));
+}
+function speedText(v) {
+  const n = normSpeed(v);
+  return (n === Math.round(n) ? n.toFixed(1) : String(n)) + "×";
+}
+function effectiveSpeed() {
+  return normSpeed(APP.tempSpeed != null ? APP.tempSpeed : APP.speed);
+}
+function applySpeedToAudio() {
+  try {
+    /* 用户倍速 × 漂移修正。这里不经过 normSpeed：它按 0.05 取整，
+       3% 的微调会被放大成 5%，那就听得出来了。 */
+    const base = effectiveSpeed();
+    const target = Math.min(3.5, Math.max(0.2, base * (APP.drift || 1)));
+    if (audio.defaultPlaybackRate !== target) audio.defaultPlaybackRate = target;
+    if (audio.playbackRate !== target) audio.playbackRate = target;
+    /* 变速不变调：3% 的微调本来听不出，变调反而会露出来 */
+    try {
+      if ("preservesPitch" in audio) audio.preservesPitch = true;
+      else if ("webkitPreservesPitch" in audio) audio.webkitPreservesPitch = true;
+    } catch (e2) {}
+  } catch (e) {}
+}
+function renderSpeed() {
+  const txt = speedText(effectiveSpeed()) + (APP.tempSpeed != null ? " 试听" : "");
+  if (UI.btnSpeed) UI.btnSpeed.textContent = txt;
+  [UI.speedChips, UI.stageSpeedRow].forEach((box) => {
+    if (!box) return;
+    box.querySelectorAll("[data-speed]").forEach((b) => {
+      b.classList.toggle("on", Math.abs(Number(b.getAttribute("data-speed")) - APP.speed) < 0.001);
+    });
+  });
+  /* 自定义倍速滑块：拖动过程中不要被重绘打断 */
+  [["#spdRange", "#spdVal"], ["#stageSpdRange", "#stageSpdVal"]].forEach(([ri, li]) => {
+    const r = $(ri), l = $(li);
+    if (r && document.activeElement !== r) r.value = String(APP.speed);
+    if (l) l.textContent = speedText(APP.speed);
+  });
+}
+function setSpeed(v, silent) {
+  APP.speed = normSpeed(v);
+  APP.tempSpeed = null;
+  try { localStorage.setItem(SPEED_KEY, JSON.stringify(APP.speed)); } catch (e) {}
+  /* 同时记在这首歌名下：下次再放到这首还是这个速度 */
+  const cur = findTrack(APP.curId);
+  if (cur) { cur.spd = APP.speed; saveTrack(cur); }
+  applySpeedToAudio();
+  renderSpeed();
+  if (!silent) publish({ k: "speed", from: APP.me, v: APP.speed, ts: Date.now() });
+}
+/* 长按试听：临时切到 2×，松手恢复原来的倍速 */
+function holdSpeed2x(on) {
+  if (on) {
+    if (APP.tempSpeed != null) return;
+    APP.speedBeforeHold = APP.speed;
+    APP.tempSpeed = 2;
+  } else {
+    if (APP.tempSpeed == null) return;
+    APP.tempSpeed = null;
+    APP.speed = APP.speedBeforeHold != null ? APP.speedBeforeHold : APP.speed;
+  }
+  applySpeedToAudio();
+  renderSpeed();
+}
+
+/* ===================== 播放状态同步（双方对等） ===================== */
+function onLocalAction() {
+  if (!APP.mqs.length) return;
+  APP.stateVer++;
+  APP.lastBy = APP.me;
+
+  /* 切歌/缓冲的那一瞬间 audio.paused 还是 true，但本机其实要继续播。
+     如果这时广播 playing:false，对方会跟着暂停，两边就卡在切歌处。
+     只要还有播放意图、没播完、也没报错，就按「正在播」上报。 */
+  /* 刚点过播放（2.5 秒内）就先按「在播」上报：真机上偶尔 play() 静默失败，
+     这里若直接报暂停，对方收到会一起停 —— 就成了「两台都没声」。*/
+  const justPressed = APP.wantPlaying !== false && Date.now() - (APP.localIntentTs || 0) < 2500;
+  const loadingIntent = justPressed || (APP.wantPlaying !== false && !!audio.src &&
+    !audio.ended && !audio.error && audio.readyState < 3);
+  const playingNow = !audio.paused || loadingIntent;
+
+  const send = () => publish({
+    k: "state", from: APP.me, ver: APP.stateVer, by: APP.me,
+    trk: APP.curId, pos: audio.currentTime, playing: playingNow, ts: Date.now(),
+    spd: APP.speed,
+  });
+  send();
+  setTimeout(send, 250);
+  setTimeout(send, 800);
+
+  APP.remoteBase = { pos: audio.currentTime, ts: Date.now(), playing: playingNow };
+}
+
+function applyPeerState(m, force) {
+  if (typeof m.ver !== "number") return;
+
+  /* 双方权限完全对等：没有“本机刚点过就优先”的特权，谁后发谁生效。
+     靠 ver（Lamport 时钟）判断新旧，后发的那条一定能盖住前一条。 */
+
+  const off = APP.offset || 0;
+  const tsLocal = m.ts - off;
+  const spd = normSpeed(m.spd || 1);
+  const elapsed = m.playing ? Math.max(0, (Date.now() - tsLocal) / 1000) * spd : 0;
+  let target = (m.pos || 0) + elapsed;
+  if (!isFinite(target) || target < 0) target = 0;
+
+  const prevVer = APP.stateVer;
+  const prevBy = APP.lastBy;
+  /* 断线重连后的补发（rc）：不走版本号去重，只用来把两边进度补齐 */
+  const reconn = !!m.rc;
+
+  if (!force && !reconn) {
+    if (m.ver < APP.stateVer) return;
+    if (m.ver === APP.stateVer) {
+      const by = m.by || "";
+      /* 还在等这首歌传过来：说明上一条同版本的状态没能应用成功，
+         不能按“重复补发”丢掉，要继续往下走去重试 */
+      if (!APP.pendingTarget) {
+        if (by < APP.lastBy) return;
+        if (by === APP.lastBy) {
+          /* 对方每 5 秒补发一次同一个状态：只更新基准用于显示差距，
+             绝不拉拽本地进度。中间怎么播是各自的事，只在开播/停播时对齐。
+             例外：本地和对方脱节（播放/暂停不一致，或正在播但进度差超过 2 秒），
+             说明是断线重连/被系统挂起后没跟上，这时继续走正式同步把状态拉回来。 */
+          APP.remoteBase = { pos: target, ts: Date.now(), playing: m.playing };
+          const mismatch = !!m.playing !== !audio.paused &&
+            Date.now() - (APP.localIntentTs || 0) > 2000;
+          const farBehind = !audio.paused && !!m.playing &&
+            Math.abs(audio.currentTime - target) > 2;
+          if (!mismatch && !farBehind) return;
+        }
+      }
+    }
+  }
+  /* 是不是一条新的指令（用来决定要不要弹提示，重试时不再重复弹） */
+  const fresh = !!force || reconn || m.ver > prevVer || (m.by || "") !== (prevBy || "");
+
+  /* ver 是各自设备累加的，不能直接拿来比大小，否则谁的数字大谁就永远压死对方。
+     这里按 Lamport 时钟处理：收到对方的版本就「只升不降」，自己再动作时在更高的基数上加一。 */
+  APP.stateVer = Math.max(APP.stateVer || 0, m.ver);
+  APP.lastBy = m.by || "";
+  APP.lastStateApplyTs = Date.now();
+  APP.applyRemote = true;
+
+  const wantId = m.trk ? localId(m.trk) : APP.curId;
+  const t = wantId ? findTrack(wantId) : null;
+  let keepBase = true;
+
+  // 让对方那边看到「对方在干什么」
+  const prevId = APP.curId;
+  const prevPlaying = !audio.paused;
+  if (fresh && !reconn) {
+    if (m.trk && wantId !== prevId) {
+      hint("房间切到「" + (t ? t.name : "另一首歌") + "」");
+      addSys(nameOf(m.from) + " 切到「" + (t ? t.name : "另一首歌") + "」");
+    } else if (!!m.playing !== prevPlaying) {
+      hint(m.playing ? "有人开始播放" : "有人暂停了");
+      addSys(nameOf(m.from) + (m.playing ? " 开始播放" : " 暂停了"));
+    }
+  }
+
+  try {
+    /* 还是同一首歌（包括重连回来）：绝不重新 load，只在下面按偏差 seek 补进度 */
+    if (wantId && wantId !== APP.curId) {
+      if (t && !t.url) adoptLocal(t);
+      if (!t || !t.url) {
+        APP.pendingTarget = m; // 等这首歌传过来再切
+        APP.pendTs = Date.now();
+        keepBase = false;
+        APP.remoteBase = null;
+        if (t) requestTrackFile(t.id, t.owner || "");
+        /* 歌单还没同步到这首时先别猜，等它进列表后由 ensureBuffer 接手 */
+        ensureBuffer();
+        return;
+      }
+      loadTrackAudio(t);
+    } else if (wantId && !audio.src && t && t.url) {
+      loadTrackAudio(t);
+    }
+
+    if (audio.readyState < 1) {
+      APP.pendApply = { pos: target, playing: m.playing };
+      APP.remoteBase = { pos: target, ts: Date.now(), playing: m.playing };
+      APP.wantPlaying = !!m.playing;
+      return;
+    }
+
+    if (audio.duration) target = Math.min(target, audio.duration);
+    /* 新指令（切歌 / 开播 / 停播）要求立刻对齐；
+       5 秒一轮的心跳补发只在偏差超过 2 秒时才跳位——几十毫秒到 1 秒多的误差
+       交给 500ms 一拍的「漂移平滑纠正」用 ±4%~±10% 的速率差慢慢追，不硬拽，
+       免得每 5 秒就被 seek 一下听出断点。 */
+    const driftLimit = fresh ? 0.35 : 2.0;
+    if (Math.abs(audio.currentTime - target) > driftLimit) audio.currentTime = target;
+    APP.wantPlaying = !!m.playing;
+    if (m.playing) {
+      playSafe();
+    } else {
+      audio.pause();
+    }
+    audio.playbackRate = effectiveSpeed();
+  } finally {
+    if (keepBase) APP.remoteBase = { pos: target, ts: Date.now(), playing: m.playing };
+    clearTimeout(APP.applyTimer);
+    APP.applyTimer = setTimeout(() => { APP.applyRemote = false; }, 300);
+  }
+}
+
+/* ===== 播放漂移的平滑纠正 =====
+   两端各按本机时钟播，几百毫秒的错位在同一个房间里听起来就是「回声」，
+   歌词、进度条也跟着偏。原则：只微调速率，绝不跳位。
+   - 只有一方当跟随者（id 大的那个），另一方是基准 —— 两边都追会互相拉扯着抖。
+   - 偏差先做 EMA 平滑：单次读数是隔着公共中转算出来的，本身就有几百毫秒的抖。
+   - 250ms 以上开始追，追进 100ms 就松手；小偏差 ±4% 慢慢追，超过 350ms 用 ±10% 快点追
+     （不变调，只改速度；600ms 的错位大约 6 秒追平，比顶着回声听一首歌强）。
+   - 2 秒以上不微调：那不是漂移，是断线/被系统挂起，交给状态同步去跳位。 */
+const DRIFT_START = 0.25, DRIFT_STOP = 0.10, DRIFT_MAX = 1.8;
+const DRIFT_GAIN_LO = 0.04, DRIFT_GAIN_HI = 0.10, DRIFT_GAIN_AT = 0.35;
+APP.drift = 1;        // 当前速率修正系数（1 = 不干预）
+APP.driftEma = 0;     // 平滑后的偏差（秒）
+APP.driftOn = false;  // 是否正在追
+APP.lastSeekTs = 0;   // 最近一次跳位的时间：跳完先别急着微调
+
+function driftReset() {
+  APP.drift = 1;
+  APP.driftOn = false;
+  APP.driftEma = 0;
+}
+/* 两人房里固定让一方跟随，避免双方同时修正、互相追着抖 */
+function driftFollower() {
+  const ids = Object.keys(APP.peers || {});
+  if (ids.length !== 1) return false;
+  return String(APP.me || "") > String(ids[0]);
+}
+/* 传入当前偏差（秒），返回应该用的速率系数 */
+function driftStep(diff) {
+  if (!isFinite(diff) || !driftFollower() ||
+      APP.tempSpeed != null || APP.pendPlayId ||
+      audio.paused || audio.readyState < 3 ||
+      Date.now() - (APP.lastStateApplyTs || 0) < 1500 ||
+      Date.now() - (APP.lastSeekTs || 0) < 1200) {
+    driftReset();
+    return 1;
+  }
+  APP.driftEma = APP.driftEma * 0.55 + diff * 0.45;
+  const d = APP.driftEma;
+  /* 已经对齐，或者差得离谱（等状态同步跳位）：都恢复原速 */
+  if (Math.abs(d) <= DRIFT_STOP || Math.abs(d) >= DRIFT_MAX) {
+    APP.driftOn = false;
+    APP.drift = 1;
+    return 1;
+  }
+  /* 迟滞：没在追的时候要超过 250ms 才动手，动起手来就追到 100ms 以内为止 */
+  if (!APP.driftOn && Math.abs(d) < DRIFT_START) { APP.drift = 1; return 1; }
+  APP.driftOn = true;
+  const gain = Math.abs(d) >= DRIFT_GAIN_AT ? DRIFT_GAIN_HI : DRIFT_GAIN_LO;
+  APP.drift = d > 0 ? 1 + gain : 1 - gain;
+  return APP.drift;
+}
+/* 任何跳位/换歌都清掉修正，别把上一首的偏差带到下一首 */
+audio.addEventListener("seeking", () => { APP.lastSeekTs = Date.now(); driftReset(); });
+audio.addEventListener("loadstart", () => { driftReset(); });
+
+/* 500ms 一拍：先算偏差，决定要不要微调速率，最后统一落一次 playbackRate */
+setInterval(() => {
+  if (!audio.src) { driftReset(); applySpeedToAudio(); UI.lagVal.textContent = "—"; return; }
+  const b = APP.remoteBase;
+  const live = !audio.paused && b && b.playing;
+  const diff = live ? (b.pos + (Date.now() - b.ts) / 1000 * effectiveSpeed()) - audio.currentTime : NaN;
+  if (live && isFinite(diff)) driftStep(diff);
+  else driftReset();
+  applySpeedToAudio();   // 用户倍速 + 漂移修正，一次落地
+  if (audio.paused) { UI.lagVal.textContent = "暂停"; return; }
+  if (!live) { UI.lagVal.textContent = "本地"; return; }
+  const arrow = APP.drift > 1 ? " ↑" : APP.drift < 1 ? " ↓" : "";
+  UI.lagVal.textContent = (diff * 1000).toFixed(0) + "ms" + arrow;
+}, 500);
+
+/* 每 3 秒把自己的播放状态报给对方：用来区分「正在缓冲」和「真的卡住了」 */
+setInterval(() => { pingStat(); }, 3000);
+setInterval(renderPeerStat, 1000);
+setInterval(() => { renderOfflineTick(); renderXferBar(); tickSleep(); renderSleepChip(); }, 1000);
+/* 成员面板开着时每秒刷新在线状态和延迟 */
+setInterval(() => {
+  if (sheetOn("members")) renderMembers();
+}, 1000);
+/* 歌单/播放页「歌单」页签看得见时，每秒刷新每首歌的状态文字
+   （正在读文件、开始接收、引用失效都要当场反映出来，别让用户以为一直卡在准备中） */
+setInterval(() => {
+  const qOpen = sheetOn("queue");
+  const tabEl = $("#ptabSongs");
+  const tabOn = tabEl && !tabEl.classList.contains("hidden");
+  if (qOpen || tabOn) paintQueueStates();
+}, 1000);
+
+function peerSt() {
+  if (!audio.src) return "idle";
+  if (audio.paused) return "paused";
+  if (audio.readyState < 3) return "buffering";
+  return "playing";
+}
+
+function pingStat() {
+  if (!APP.mqs.length || !APP.paired) return;
+  if (Date.now() - (APP.statAt || 0) < 1200) return;
+  APP.statAt = Date.now();
+  try {
+    publish({
+      k: "stat", from: APP.me, st: peerSt(), trk: APP.curId, ts: Date.now(),
+      pos: audio.currentTime || 0, dur: audio.duration || 0,
+    });
+  } catch (e) {}
+}
+
+/* 进度条上标出对方听到的位置（绿点），没对方/不同歌时隐藏 */
+function updatePeerMark(frac) {
+  const el = UI.peerMark;
+  if (!el) return;
+  if (frac == null || !isFinite(frac) || frac < 0 || frac > 1) { el.classList.add("hidden"); return; }
+  el.classList.remove("hidden");
+  el.style.left = (frac * 100).toFixed(2) + "%";
+}
+
+/* 把对方的播放状态显示出来：正常时不打扰，只提示缓冲/卡住/不同步 */
+function renderPeerStat() {
+  const box = UI.peerStat, txt = UI.peerStatText;
+  if (!box || !txt) return;
+  let frac = null;
+  const ids = Object.keys(APP.peers).filter((id) => APP.peers[id] && !APP.peers[id].closing);
+  if (!ids.length) { box.classList.add("hidden"); updatePeerMark(null); return; }
+  const now = Date.now();
+  const stuck = ids.find((id) => {
+    const s = APP.peerStat[id];
+    return s && now - s.ts > 12000;
+  });
+  const buffering = ids.find((id) => {
+    const s = APP.peerStat[id];
+    return s && s.st === "buffering";
+  });
+  const other = ids.find((id) => {
+    const s = APP.peerStat[id];
+    return s && s.trk && APP.curId && localId(s.trk) !== APP.curId;
+  });
+  const paused = ids.find((id) => {
+    const s = APP.peerStat[id];
+    return s && s.st === "paused" && !audio.paused;
+  });
+  let msg = "";
+  if (stuck) {
+    const s = APP.peerStat[stuck];
+    msg = "对方 " + Math.max(1, Math.round((now - s.ts) / 1000)) + " 秒没响应，可能卡住了";
+  } else if (buffering) {
+    msg = "对方正在缓冲…";
+  } else if (other) {
+    msg = "对方还在准备另一首，正在同步";
+  } else if (paused) {
+    msg = "对方停下了，可能在缓冲";
+  }
+  if (!msg) {
+    /* 没有异常时，显示对方正在听的进度（和主流播放器的「好友在听」一样） */
+    const who = ids.find((id) => {
+      const s = APP.peerStat[id];
+      return s && s.trk && s.dur > 0 && APP.curId && localId(s.trk) === APP.curId &&
+        (s.st === "playing" || s.st === "paused");
+    });
+    if (who) {
+      const s = APP.peerStat[who];
+      let pos = Number(s.pos) || 0;
+      if (s.st === "playing") pos += Math.max(0, (now - s.ts) / 1000) * effectiveSpeed();
+      pos = Math.max(0, Math.min(pos, s.dur));
+      msg = (s.st === "playing" ? "对方正在听 " : "对方停在 ") +
+        fmtTime(pos) + " / " + fmtTime(s.dur);
+      if (s.dur > 0) frac = pos / s.dur;
+    }
+    /* 对方还没放歌：说清楚是「在选歌」还是「还没开始」，别让人以为同步坏了 */
+    if (!msg) {
+      const idle = ids.find((id) => {
+        const s = APP.peerStat[id];
+        return s && (s.st === "idle" || !s.trk);
+      });
+      if (idle) msg = audio.paused ? "对方在选歌…" : "对方还没开始播放";
+    }
+  }
+  /* 和对方差得多时，给一个显眼的「同步」按钮 */
+  const rb = APP.remoteBase;
+  let lag = null;
+  if (rb && rb.playing && audio.src && !audio.paused && isFinite(audio.duration) && audio.duration > 0) {
+    lag = (rb.pos + (Date.now() - rb.ts) / 1000 * effectiveSpeed()) - audio.currentTime;
+  }
+  if (UI.btnPeerSync) UI.btnPeerSync.classList.toggle("hidden", !(lag != null && Math.abs(lag) > 0.8));
+  box.classList.toggle("info", !msg || msg.indexOf("对方正在听") === 0 || msg.indexOf("对方停在") === 0);
+  updatePeerMark(frac);
+  if (!msg) { box.classList.add("hidden"); return; }
+  box.classList.remove("hidden");
+  txt.textContent = msg;
+}
+
+/* 对方掉线：给一个明确的倒计时，别让人以为只是自己卡了 */
+function renderOfflineTick() {
+  if (!UI.offlineTip || !UI.offlineText) return;
+  let online = false;
+  try { online = Object.keys(APP.peers).some((id) => APP.peers[id] && APP.peers[id].paired); } catch (e) {}
+  if (online) {
+    APP.hadPeer = true;
+    APP.offlineSince = 0;
+    /* 之前长时间没响应已经降级过：对方回来了就解除降级，恢复正常同步 */
+    if (APP.peerDead) {
+      APP.peerDead = false;
+      APP.peerDeadAt = 0;
+      hint("对方已重新连上，已恢复同步", 2600);
+      DIAG.push("同步", "对方恢复在线，解除单机降级");
+    }
+    UI.offlineTip.classList.add("hidden");
+    return;
+  }
+  if (!APP.room || !APP.hadPeer) { UI.offlineTip.classList.add("hidden"); return; }
+  if (!APP.offlineSince) APP.offlineSince = Date.now();
+  const sec = Math.max(1, Math.floor((Date.now() - APP.offlineSince) / 1000));
+  let reconn = false;
+  try {
+    reconn = peerList().some((p) => p && (p.reconnecting ||
+      (p.pc && p.pc.connectionState && p.pc.connectionState !== "connected")));
+  } catch (e) {}
+  /* 等太久就别干等了：降级为单机继续播，对方回来再自动续上 */
+  if (sec >= 30 && !APP.peerDead) {
+    APP.peerDead = true;
+    APP.peerDeadAt = Date.now();
+    hint("对方已离线超过 30 秒，已转为单机继续播放；对方回来后会自动续上", 4200);
+    DIAG.push("同步", "对方离线 " + sec + " 秒，降级为单机播放");
+    ensureBuffer();
+  }
+  UI.offlineTip.classList.remove("hidden");
+  const span = sec < 60 ? sec + " 秒" : Math.floor(sec / 60) + " 分钟";
+  UI.offlineText.textContent = APP.peerDead
+    ? "对方离线 " + span + " · 已转为单机继续播放"
+    : reconn
+      ? "正在自动重连…（已 " + sec + " 秒），连上后会自己续上"
+      : sec < 60
+        ? "对方暂时离线 " + sec + " 秒，网络恢复后会自动续上"
+        : "对方离线 " + Math.floor(sec / 60) + " 分钟，可能已退出房间；重新进房可恢复";
+}
+
+/* 正在接收 / 带断点的歌：队列可视化用 */
+function xferRecvItems() {
+  const out = [];
+  (APP.tracks || []).forEach((t) => {
+    if (!t) return;
+    const part = APP.partials[localId(t.id)];
+    const recv = (part && part.received) || 0;
+    if (t.state !== "recv" && !recv) return;
+    const total = t.size || recv || 0;
+    const pct = total ? Math.round(Math.min(recv || 0, total) / total * 100) : (t.pct || 0);
+    out.push({ t: t, pct: t.state === "recv" ? Math.max(t.pct || 0, pct) : pct, resume: recv > 0 });
+  });
+  return out;
+}
+function xferSendItems() {
+  const out = [];
+  const cur = APP.curSend && APP.curSend.t;
+  if (APP.sending && cur) {
+    out.push({ t: cur, pct: cur.pct || 0, pid: APP.curSend.pid, state: APP.sendPaused ? "已暂停" : "发送中" });
+  }
+  (APP.sendQueue || []).forEach((j) => {
+    if (!j || !j.t || j.t === cur) return;
+    out.push({ t: j.t, pct: 0, pid: j.pid, state: j.t.fail ? "失败" : "等待", fail: !!j.t.fail });
+  });
+  return out;
+}
+function xferRowHtml(x) {
+  const name = esc((x.t && x.t.name) || "歌曲");
+  const pct = Math.max(0, Math.min(100, Math.round(x.pct || 0)));
+  const showPct = x.state === "发送中" || x.state === "已暂停" || x.state === "接收中" || x.state === "续传中";
+  const retry = x.fail
+    ? '<button class="miniBtn" data-retry="' + esc(x.t.id) + '" data-pid="' + esc(x.pid || "") + '">重试</button>'
+    : "";
+  return '<div class="xferItem"><div class="xiTop"><b>' + name + "</b><span>" + x.state +
+    (showPct ? " " + pct + "%" : "") + "</span>" + retry +
+    '</div><div class="xiBar"><i style="width:' + (showPct ? pct : 0) + '%"></i></div></div>';
+}
+function renderXferList() {
+  if (!UI.xferList) return;
+  const opened = !!(APP.xferOpen && UI.xferBar && !UI.xferBar.classList.contains("hidden"));
+  UI.xferList.classList.toggle("hidden", !opened);
+  if (!opened) return;
+  const rows = xferSendItems().concat(xferRecvItems().map((x) => ({
+    t: x.t, pct: x.pct, pid: x.t.owner || "", state: x.resume ? "续传中" : "接收中", recv: true,
+  })));
+  const shown = rows.slice(0, 10);
+  const sp = Number(APP.xferSpeed) || 0;
+  UI.xferList.innerHTML = shown.map(xferRowHtml).join("") +
+    (rows.length > shown.length ? '<div class="xiTop"><b>还有 ' + (rows.length - shown.length) + " 首</b></div>" : "") +
+    (sp > 1024 ? '<div class="xiTop"><b>速度约 ' + Math.round(sp / 1024) + " KB/s</b></div>" : "");
+}
+
+/* 传歌进度条：显示当前第几首、百分比、还剩几首，可暂停/继续 */
+function renderXferBar() {
+  if (!UI.xferBar) return;
+  const recv = xferRecvItems();
+  const active = !!(APP.room && (APP.sending || APP.sendQueue.length || recv.length));
+  UI.xferBar.classList.toggle("hidden", !active);
+  if (!active) {
+    APP.xfer = null; APP.xferSpeed = 0; APP.xferOpen = false;
+    if (UI.xferList) UI.xferList.classList.add("hidden");
+    return;
+  }
+  let text = "";
+  if (APP.sending && APP.curSend && APP.curSend.t) {
+    const t = APP.curSend.t;
+    text = (APP.sendPaused ? "已暂停 · " : "正在传 · ") + t.name + " " + (t.pct || 0) + "%";
+    if (APP.sendQueue.length) text += " · 后面还有 " + APP.sendQueue.length + " 首";
+  } else if (APP.sendPaused && APP.sendQueue.length) {
+    text = "已暂停 · 排队中 " + APP.sendQueue.length + " 首";
+  } else if (APP.sendQueue.length) {
+    text = "排队中 " + APP.sendQueue.length + " 首";
+  } else {
+    text = "正在接收 " + recv.length + " 首";
+  }
+  /* 整体进度 + 剩余时间估算（按最近传输速度算） */
+  if (APP.sending && APP.curSend && APP.curSend.t && APP.xfer && APP.xfer.total > 0) {
+    let rest = 0;
+    APP.sendQueue.forEach((j) => {
+      if (!j || !j.t || !j.t.blob) return;
+      if (!j.t.sentTo || !j.t.sentTo[j.pid]) rest += j.t.blob.size;
+    });
+    const totalAll = APP.xfer.total + rest;
+    const sentAll = Math.max(0, Math.min(APP.xfer.sent, totalAll));
+    const pctAll = Math.round((sentAll / totalAll) * 100);
+    text += " · 共 " + pctAll + "%";
+    const sp = Number(APP.xferSpeed) || 0;
+    if (!APP.sendPaused && sp > 1024) {
+      const left = (totalAll - sentAll) / sp;
+      if (left >= 1) text += " · 约 " + fmtTime(left) + " 后传完";
+    }
+  }
+  if (UI.xferText) UI.xferText.textContent = text;
+  if (UI.btnXferPause) UI.btnXferPause.textContent = APP.sendPaused ? "继续" : "暂停";
+  if (UI.btnXferMore) UI.btnXferMore.textContent = APP.xferOpen ? "收起" : "队列";
+  renderXferList();
+}
+
+/* 睡眠定时：常用时长 + 自定义分钟；到点前 8 秒渐弱，或等当前这首播完 */
+const SLEEPFADE = { timer: null };
+function hhmm(ts) {
+  const d = new Date(ts);
+  return String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
+}
+function cancelSleepFade(restore) {
+  if (!SLEEPFADE.timer) return;
+  clearInterval(SLEEPFADE.timer);
+  SLEEPFADE.timer = null;
+  if (restore) applyVol();
+}
+function sleepFadeStart() {
+  if (SLEEPFADE.timer) return;
+  SLEEPFADE.timer = setInterval(() => {
+    if (!APP.sleepEnd) { cancelSleepFade(true); return; }
+    const left = APP.sleepEnd - Date.now();
+    if (left <= 0) { cancelSleepFade(false); return; }
+    if (audio.paused) { cancelSleepFade(true); return; }
+    const base = APP.duck ? Math.max(0.06, volBase() * 0.3) : volBase();
+    try { audio.volume = base * Math.max(0.02, Math.min(1, left / 8000)); } catch (e) {}
+  }, 200);
+}
+function doSleepStop() {
+  APP.sleepPending = false;
+  cancelSleepFade(false);
+  renderSleepChip();
+  if (!audio.paused) {
+    APP.wantPlaying = false;
+    try { audio.pause(); } catch (e) {}
+    applyVol();
+    setTimeout(onLocalAction, 60);
+    hint("睡眠定时到了，已自动暂停", 4000);
+  }
+}
+function renderSleepChip() {
+  if (!UI.btnSleep) return;
+  const box = $("#sleepChips");
+  if (box) {
+    box.querySelectorAll("[data-sleep]").forEach((b) => {
+      b.classList.toggle("on", Number(b.getAttribute("data-sleep")) === (APP.sleepMin || 0));
+    });
+    box.querySelectorAll("[data-sleepmode]").forEach((b) => {
+      b.classList.toggle("on", (b.getAttribute("data-sleepmode") === "1") === !!APP.sleepAfterTrack);
+    });
+  }
+  const eta = $("#sleepEta");
+  if (eta) {
+    eta.textContent = APP.sleepPending
+      ? "睡点已到，当前这首播完自动暂停"
+      : APP.sleepEnd
+        ? "预计 " + hhmm(APP.sleepEnd) + " 暂停 · " + (APP.sleepAfterTrack ? "播完当前这首" : "最后 8 秒渐弱")
+        : "未设定时";
+  }
+  UI.btnSleep.classList.toggle("on", !!(APP.sleepEnd || APP.sleepPending));
+  if (!APP.sleepEnd) { UI.btnSleep.textContent = APP.sleepPending ? "待停" : "定时"; return; }
+  const left = Math.ceil((APP.sleepEnd - Date.now()) / 60000);
+  UI.btnSleep.textContent = left > 0 ? "定时 " + left + " 分" : "即将停";
+}
+function tickSleep() {
+  if (!APP.sleepEnd) return;
+  const left = APP.sleepEnd - Date.now();
+  if (left > 0) {
+    if (left <= 8000 && !APP.sleepAfterTrack && !audio.paused) sleepFadeStart();
+    else if (left > 8000) cancelSleepFade(true);
+    return;
+  }
+  APP.sleepEnd = 0;
+  APP.sleepMin = 0;
+  cancelSleepFade(true);
+  if (APP.sleepAfterTrack && !audio.paused) {
+    APP.sleepPending = true;
+    renderSleepChip();
+    hint("到点了：当前这首播完自动暂停", 4200);
+    return;
+  }
+  doSleepStop();
+}
+
+["waiting", "playing", "pause", "canplay"].forEach((ev) => {
+  audio.addEventListener(ev, () => { pingStat(); });
+});
+/* 只有「真的开始放一首新歌」才淡入；缓冲恢复、seek 之后的 playing 不再重新走一遍斜坡。
+   以前每次 playing 都调 fadeTo，网络一抖就来一次音量起伏，听感就是声音发颤。 */
+audio.addEventListener("playing", () => {
+  if (APP.duck) { APP.fadeArmed = false; applyVol(); return; }
+  if (APP.fadeArmed) { APP.fadeArmed = false; fadeTo(volBase()); return; }
+  /* 音量被别处压过（暂停淡出没走完、系统抢焦点）就补回来 */
+  if (Math.abs((audio.volume || 0) - volBase()) > 0.02) applyVol();
+});
+
+/* ===== 缓冲提示：真的在等数据才显示，300ms 内恢复不闪烁 ===== */
+const BUF = { on: false, timer: null };
+function bufShow() {
+  if (BUF.on || !UI.bufTag) return;
+  BUF.on = true;
+  UI.bufTag.classList.remove("hidden");
+}
+function bufHide() {
+  if (BUF.timer) { clearTimeout(BUF.timer); BUF.timer = null; }
+  if (!BUF.on) return;
+  BUF.on = false;
+  if (UI.bufTag) UI.bufTag.classList.add("hidden");
+}
+function bufWait() {
+  if (APP.wantPlaying === false || audio.ended || !audio.src) return;
+  if (BUF.timer) return;
+  BUF.timer = setTimeout(() => {
+    BUF.timer = null;
+    if (!audio.paused && audio.readyState < 3) bufShow();
+  }, 350);
+}
+["waiting", "stalled"].forEach((ev) => audio.addEventListener(ev, bufWait));
+["playing", "canplay", "pause", "ended", "error", "emptied"].forEach((ev) => audio.addEventListener(ev, bufHide));
+
+/* 每 5 秒补发一次当前状态：只为让对方那边的「差距」数字保持新鲜，不再强制对齐进度 */
+setIntervalNative(() => {
+  if (!APP.paired || !audio.src || audio.paused) return;
+  if (APP.lastBy !== APP.me) return;
+  publish({
+    k: "state", from: APP.me, ver: APP.stateVer, by: APP.lastBy,
+    trk: APP.curId, pos: audio.currentTime, playing: true, ts: Date.now(),
+    spd: APP.speed,
+  });
+}, 5000);
+
+/* 进度条已播段填充：把当前值换算成百分比写进 --sp，交给 CSS 画渐变 */
+function seekPaint() {
+  try {
+    if (UI.seek) UI.seek.style.setProperty("--sp", (Number(UI.seek.value) / 10) + "%");
+    if (UI.stageSeek) UI.stageSeek.style.setProperty("--sp", (Number(UI.stageSeek.value) / 10) + "%");
+  } catch (e) {}
+}
+
+/* 进度条 / 时间显示 */
+setIntervalNative(() => {
+  if (!audio.src) return;
+  /* 锁屏进度条约每秒更新一次：放在后台判断之前，页面在后台时也保持锁屏进度准确 */
+  if (Date.now() - _posTs > 990) { _posTs = Date.now(); syncMediaPosition(); }
+  if (document.hidden) return;       /* 后台不刷新界面：省电，回前台也不会掉帧 */
+  const previewing = APP.seekPreview != null;
+  if (!previewing) UI.tCur.textContent = fmtTime(audio.currentTime);
+  UI.tDur.textContent = fmtTime(audio.duration);
+  UI.btnPlay.textContent = audio.paused ? "▶" : "❚❚";
+  document.body.classList.toggle("isPlaying", !audio.paused);
+  if (!previewing && document.activeElement !== UI.seek) {
+    const d = audio.duration || 0;
+    UI.seek.value = d > 0 ? Math.round((audio.currentTime / d) * 1000) : 0;
+    seekPaint();
+  }
+  updateLyric(false);
+  renderStage();
+  try { renderBotBar(); } catch (e) {}
+  seekPaint();
+}, 250);
+
+/* ===================== 交互绑定 ===================== */
+/* 首页：模式选择 / 返回 / 个人资料 */
+$("#btnSolo").onclick = enterSolo;
+$("#btnDuet").onclick = enterDuet;
+$("#btnPlaylists").onclick = openPlsHome;
+$("#btnBackFromPls").onclick = goHome;
+$("#btnPlsFromFolder").onclick = () => { plNewFromFolder(); };
+/* ===== 浮层小菜单统一收口（v1.29.0） =====
+   四个小菜单（抽屉⋯ / 歌单⋯ / 队列⋯ / 排序）以前各写各的开合：返回键要挨个判断、
+   点空白也要挨个判断，漏一个就出现「返回退了一层它还浮在上面」。
+   现在开合只走 openMenu/closeMenus/toggleMenu；新加菜单登记进 MENU_IDS 就自动获得
+   「点空白收起」「返回键收起」「开一个自动关别的」三件事。 */
+/* 开合只改 UISTATE.menu，DOM 由 applyMenus() 投影（定义见上方 UIState 区块） */
+function menuOpen(id) { return UISTATE.menu === id; }
+function closeMenus() {
+  if (!UISTATE.menu) return false;
+  UISTATE.menu = "";
+  applyMenus();
+  return true;
+}
+function toggleMenu(id) {
+  const was = UISTATE.menu === id;
+  UISTATE.menu = was ? "" : id;
+  applyMenus();
+  return !was;
+}
+/* 抽屉右上「⋯」：展开低频工具（智能歌单 / 电台 / 批量重绑 / 拖动排序 / 筛选） */
+function closeToolsMore() { if (UISTATE.menu === "toolsMore") { UISTATE.menu = ""; applyMenus(); } }
+if ($("#btnMoreTools")) $("#btnMoreTools").onclick = () => {
+  toggleMenu("toolsMore");
+  try { haptic("action"); } catch (e) {}
+};
+/* 工具面板：点完「统计 / 智能歌单 / 电台 / 重绑 / 排序」顺手收起，别让面板一直占着；
+   下面那排筛选胶囊属于「连续调」，点了不收起 */
+if ($("#quickRow")) $("#quickRow").addEventListener("click", (e) => {
+  if (!e.target.closest(".chip")) return;
+  setTimeout(() => { try { closeToolsMore(); } catch (err) {} }, 0);
+});
+/* 这两个小面板以前只能靠再点一次按钮才收起来：点歌、点空白都留在原地，
+   一直把列表往下顶（队列那个还盖着「正在播放」那一行）。这里统一补上外点收起。 */
+document.addEventListener("click", (e) => {
+  /* 点在菜单里、或点它自己的触发按钮上，都不收；其余位置一律收起 */
+  if (e.target.closest("#btnMoreTools, #btnQueueMore, #btnSortMenu, [data-pact='plmore']")) return;
+  const inside = MENU_IDS.some((id) => { const el = $("#" + id); return el && el.contains(e.target); });
+  if (!inside) closeMenus();
+}, true);
+$("#btnChooseFromFolder").onclick = () => {
+  if (APP.chooseMode !== "pick" || !APP.pickPid) return;
+  addFolderToPlaylist(APP.pickPid);     // 不关弹层：整夹导完立刻能看到新加的歌
+};
+$("#btnNewPlHome").onclick = () => {
+  const p = createPlaylistAsk();
+  if (!p) return;
+  renderPlsHome();
+  openPickForPl(p.id);           // 建完直接挑歌，省一步
+};
+$("#plsHomeList").addEventListener("click", (e) => {
+  const row = e.target.closest(".plsItem");
+  if (!row) return;
+  const pid = row.getAttribute("data-pid");
+  const actEl = e.target.closest("[data-hact]");
+  const act = actEl ? actEl.getAttribute("data-hact") : "open";
+  if (!pid) return;
+  if (act === "del") { deletePlaylist(pid); renderPlsHome(); return; }
+  if (act === "room") { importPlaylistToRoom(pid); return; }
+  if (act === "play") { playPlaylist(pid); return; }
+  if (act === "add") { openPickForPl(pid); return; }
+  openPlaylistInSolo(pid);
+});
+$("#btnBackHome").onclick = goHome;
+$("#btnBackFromConn").onclick = goHome;
+$("#btnProfile").onclick = openProfileSheet;
+UI.meAvatar.onclick = openProfileSheet;
+UI.meName.onclick = openProfileSheet;
+$("#closeProfile").onclick = closeSheets;
+$("#btnSaveProfile").onclick = saveProfileFromSheet;
+$("#btnPickAvatar").onclick = () => avaPicker.click();
+$("#btnNewPl").onclick = () => { if (createPlaylistAsk()) { APP.plTab = "pls"; syncTabs(); renderPlaylist(); } };
+$("#closeChoose").onclick = closeSheets;
+$("#btnChooseNew").onclick = () => {
+  if (APP.chooseMode === "pick") { closeSheets(); renderPlsHome(); return; }
+  const p = createPlaylistAsk();
+  if (!p) return;
+  if (APP.chooseFor) addToPlaylist(p.id, APP.chooseFor);
+  closeSheets();
+};
+UI.chooseList.addEventListener("click", (e) => {
+  const row = e.target.closest(".plsItem");
+  if (!row) return;
+  if (APP.chooseMode === "pick") {
+    const sid = row.getAttribute("data-sin");
+    const p = APP.pls.find((x) => x.id === APP.pickPid);
+    if (sid && p) {
+      if (p.ids.indexOf(sid) >= 0) removeFromPlaylist(p.id, sid);
+      else addToPlaylist(p.id, sid);
+      renderChooseList();
+      renderPlsHome();
+    }
+    return;
+  }
+  const rid = row.getAttribute("data-crid");
+  if (rid) { importPlaylistToRoom(rid); return; }
+  const pid = row.getAttribute("data-cpid");
+  if (pid) addToPlaylist(pid, APP.chooseFor);
+});
+UI.avatarGrid.addEventListener("click", (e) => {
+  const opt = e.target.closest(".avatarOpt");
+  if (!opt) return;
+  const src = AVATARS[opt.getAttribute("data-av")];
+  if (!src) return;
+  _pendAvatar = src;
+  if (UI.profPreview) UI.profPreview.src = src;
+  markAvatarSel();
+});
+
+$("#btnCreate").onclick = createRoom;
+$("#btnJoin").onclick = joinRoomByCode;
+UI.inpCode.addEventListener("keydown", (e) => { if (e.key === "Enter") joinRoomByCode(); });
+
+const picker = document.createElement("input");
+picker.type = "file";
+picker.accept = "audio/*,video/*,.mp3,.m4a,.aac,.flac,.wav,.ogg,.opus";
+picker.multiple = true;
+picker.style.display = "none";
+document.body.appendChild(picker);
+
+/* 从相册选头像：裁成正方形、压到 128px 的 JPEG，便于随信令发给对方 */
+const avaPicker = document.createElement("input");
+avaPicker.type = "file";
+avaPicker.accept = "image/*";
+avaPicker.style.display = "none";
+document.body.appendChild(avaPicker);
+avaPicker.onchange = () => {
+  const f = avaPicker.files && avaPicker.files[0];
+  avaPicker.value = "";
+  if (!f) return;
+  const url = URL.createObjectURL(f);
+  const img = new Image();
+  img.onload = () => {
+    try {
+      const S = 128;
+      const c = document.createElement("canvas");
+      c.width = S;
+      c.height = S;
+      const ctx = c.getContext("2d");
+      const side = Math.min(img.width, img.height);
+      ctx.drawImage(img, (img.width - side) / 2, (img.height - side) / 2, side, side, 0, 0, S, S);
+      _pendAvatar = c.toDataURL("image/jpeg", 0.82);
+      if (UI.profPreview) UI.profPreview.src = _pendAvatar;
+      markAvatarSel();
+    } catch (e) {
+      toast("这张图读不出来，换一张试试");
+    }
+    URL.revokeObjectURL(url);
+  };
+  img.onerror = () => { URL.revokeObjectURL(url); toast("这张图读不出来，换一张试试"); };
+  img.src = url;
+};
+
+/* 选文件时（尤其是手机上）系统会把正在放的音乐暂停，
+   这里记下“打开选择框之前正在播放”，选完自动接着放并对齐到对方进度。 */
+let wantResume = false;
+function rememberPlayState() {
+  wantResume = !!audio.src && !audio.paused;
+}
+function maybeResume() {
+  if (!wantResume) return;
+  wantResume = false;
+  if (!audio.src) return;
+  // 选文件期间别人还在往前走，所以直接跳到“对方现在应该在的位置”
+  if (APP.paired && APP.remoteBase && APP.remoteBase.playing) {
+    const target = APP.remoteBase.pos + (Date.now() - APP.remoteBase.ts) / 1000;
+    const dur = audio.duration;
+    if (isFinite(target) && target > 0 && (!isFinite(dur) || target < dur - 0.3)) {
+      try { audio.currentTime = target; } catch (e) {}
+    }
+  }
+  if (audio.paused) { APP.wantPlaying = true; playSafe(); }
+}
+window.addEventListener("focus", () => setTimeout(maybeResume, 400));
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden) setTimeout(maybeResume, 400);
+});
+
+/* ---------- 网络变化 / 回到前台：立刻检查并救连接 ---------- */
+/* 手机完全没网时，明确告诉用户现在是离线模式（歌单和已保存的歌仍然能播） */
+function syncOfflineBanner() {
+  if (!UI.netOffTip) return;
+  UI.netOffTip.classList.toggle("hidden", navigator.onLine !== false);
+}
+window.addEventListener("online", () => { syncOfflineBanner(); toast("网络已恢复，正在检查连接…"); netWake(); });
+window.addEventListener("offline", () => { syncOfflineBanner(); setPill("手机没网了", "err"); setConn("网络已断开，恢复后会自动重连", "err"); });
+syncOfflineBanner();
+window.addEventListener("focus", () => { netWake(); if (audioLoadingStuck()) reloadStuckAudio(); });
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) { APP.bgSince = Date.now(); return; }
+  netWake();
+  // 页面在后台待过一阵后，音频可能被挂起成「假播放」，回到前台立刻救一次
+  if (audioLoadingStuck()) reloadStuckAudio();
+  /* 后台期间界面和锁屏信息都停着更新：回前台补一次，避免进度条/歌词/封面停在旧状态 */
+  APP.bgSince = 0;
+  _posTs = 0;
+  syncMediaSession();
+  updateLyric(true);
+  renderStage();
+});
+if (navigator.connection && navigator.connection.addEventListener) {
+  navigator.connection.addEventListener("change", () => netWake());
+}
+$("#btnRetryConn").onclick = forceReconnect;
+$("#btnReconnectTop").onclick = forceReconnect;
+
+const pickSongs = () => {
+  rememberPlayState();
+  /* 安卓：走系统文件选择器，只记文件位置，不再复制一份进 App */
+  if (FREF) { pickRefs().then((ok) => { if (ok) maybeResume(); }); return; }
+  picker.click();
+};
+$("#btnAddSongs").onclick = pickSongs;
+$("#btnAddSongsMain").onclick = pickSongs;
+
+/* 播放列表 / 消息 两个独立抽屉 */
+UI.btnOpenList.onclick = () => openSheet("list");
+UI.btnOpenChat.onclick = () => openSheet("chat");
+if (UI.chatPeek) UI.chatPeek.onclick = () => openSheet("chat");
+$("#closeList").onclick = closeSheets;
+$("#closeChat").onclick = closeSheets;
+$("#closeMembers").onclick = closeSheets;
+if (UI.whoRow) UI.whoRow.onclick = () => openMembers();
+if (UI.togetherChip) UI.togetherChip.onclick = (e) => { e.stopPropagation(); openMembers(); };
+if (UI.memList) {
+  UI.memList.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-xfer]");
+    if (b) transferHost(b.getAttribute("data-xfer"));
+  });
+}
+UI.mask.onclick = closeSheets;
+picker.onchange = () => {
+  const files = picker.files ? Array.from(picker.files) : [];
+  /* 选完就排进当前歌单：房间里是「加进一起听」，单机手动队列是「补到队尾」 */
+  if (files.length) addFiles(files).then((r) => enqueueImported(r.hits));
+  picker.value = "";
+  maybeResume();
+};
+
+/* ---------- 邀请：复制链接 / 二维码 / 点链接自动进房 ---------- */
+function linkUsable() {
+  return /^https?:/.test(location.protocol) &&
+    !/^(localhost|127\.0\.0\.1|0\.0\.0\.0)$/i.test(location.hostname);
+}
+
+function currentRoomCode() {
+  return APP.room || (UI.inpCode.value || "").trim().toUpperCase();
+}
+
+function inviteUrl() {
+  const code = currentRoomCode();
+  if (!code) return "";
+  return location.origin + location.pathname + "?r=" + encodeURIComponent(code);
+}
+
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (e) {}
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    return ok;
+  } catch (e) { return false; }
+}
+
+async function copyInvite() {
+  const code = currentRoomCode();
+  if (!code) { toast("先创建房间，或先输入对方的房间号"); return; }
+  const usable = linkUsable();
+  const ok = await copyText(usable ? inviteUrl() : code);
+  if (!ok) { toast("复制失败，房间号是 " + code, 4000); return; }
+  toast(usable
+    ? "邀请链接已复制，发给对方点开就能进房"
+    : "房间号已复制（App 内没有有效网址，让对方在网页版输入房间号）", 4000);
+}
+
+function renderQr() {
+  const box = UI.qrBox;
+  const tip = UI.qrTip;
+  if (!box || !tip) return;
+  box.innerHTML = "";
+  const code = currentRoomCode();
+  if (!code) { tip.textContent = "先创建房间"; return; }
+  if (!linkUsable()) {
+    tip.textContent = "App 内没有有效网址，二维码用不了。请在网页版创建房间后再分享链接/二维码。";
+    return;
+  }
+  if (typeof qrcode !== "function") {
+    tip.textContent = "二维码组件没加载成功，请用下面的链接发给对方";
+    return;
+  }
+  try {
+    const q = qrcode(0, "M");
+    q.addData(inviteUrl());
+    q.make();
+    box.innerHTML = q.createSvgTag({ cellSize: 6, margin: 4 });
+    tip.textContent = "房间号 " + code + " · 对方扫码或点链接即可进房";
+  } catch (e) {
+    tip.textContent = "二维码生成失败，请复制下面的链接发对方";
+  }
+}
+
+$("#btnCopyInvite").onclick = copyInvite;
+$("#btnCopyInvite2").onclick = copyInvite;
+$("#btnQr").onclick = () => { renderQr(); openSheet("qr"); };
+$("#closeQr").onclick = closeSheets;
+$("#btnRoomCode").onclick = copyInvite;
+$("#btnGoListen").onclick = () => {
+  show($("#rowGoListen"), false);
+  enterMain();
+};
+
+/* 从邀请链接打开时，自动填房间号并加入 */
+(function joinFromLink() {
+  let code = "";
+  try {
+    if (typeof URLSearchParams === "function") {
+      code = (new URLSearchParams(location.search).get("r") || "").trim().toUpperCase();
+    }
+  } catch (e) {}
+  if (!/^[A-Z0-9]{4,6}$/.test(code)) return;
+  UI.inpCode.value = code;
+  setTimeout(() => { if (!APP.room) joinRoomByCode(); }, 500);
+})();
+
+/* ---------- 房间大厅：看在线房间，点一下直接进 ---------- */
+const LOBBY_TOPIC = TOPIC_PREFIX + "lobby";
+const LOBBY_TTL = 16000;
+
+const LOBBY = { rooms: {}, pruneTimer: null, adTimer: null, mqs: [] };
+
+function onLobbyMsg(topic, payload) {
+  let m = null;
+  try { m = JSON.parse(new TextDecoder().decode(payload)); } catch (e) { return; }
+  if (!m || m.k !== "lobby" || !m.code) return;
+  if (m.from === APP.me) return;
+  if (m.t === "bye") { delete LOBBY.rooms[m.code]; renderLobby(); return; }
+  LOBBY.rooms[m.code] = {
+    code: String(m.code).toUpperCase(),
+    song: String(m.song || ""),
+    n: Number(m.n) || 1,
+    ts: Date.now(),
+  };
+  renderLobby();
+}
+
+/* 只显示 15 秒内还在"报到"的房间；已经满员（2 人）的不显示 */
+function liveRooms() {
+  const now = Date.now();
+  return Object.keys(LOBBY.rooms)
+    .map((k) => LOBBY.rooms[k])
+    .filter((r) => r && now - r.ts < LOBBY_TTL && r.n < MAX_MEMBERS)
+    .sort((a, b) => b.ts - a.ts);
+}
+
+function renderLobby() {
+  if (!UI.lobbyList) return;
+  const rooms = liveRooms();
+  if (UI.lobbyCount) {
+    UI.lobbyCount.textContent = rooms.length ? rooms.length + " 个在线"
+      : (lobbyAnyConnected() ? "暂时没有" : "正在搜索…");
+  }
+  if (!rooms.length) {
+    UI.lobbyList.innerHTML = '<div class="plEmpty">暂时没人在线，让朋友先点「创建房间」</div>';
+    return;
+  }
+  UI.lobbyList.innerHTML = rooms.map((r) => {
+    const song = r.song ? "正在听《" + r.song + "》" : "还没开始放歌";
+    const ppl = (Number(r.n) || 1) + "/" + MAX_MEMBERS + " 人";
+    return '<div class="lobbyItem">' +
+      '<div class="plMain">' +
+      '<div class="plName">房间 ' + esc(r.code) + "</div>" +
+      '<div class="plMeta">' + esc(song) + " · " + ppl + "</div>" +
+      "</div>" +
+      '<button class="btn primary" data-join="' + esc(r.code) + '" style="flex:0 0 76px;padding:10px;font-size:14px">加入</button>' +
+      "</div>";
+  }).join("");
+}
+
+function lobbyAnyConnected() { return LOBBY.mqs.some((m) => m.connected); }
+
+async function openLobby() {
+  show(UI.lobbyBox, true);
+  $("#btnLobby").disabled = true;
+  renderLobby();
+  clearInterval(LOBBY.pruneTimer);
+  LOBBY.pruneTimer = setInterval(renderLobby, 2000);
+  if (lobbyAnyConnected()) return;
+  if (UI.lobbyCount) UI.lobbyCount.textContent = "正在搜索…";
+
+  /* 每个中转站各挂一条，只要有任意一条通就能看到房间列表 */
+  if (!LOBBY.mqs.length) {
+    brokerList().forEach((url, i) => {
+      const mq = new MqttWS([url], APP.me + "L" + i + "s" + mqTag(), onLobbyMsg);
+      mq.topic = LOBBY_TOPIC;
+      mq.onLost = () => mq.connect().catch(() => {});
+      LOBBY.mqs.push(mq);
+      mq.connect().catch(() => {});
+    });
+  }
+  const t0 = Date.now();
+  /* 本机服务器在的话 1 秒内就通了；等 12 秒是留给「退回公共站」的那条路 */
+  while (!lobbyAnyConnected() && Date.now() - t0 < 12000) await sleep(300);
+  if (!lobbyAnyConnected()) {
+    if (UI.lobbyCount) UI.lobbyCount.textContent = "连不上本机服务器";
+    toast("连不上本机服务器，房间列表暂时打不开（电脑没开或不在同一个 Wi-Fi）", 4000);
+  }
+  renderLobby();
+}
+
+function closeLobbyClient() {
+  clearInterval(LOBBY.pruneTimer);
+  LOBBY.pruneTimer = null;
+  /* 必须 dispose：只关 ws 的话 onclose 还会把这条连接排进重连队列，
+     关了「在线房间」之后后台仍在一直连（和大厅新连接同 ClientId 还会互相顶号） */
+  LOBBY.mqs.forEach((mq) => { try { mq.dispose(); } catch (e) {} });
+  LOBBY.mqs = [];
+  LOBBY.rooms = {};
+  if (UI.lobbyBox) show(UI.lobbyBox, false);
+  const b = $("#btnLobby");
+  if (b) b.disabled = false;
+}
+
+function joinFromLobby(code) {
+  if (!code) return;
+  UI.inpCode.value = code;
+  closeLobbyClient();
+  joinRoomByCode();
+}
+
+/* 房主每 6 秒在大厅"报到"一次；App 一关就自动从列表消失 */
+function lobbyPayload(kind) {
+  const t = findTrack(APP.curId);
+  return {
+    k: "lobby", t: kind || "room", code: APP.room, from: APP.me,
+    song: t ? t.name : "", n: memberCount(),
+  };
+}
+
+function startLobbyAd() {
+  stopLobbyAd();
+  const beat = () => {
+    if (!APP.room || !APP.mqs.length) return;
+    try { publishRaw(LOBBY_TOPIC, JSON.stringify(lobbyPayload("room"))); } catch (e) {}
+  };
+  beat();
+  LOBBY.adTimer = setInterval(beat, 6000);
+}
+
+function stopLobbyAd() {
+  clearInterval(LOBBY.adTimer);
+  LOBBY.adTimer = null;
+}
+
+window.addEventListener("pagehide", () => {
+  if (APP.room && APP.mqs.length) {
+    // 打个招呼：房主走了的话，会自动把房主交给房间里最早进来的人
+    const next = APP.role === "host" ? nextHostId() : "";
+    try { publish({ k: "bye", from: APP.me, next: next || undefined }); } catch (e) {}
+    if (APP.role === "host") {
+      try { publishRaw(LOBBY_TOPIC, JSON.stringify(lobbyPayload("bye"))); } catch (e) {}
+    }
+  }
+  stopLobbyAd();
+});
+
+$("#btnLobby").onclick = openLobby;
+$("#btnLobbyRefresh").onclick = () => { LOBBY.rooms = {}; renderLobby(); };
+$("#btnLobbyClose").onclick = closeLobbyClient;
+UI.lobbyList.onclick = (e) => {
+  const b = e.target.closest("[data-join]");
+  if (b) joinFromLobby(b.getAttribute("data-join"));
+};
+
+UI.playlist.addEventListener("click", (e) => {
+  /* 长按刚打开过歌曲信息，这次抬手不算点击 */
+  if (APP._lpFired) { APP._lpFired = false; return; }
+  /* 统计页的周报 / 年报入口 */
+  const repBtn = e.target.closest("[data-repk]");
+  if (repBtn) { openReport(repBtn.getAttribute("data-repk")); return; }
+  /* 统计页的歌行：点一下直接播放 */
+  const statRow = e.target.closest("[data-sid]");
+  if (statRow) { selectTrack(statRow.getAttribute("data-sid"), true); return; }
+  /* 自建歌单列表 / 歌单头部的操作按钮 */
+  const pItem = e.target.closest(".plsItem");
+  if (pItem) {
+    const pid = pItem.getAttribute("data-pid") || pItem.getAttribute("data-cpid");
+    const pactEl = e.target.closest("[data-pact]");
+    const pact = pactEl ? pactEl.getAttribute("data-pact") : "";
+    if (pact === "rename") renamePlaylist(pid);
+    else if (pact === "del") deletePlaylist(pid);
+    else if (pact === "cover") pickPlaylistCover(pid);
+    else if (pact === "toroom") importPlaylistToRoom(pid);
+    else if (pid) openPlaylist(pid);
+    return;
+  }
+  const headEl = e.target.closest("[data-pact]");
+  if (headEl && !e.target.closest(".plItem")) {
+    const pact = headEl.getAttribute("data-pact");
+    /* 「⋯」小菜单：点开/收起，执行完任意一项就顺手关掉 */
+    if (pact === "plmore") { toggleMenu("plsMoreMenu"); return; }
+    closeMenus();
+    if (pact === "backlist") {
+      APP.plCur = "";
+      APP.plTab = "pls";
+      syncTabs();
+      renderPlaylist();
+      return;
+    }
+    if (pact === "toroom") { importPlaylistToRoom(APP.plCur); return; }
+    if (pact === "rename") { renamePlaylist(APP.plCur); return; }
+    if (pact === "pladdfolder") { addFolderToPlaylist(APP.plCur); return; }
+    if (pact === "pladdpick") { openPickForPl(APP.plCur); return; }
+    if (pact === "plsexport") { exportPlaylists(); return; }
+    if (pact === "plsimport") { importPlaylistsAsk(); return; }
+    if (pact === "plstpl") { openTplSheet(); return; }
+    if (pact === "grouptab") { openGroupSheet(); return; }
+  }
+
+  const moreEl = e.target.closest('[data-act="more"]');
+  if (moreEl) { APP.plLimit = (APP.plLimit || 120) + 120; renderPlaylist(); return; }
+
+  /* 收藏页的标签筛选条在行外 */
+  const ftEl = e.target.closest("[data-ftag]");
+  if (ftEl) {
+    APP.favTag = ftEl.getAttribute("data-ftag") || "";
+    renderPlaylist();
+    return;
+  }
+
+  /* 批量选择模式：点整行就是勾选/取消，不播放 */
+  if (selOn()) {
+    const selItem = e.target.closest(".plItem");
+    if (selItem) { selToggle(selItem.getAttribute("data-id")); return; }
+    return;
+  }
+
+  if (e.target.closest('[data-act="addall"]')) { addAllToQueue(); return; }
+  if (e.target.closest('[data-act="roomimport"]')) { openRoomImport(); return; }
+
+  /* 共用视图的分组按钮在行外，要在「必须点在行内」之前拦下来 */
+  const mergeBtn = e.target.closest('[data-act="msendall"],[data-act="mpullall"]');
+  if (mergeBtn) {
+    if (mergeBtn.getAttribute("data-act") === "msendall") mergeSendAll();
+    else mergePullAll();
+    return;
+  }
+
+  const item = e.target.closest(".plItem");
+  if (!item) return;
+  const id = item.getAttribute("data-id");
+  const actEl = e.target.closest("[data-act]");
+  const act = actEl ? actEl.getAttribute("data-act") : "play";
+
+  if (APP.mode === "solo") {
+    if (act === "fav") toggleFav(id);
+    else if (act === "tag") editTrackTag(id);
+    else if (act === "qadd") openChoose(id);
+    else if (act === "plrm") removeFromPlaylist(APP.plCur, id);
+    else selectTrack(id, true);
+    return;
+  }
+
+  if (act === "msendall") { mergeSendAll(); return; }
+  if (act === "mpullall") { mergePullAll(); return; }
+  if (act === "mno") return;
+  if (act === "up") moveTrack(id, -1);
+  else if (act === "down") moveTrack(id, 1);
+  else if (act === "del") deleteTrack(id);
+  else if (act === "fav") toggleFav(id);
+  else if (act === "tag") editTrackTag(id);
+  else if (act === "qadd") addToQueue(id);
+  else if (APP.plTab === "lib" || APP.plTab === "pl") addToQueue(id);   // 「我的歌曲」/自建歌单里点行 = 加入一起听
+  else if (APP.reorder) return;   // 排序模式下点行不播放
+  else selectTrack(id, true);
+});
+
+UI.btnPlay.onclick = () => {
+  // 本机用户主动按播放/暂停：记下意图
+  haptic("action");
+  APP.localIntentTs = Date.now();
+  APP._playRetry = 0;
+  _resumeTries = 0;
+  if (!audio.src) {
+    const pool = APP.mode === "solo" ? activeTracks() : APP.tracks;
+    const first = pool.find((t) => t.url);
+    if (first) { selectTrack(first.id, true); return; }
+    hint(APP.mode === "solo"
+      ? (APP.lib.length ? "这个列表里还没有能播的歌" : "先添加一首歌再播放")
+      : (APP.tracks.length ? "歌单里的歌还没传到这台设备上，等一下再点" : "先添加一首歌再播放"));
+    return;
+  }
+  if (audio.paused) {
+    APP.wantPlaying = true;
+    /* 上一次暂停可能还留着一段淡出定时器，它会把这会儿刚起来的声音压回 0 并再暂停一次 */
+    cancelFade();
+    applyVol();
+    UI.btnPlay.textContent = "❚❚";   /* 先给反馈，别等 250ms 的界面刷新 */
+    playSafe();
+    setTimeout(onLocalAction, 60);
+  } else {
+    APP.wantPlaying = false;
+    cancelPendingNext();
+    UI.btnPlay.textContent = "▶";    /* 按下就变图标，消除「迟钝」感 */
+    const done = () => {
+      try { audio.pause(); } catch (e) {}
+      afRelease();
+      applyVol();
+    };
+    /* 只留 80ms 的极短淡出防爆音，不再等 0.3 秒才真正暂停 */
+    if (!APP.duck && Number(audio.volume) > 0.05) fadeTo(0, 80, done);
+    else done();
+    setTimeout(onLocalAction, 100);
+  }
+};
+
+$("#btnPrev").onclick = () => stepTrack(-1);
+$("#btnNext").onclick = () => stepTrack(1);
+$("#btnShuffle").onclick = toggleShuffle;
+$("#btnRepeat").onclick = toggleRepeat;
+$("#btnPlayMode").onclick = cyclePlayMode;
+$("#btnReorder").onclick = () => setReorder(!APP.reorder);
+/* 队列编辑：点「下一首」预览直接切到歌单页 */
+const _nextUpEl = $("#nextUp");
+if (_nextUpEl) { _nextUpEl.style.cursor = "pointer"; _nextUpEl.title = "查看播放队列"; _nextUpEl.onclick = () => setPlayerTab("songs"); }
+if ($("#closeQueue")) $("#closeQueue").onclick = closeSheets;
+if ($("#closeShare")) $("#closeShare").onclick = closeSheets;
+if (UI.btnShareCard) UI.btnShareCard.onclick = () => openShareCard();
+if (UI.shareSave) UI.shareSave.onclick = () => saveShareCard();
+if ($("#posterTplChips")) {
+  $("#posterTplChips").onclick = (e) => {
+    const b = e.target.closest("[data-pt]");
+    if (!b) return;
+    const n = Number(b.getAttribute("data-pt")) || 0;
+    if (n === posterTplSafe()) return;
+    APP.posterTpl = n;
+    try { localStorage.setItem("duet_poster_tpl_v1", String(n)); } catch (err) {}
+    syncPosterChips();
+    rebuildLyricPoster();
+  };
+}
+if ($("#btnLyricPoster")) $("#btnLyricPoster").onclick = () => openLyricPoster();
+if ($("#stagePoster")) $("#stagePoster").onclick = () => openLyricPoster();
+/* 曲库体检 */
+if ($("#closeCheck")) $("#closeCheck").onclick = closeSheets;
+if ($("#btnCure")) $("#btnCure").onclick = () => openCheck();
+if ($("#chkFill")) $("#chkFill").onclick = () => checkFill();
+if ($("#chkDup")) $("#chkDup").onclick = () => checkDedup();
+if ($("#chkDead")) $("#chkDead").onclick = () => checkDead();
+function closeQueueMore() { const m = $("#queueMoreMenu"); if (m) m.classList.add("hidden"); }
+if ($("#btnQueueMore")) $("#btnQueueMore").onclick = (e) => {
+  e.stopPropagation();
+  toggleMenu("queueMoreMenu");
+};
+if (UI.queueClear) UI.queueClear.onclick = () => {
+  /* 第一次点只是「上膛」，第二次才真清空；清完把菜单收起来 */
+  if (armClearButton(UI.queueClear)) { queueClear(true); closeQueueMore(); }
+};
+/* 拖动排序刚结束时，抬手还会补一个 click（不然会被当成「点歌」） */
+let _qDragTs = 0;
+function onQueueAct(e) {
+  const b = e.target.closest("[data-qact]");
+  if (!b) {
+    /* 没有点小按钮 = 点的是整行：直接播这首。
+       以前这里什么都不做 —— 播放页「歌单」页签点歌完全没反应，
+       只有右上角三条杠那个抽屉里的歌单能点。 */
+    if (Date.now() - _qDragTs < 500) return;
+    const row = e.target.closest(".plItem");
+    if (!row) return;
+    const id = row.getAttribute("data-id");
+    if (!id || !findTrack(id)) return;
+    try { haptic("action"); } catch (err) {}
+    selectTrack(id, true);
+    return;
+  }
+  const act = b.getAttribute("data-qact");
+  if (act === "unshuffle") {
+    if (APP.shuffle) toggleShuffle();
+    renderQueue();
+    return;
+  }
+  const row = e.target.closest(".plItem");
+  if (!row) return;
+  const id = row.getAttribute("data-id");
+  if (act === "up") queueMove(id, -1);
+  else if (act === "down") queueMove(id, 1);
+  else if (act === "rm") queueRemove(id);
+}
+if (UI.queueList) UI.queueList.addEventListener("click", onQueueAct);
+const _ptabQueueList = $("#ptabQueueList");
+if (_ptabQueueList) _ptabQueueList.addEventListener("click", onQueueAct);
+
+/* 队列搜索：只影响显示，不改变真实队列 */
+const _qSearch = $("#qSearch");
+if (_qSearch) {
+  _qSearch.oninput = () => {
+    APP.qQuery = _qSearch.value || "";
+    renderQueue();
+  };
+}
+
+/* 队列拖动排序：按住左侧序号上下拖，非随机、非搜索状态下可用 */
+let _qdrag = null;
+if (_ptabQueueList) {
+  const qEditable = () => !APP.shuffle && !String(APP.qQuery || "").trim();
+  _ptabQueueList.addEventListener("pointerdown", (e) => {
+    if (!qEditable()) return;
+    const handle = e.target.closest(".plIdx");
+    if (!handle) return;
+    let item = handle.closest(".plItem");
+    if (!item) return;
+    /* 虚拟滚动时只画了窗口里那几十行：直接拖会让松手后收集到的 id 只剩这些，
+       队列顺序就被改残了。先把整条铺开，再按老逻辑拖。 */
+    if (QVIRT.on) {
+      const id0 = item.getAttribute("data-id");
+      const keep = _ptabQueueList.scrollTop;
+      renderQueueFull();
+      _ptabQueueList.scrollTop = keep;
+      item = _ptabQueueList.querySelector('.plItem[data-id="' + id0 + '"]') || item;
+      if (!item) return;
+    }
+    _qdrag = { item, moved: false, id: item.getAttribute("data-id") };
+    item.classList.add("dragging");
+    try { item.setPointerCapture(e.pointerId); } catch (err) {}
+  });
+  _ptabQueueList.addEventListener("pointermove", (e) => {
+    if (!_qdrag) return;
+    const y = e.clientY;
+    const others = Array.from(_ptabQueueList.querySelectorAll(".plItem")).filter((x) => x !== _qdrag.item);
+    let before = null;
+    for (const el of others) {
+      const r = el.getBoundingClientRect();
+      if (y < r.top + r.height / 2) { before = el; break; }
+    }
+    if (before) {
+      if (_qdrag.item.nextElementSibling !== before) _ptabQueueList.insertBefore(_qdrag.item, before);
+    } else if (_ptabQueueList.lastElementChild !== _qdrag.item) {
+      _ptabQueueList.appendChild(_qdrag.item);
+    }
+    _qdrag.moved = true;
+  });
+  const endQDrag = () => {
+    if (!_qdrag) return;
+    _qdrag.item.classList.remove("dragging");
+    const moved = _qdrag.moved, id = _qdrag.id;
+    _qdrag = null;
+    if (!moved) return;
+    _qDragTs = Date.now();          // 让紧接着的 click 别当成点歌
+    const ids = Array.from(_ptabQueueList.querySelectorAll(".plItem")).map((el) => el.getAttribute("data-id"));
+    const from = upcomingList().findIndex((t) => t.id === id);
+    const to = ids.indexOf(id);
+    if (from < 0 || to < 0 || from === to) { renderQueue(); return; }
+    const dir = to > from ? 1 : -1;
+    for (let n = 0; n < Math.abs(to - from); n++) queueMove(id, dir);
+    renderQueue();
+    haptic("action");
+  };
+  _ptabQueueList.addEventListener("pointerup", endQDrag);
+  _ptabQueueList.addEventListener("pointercancel", endQDrag);
+}
+/* 批量选择 / 排序菜单 */
+if (UI.btnSelect) UI.btnSelect.onclick = () => setSel(!selOn());
+if (UI.selCancel) UI.selCancel.onclick = () => setSel(false);
+if (UI.selDel) UI.selDel.onclick = selDelete;
+if (UI.selAdd) UI.selAdd.onclick = selAddToQueue;
+if (UI.btnSortMenu) UI.btnSortMenu.onclick = (e) => { e.stopPropagation(); toggleMenu("sortMenu"); };
+if (UI.sortMenu) {
+  UI.sortMenu.querySelectorAll("button[data-sort]").forEach((b) => {
+    b.onclick = (e) => { e.stopPropagation(); applyPlaylistSort(b.getAttribute("data-sort")); };
+  });
+}
+document.addEventListener("click", (e) => {
+  if (!UI.sortMenu || UI.sortMenu.classList.contains("hidden")) return;
+  if (UI.sortMenu.contains(e.target) || (UI.btnSortMenu && UI.btnSortMenu.contains(e.target))) return;
+  UI.sortMenu.classList.add("hidden");
+});
+/* 桌面网页快捷键：空格播放/暂停，← → 切歌，↑ ↓ 音量 */
+document.addEventListener("keydown", (e) => {
+  if (!APP.mode) return;
+  const tag = (e.target.tagName || "").toLowerCase();
+  if (tag === "input" || tag === "textarea" || tag === "select" || e.target.isContentEditable) return;
+  if (e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.code === "Space") { e.preventDefault(); UI.btnPlay.click(); }
+  else if (e.key === "ArrowRight") { e.preventDefault(); stepTrack(1); }
+  else if (e.key === "ArrowLeft") { e.preventDefault(); stepTrack(-1); }
+  else if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+    e.preventDefault();
+    const el = $("#vol");
+    if (!el) return;
+    const next = Math.max(0, Math.min(100, Number(el.value) + (e.key === "ArrowUp" ? 5 : -5)));
+    el.value = next;
+    el.dispatchEvent(new Event("input"));
+    hint("音量 " + next + "%", 1200);
+  }
+});
+/* 点歌词跳到那句 */
+if (UI.lyrics) UI.lyrics.onclick = (e) => {
+  const row = e.target.closest(".lyrLine");
+  if (!row) return;
+  const i = Number(row.getAttribute("data-i"));
+  const t = findTrack(APP.curId);
+  if (!t || !Array.isArray(t.lrc) || !t.lrc[i]) return;
+  if (!audio.src || !isFinite(audio.duration) || audio.duration <= 0) return;
+  APP.localIntentTs = Date.now();
+  audio.currentTime = Math.max(0, Math.min(audio.duration, t.lrc[i].t + (APP.lrcOff || 0)));
+  updateLyric(true);
+  onLocalAction();
+};
+if (UI.btnLrcSize) UI.btnLrcSize.onclick = cycleLrcSize;
+applyLrcSize();
+/* 搜索：250ms 防抖，避免每敲一个字都把上百行重画一遍 */
+if (UI.plSearch) {
+  let _plQTimer = null;
+  UI.plSearch.oninput = () => {
+    clearTimeout(_plQTimer);
+    _plQTimer = setTimeout(() => {
+      APP.plQuery = UI.plSearch.value || "";
+      APP.plLimit = 120;
+      renderPlaylist();
+      renderSh();
+      if (String(APP.plQuery).trim()) shAdd(APP.plQuery);
+    }, 250);
+  };
+}
+/* 歌单滚到接近底部时自动接着渲染下一批；超长歌单改为按窗口重算 */
+(() => {
+  const body = UI.sheetList ? UI.sheetList.querySelector(".sheetBody") : null;
+  if (!body) return;
+  let _moreLock = 0;
+  let _vLock = 0;
+  let _vRaf = 0;
+  body.addEventListener("scroll", () => {
+    /* 虚拟滚动：只重算可视窗口，80ms 节流 + rAF 合并 */
+    if (VIRT.on) {
+      const now = Date.now();
+      if (now - _vLock >= 80 && !_vRaf) {
+        _vLock = now;
+        _vRaf = requestAnimationFrame(() => { _vRaf = 0; renderPlaylistBody(); });
+      }
+      return;
+    }
+    if (!UI.playlist || !UI.playlist.querySelector('[data-act="more"]')) return;
+    if (body.scrollTop + body.clientHeight < body.scrollHeight - 140) return;
+    const now = Date.now();
+    if (now - _moreLock < 400) return;
+    _moreLock = now;
+    APP.plLimit = (APP.plLimit || 120) + 120;
+    renderPlaylist();
+  }, { passive: true });
+})();
+document.querySelectorAll(".chip[data-tab]").forEach((el) => {
+  el.onclick = () => {
+    if (APP.reorder) setReorder(false);
+    setPlTab(el.getAttribute("data-tab"));
+  };
+});
+/* 附加筛选：有封面 / 缺封面 / 有歌词 / 缺歌词 / 超 5 分钟（v1.19.0） */
+if ($("#plFilterChips")) {
+  $("#plFilterChips").onclick = (e) => {
+    const b = e.target.closest("[data-pf]");
+    if (!b) return;
+    APP.plFilter = b.getAttribute("data-pf") || "all";
+    $("#plFilterChips").querySelectorAll("[data-pf]").forEach((x) => {
+      x.classList.toggle("on", x === b);
+    });
+    APP.plLimit = 120;
+    renderPlaylist();
+  };
+}
+$("#btnLrcAuto").onclick = openLrcSheet;
+$("#btnLrcAll").onclick = findLyricsAll;
+if ($("#btnFillAll2")) $("#btnFillAll2").onclick = completeAllTracks;
+if ($("#btnFillAll")) $("#btnFillAll").onclick = completeAllTracks;
+if ($("#closeLrc")) $("#closeLrc").onclick = closeSheets;
+if ($("#btnLrcSearch")) $("#btnLrcSearch").onclick = runLrcSearch;
+if ($("#btnLrcBest")) $("#btnLrcBest").onclick = runLrcBest;
+["lrcQ", "lrcArtist"].forEach((id) => {
+  const el = $("#" + id);
+  if (!el) return;
+  el.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); runLrcSearch(); }
+  });
+});
+if ($("#lrcResults")) {
+  $("#lrcResults").onclick = (e) => {
+    const row = e.target.closest(".lrcItem");
+    if (!row) return;
+    applyLrcResult(Number(row.getAttribute("data-i")));
+  };
+}
+/* 点封面打开全屏播放页；换封面挪到全屏页右上角 */
+$("#coverBox").onclick = () => {
+  if (Date.now() - (APP._tapGuard || 0) < 400) return;   // 手势刚结束，别误触发
+  openStage();
+};
+$("#stageClose").onclick = closeStage;
+$("#stageChangeCover").onclick = () => {
+  const t = findTrack(APP.curId);
+  if (!t) { hint("先选一首歌再换封面", 3000); return; }
+  $("#coverPicker").value = "";
+  $("#coverPicker").click();
+};
+$("#stagePrev").onclick = () => stepTrack(-1);
+$("#stageNext").onclick = () => stepTrack(1);
+$("#stagePlay").onclick = () => $("#btnPlay").click();
+if (UI.stageSeek) {
+  UI.stageSeek.oninput = () => {
+    APP.localIntentTs = Date.now();
+    if (!audio.src || !audio.duration) return;
+    audio.currentTime = (Number(UI.stageSeek.value) / 1000) * audio.duration;
+    if (UI.stageCur) UI.stageCur.textContent = fmtTime(audio.currentTime);
+    updateLyric(true);
+    seekPaint();
+  };
+  UI.stageSeek.onchange = () => { if (audio.src) onLocalAction(); };
+}
+/* 倍速：主界面弹出一排选项，全屏页常驻一排 */
+if (UI.btnSpeed) UI.btnSpeed.onclick = () => {
+  if (UI.speedChips) UI.speedChips.classList.toggle("hidden");
+};
+[UI.speedChips, UI.stageSpeedRow].forEach((box) => {
+  if (!box) return;
+  box.onclick = (e) => {
+    const b = e.target.closest("[data-speed]");
+    if (!b) return;
+    const v = Number(b.getAttribute("data-speed"));
+    if (Math.abs(v - APP.speed) < 0.001) { if (UI.speedChips) UI.speedChips.classList.add("hidden"); return; }
+    setSpeed(v);
+    if (UI.speedChips) UI.speedChips.classList.add("hidden");
+    hint("倍速 " + speedText(APP.speed) + "，对方同步", 1800);
+  };
+});
+/* 自定义倍速：0.25×–3×，松手才生效并同步给对方 */
+[["#spdRange", "#spdVal"], ["#stageSpdRange", "#stageSpdVal"]].forEach(([ri, li]) => {
+  const r = $(ri);
+  if (!r) return;
+  const lab = $(li);
+  r.oninput = () => { if (lab) lab.textContent = speedText(Number(r.value)); };
+  r.onchange = () => {
+    setSpeed(Number(r.value));
+    hint("倍速 " + speedText(APP.speed) + "，对方同步", 1800);
+  };
+});
+/* 手势：主界面封面/歌名区域 + 全屏页 */
+bindPlayerGestures(document.querySelector(".heroRow"), false);
+bindPlayerGestures(UI.stage, true);
+renderSpeed();
+applySpeedToAudio();
+$("#coverPicker").onchange = async (e) => {
+  const f = e.target.files && e.target.files[0];
+  if (!f) return;
+  const t = findTrack(APP.curId);
+  if (!t) return;
+  hint("正在处理封面…", 3000);
+  try {
+    const blob = await shrinkImage(f, 300, 300);
+    if (!blob) throw new Error("bad image");
+    await coverPut(trackKey(t), blob, "manual", t.coverArtist || "");
+    t._coverMiss = false;
+    coverMissDel(trackKey(t));
+    setCover(t, blob, "manual", t.coverArtist || "");
+    toast("封面已更新");
+  } catch (err) {
+    hint("这张图读不出来，换一张试试", 4000);
+  }
+};
+if ($("#btnLrcMinus")) $("#btnLrcMinus").onclick = () => setLrcOff(APP.lrcOff - 0.1);
+if ($("#btnLrcPlus")) $("#btnLrcPlus").onclick = () => setLrcOff(APP.lrcOff + 0.1);
+if ($("#btnLrcReset")) $("#btnLrcReset").onclick = () => setLrcOff(0);
+renderLrcOff();
+loadMode();
+loadPlayedMap();
+loadStat();
+renderShuffleBtn();
+renderRepeatBtn();
+
+/* 拖动进度条时只预览时间，松手才真正跳转：避免边拖边 seek 造成卡顿和歌词乱跳 */
+UI.seek.oninput = () => {
+  if (!audio.src || !audio.duration) return;
+  APP.localIntentTs = Date.now();
+  APP.seekPreview = (Number(UI.seek.value) / 1000) * audio.duration;
+  UI.tCur.textContent = fmtTime(APP.seekPreview);
+  UI.tCur.classList.add("preview");
+  seekPaint();
+};
+UI.seek.onchange = () => {
+  if (!audio.src || !audio.duration) { APP.seekPreview = null; UI.tCur.classList.remove("preview"); return; }
+  const target = APP.seekPreview != null ? APP.seekPreview : (Number(UI.seek.value) / 1000) * audio.duration;
+  APP.seekPreview = null;
+  UI.tCur.classList.remove("preview");
+  try { audio.currentTime = Math.max(0, Math.min(target, audio.duration - 0.05)); } catch (e) {}
+  UI.tCur.textContent = fmtTime(audio.currentTime);
+  updateLyric(true);
+  onLocalAction();
+};
+
+UI.vol.oninput = () => { applyVol(); };
+
+/* 歌词文件选择 */
+const lrcPicker = document.createElement("input");
+lrcPicker.type = "file";
+lrcPicker.accept = "";  /* 不限制类型：iPhone 的「文件」App 会把 .lrc 当成未知格式，限了反而选不到 */
+lrcPicker.style.display = "none";
+document.body.appendChild(lrcPicker);
+
+$("#btnLrc").onclick = () => {
+  if (!APP.curId) { hint("先在歌单里点一首歌，再给它加歌词"); return; }
+  rememberPlayState();
+  lrcPicker.click();
+};
+/* 歌词文件和可视化校准 */
+if ($("#btnLrcFile")) $("#btnLrcFile").onclick = () => {
+  if (!APP.curId) { hint("先在歌单里点一首歌，再给它加歌词"); return; }
+  rememberPlayState();
+  lrcPicker.click();
+};
+if ($("#btnLrcCal")) $("#btnLrcCal").onclick = () => toggleLrcCal();
+if ($("#lrcCalSlider")) {
+  $("#lrcCalSlider").oninput = (e) => setLrcOff(Number(e.target.value));
+}
+if ($("#lrcCalAlign")) $("#lrcCalAlign").onclick = alignLrcToCurrentLine;
+if ($("#lrcCalPrev")) $("#lrcCalPrev").onclick = seekLrcLineStart;
+if ($("#lrcCalZero")) $("#lrcCalZero").onclick = () => setLrcOff(0);
+lrcPicker.onchange = () => {
+  const f = lrcPicker.files && lrcPicker.files[0];
+  lrcPicker.value = "";
+  if (f) {
+    const fr = new FileReader();
+    fr.onload = () => { applyLrcText(String(fr.result || "")); maybeResume(); };
+    fr.readAsText(f, "utf-8");
+  } else {
+    maybeResume();
+  }
+};
+
+/* 手动粘贴 / 微调歌词（v1.19.0） */
+if ($("#btnLrcPaste")) $("#btnLrcPaste").onclick = () => {
+  const t = findTrack(APP.curId);
+  if (!t) { hint("先在歌单里点一首歌，再给它加歌词"); return; }
+  const txt = String(($("#lrcPaste") || {}).value || "").trim();
+  if (!txt) { hint("先粘贴歌词内容"); return; }
+  let ok = applyLrcHit(t, txt, true, true);
+  if (!ok) ok = applyLrcHit(t, txt, false, true);
+  if (!ok) { hint("没解析出歌词，检查一下 [mm:ss.xx] 时间轴格式"); return; }
+  if ($("#lrcPaste")) $("#lrcPaste").value = "";
+  hint(t.lrc ? "歌词已套用（" + t.lrc.length + " 行），对方也会看到" : "纯文本歌词已套用，对方也会看到");
+};
+if ($("#btnLrcClear")) $("#btnLrcClear").onclick = () => {
+  const t = findTrack(APP.curId);
+  if (!t) return;
+  if (!(t.lrc && t.lrc.length) && !t.lrcText) { hint("这首歌还没有歌词"); return; }
+  t.lrc = null;
+  t.lrcText = "";
+  try { delete APP.lrcCache[t.id]; } catch (e) {}
+  saveTrack(t);
+  renderLyrics();
+  renderPlaylist();
+  hint("已清除本机这首歌的歌词，可重新搜索或粘贴");
+};
+
+/* 批量导入 .lrc：按文件名自动配给同名歌曲（v1.19.0） */
+const lrcBatchPicker = document.createElement("input");
+lrcBatchPicker.type = "file";
+lrcBatchPicker.multiple = true;
+lrcBatchPicker.accept = "";
+lrcBatchPicker.style.display = "none";
+document.body.appendChild(lrcBatchPicker);
+function normLrcName(s) {
+  return String(s || "").toLowerCase()
+    .replace(/\.[a-z0-9]{1,5}$/, "")
+    .replace(/[\s\-_·.,，。、()（）\[\]【】]/g, "");
+}
+function findTrackByLrcName(fileName) {
+  const target = normLrcName(fileName);
+  if (!target) return null;
+  const all = (APP.tracks || []).concat(APP.lib || []);
+  let best = null;
+  for (const t of all) {
+    if (!t || !t.name) continue;
+    const n = normLrcName(t.name);
+    if (!n) continue;
+    if (n === target) return t;
+    if (!best && (n.indexOf(target) >= 0 || target.indexOf(n) >= 0)) best = t;
+  }
+  return best;
+}
+if ($("#btnLrcBatch")) $("#btnLrcBatch").onclick = () => {
+  if (!APP.tracks.length && !APP.lib.length) { hint("还没有歌曲，先导入歌曲再加歌词"); return; }
+  lrcBatchPicker.click();
+};
+lrcBatchPicker.onchange = async () => {
+  const files = Array.from(lrcBatchPicker.files || []);
+  lrcBatchPicker.value = "";
+  if (!files.length) return;
+  let ok = 0, miss = 0;
+  for (const f of files) {
+    const t = findTrackByLrcName(f.name);
+    if (!t) { miss++; continue; }
+    const text = await new Promise((res) => {
+      const fr = new FileReader();
+      fr.onload = () => res(String(fr.result || ""));
+      fr.onerror = () => res("");
+      fr.readAsText(f, "utf-8");
+    });
+    if (!text) { miss++; continue; }
+    let done = applyLrcHit(t, text, true, true);
+    if (!done) done = applyLrcHit(t, text, false, true);
+    if (done) ok++; else miss++;
+  }
+  renderLyrics();
+  renderPlaylist();
+  hint("批量导入完成：配上 " + ok + " 首" + (miss ? "，" + miss + " 个没找到同名歌曲" : ""), 5000);
+};
+
+
+/* 边听边聊 */
+$("#chatSend").onclick = sendChat;
+UI.chatInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); sendChat(); }
+});
+
+/* 刷新后恢复上次的歌单、自建歌单和个人资料 */
+const _bootT0 = Date.now();
+function hideBootSkel() {
+  const el = $("#bootSkel");
+  if (!el || el.classList.contains("done")) return;
+  el.classList.add("done");
+  setTimeout(() => { if (el.parentNode) el.parentNode.removeChild(el); }, 320);
+}
+loadProfile();
+loadPls();
+renderAvatarGrid();
+applyModeChrome();
+/* 聊天记录不阻塞首屏：空闲时再恢复 */
+(window.requestIdleCallback || ((fn) => setTimeout(fn, 200)))(restoreChat);
+/* 歌单恢复完再收起骨架；至少展示 420ms，避免闪一下 */
+restorePlaylist().then(() => {
+  const left = Math.max(0, 420 - (Date.now() - _bootT0));
+  setTimeout(() => {
+    hideBootSkel();
+    /* 首屏先让播放器出来，封面等浏览器空闲再预取，别和启动抢带宽 */
+    if (window.requestIdleCallback) requestIdleCallback(() => preloadCovers(), { timeout: 1500 });
+    else setTimeout(preloadCovers, 1200);
+    /* 启动增量检查：空闲时补歌手 / 专辑，标出找不到文件的歌 */
+    setTimeout(() => bootScan(), 1800);
+  }, left);
+});
+/* 兜底：数据库异常时也不能一直卡在骨架 */
+setTimeout(hideBootSkel, 6000);
+
+/* PWA 快捷菜单（长按桌面图标）：?go=solo|recent|check */
+function applyGoParam() {
+  let go = "";
+  try { go = (new URLSearchParams(location.search).get("go") || "").trim().toLowerCase(); } catch (e) {}
+  if (!go) return;
+  if (go === "solo") {
+    enterSolo();
+  } else if (go === "recent") {
+    enterSolo();
+    setPlTab("recent");
+    openSheet("list");
+  } else if (go === "check") {
+    setTimeout(() => openCheck(), 300);
+  }
+}
+restorePlaylist().then(() => {
+  setTimeout(applyGoParam, 60);
+});
+/* 上次的房间 1.5 秒后自动回去（用户主动离开过就不会） */
+setTimeout(tryAutoRejoin, 1500);
+
+/* ===================== 锁屏 / 通知栏控制（浏览器用 Web MediaSession；App 里有原生控制，避免重复） ===================== */
+if ("mediaSession" in navigator && !MCTL) {
+  const ms = navigator.mediaSession;
+  const setAct = (name, fn) => { try { ms.setActionHandler(name, fn); } catch (e) {} };
+
+  const syncLockInfo = () => { syncMediaSession(); };
+
+  audio.addEventListener("play", syncLockInfo);
+  audio.addEventListener("pause", syncLockInfo);
+  audio.addEventListener("loadedmetadata", syncLockInfo);
+
+  setAct("play", () => { playSafe(); setTimeout(onLocalAction, 60); });
+  setAct("pause", () => { audio.pause(); setTimeout(onLocalAction, 60); });
+  setAct("previoustrack", () => stepTrack(-1));
+  setAct("nexttrack", () => stepTrack(1));
+  /* 锁屏上的快退/快进 10 秒 */
+  setAct("seekbackward", (d) => {
+    const off = d && typeof d.seekOffset === "number" ? d.seekOffset : 10;
+    audio.currentTime = Math.max(0, (audio.currentTime || 0) - off);
+    syncMediaPosition();
+    setTimeout(onLocalAction, 60);
+  });
+  setAct("seekforward", (d) => {
+    const off = d && typeof d.seekOffset === "number" ? d.seekOffset : 10;
+    const max = isFinite(audio.duration) ? audio.duration : audio.currentTime + off;
+    audio.currentTime = Math.min(max, (audio.currentTime || 0) + off);
+    syncMediaPosition();
+    setTimeout(onLocalAction, 60);
+  });
+  setAct("seekto", (d) => {
+    if (d && typeof d.seekTime === "number") {
+      audio.currentTime = d.seekTime;
+      syncMediaPosition();
+      setTimeout(onLocalAction, 60);
+    }
+  });
+  /* 耳机上的「停止」：暂停并回到开头（很多耳机的长按/双击都会发这个） */
+  setAct("stop", () => {
+    try { audio.pause(); } catch (e) {}
+    try { audio.currentTime = 0; } catch (e) {}
+    APP.wantPlaying = false;
+    syncMediaSession();
+    setTimeout(onLocalAction, 60);
+  });
+}
+
+/* ============ 声音与通话：安卓音频焦点（只在 APK 里出现） ============ */
+const SND_KEY = "duet.sound";
+const SND = (() => {
+  let v = {};
+  try { v = JSON.parse(localStorage.getItem(SND_KEY) || "{}") || {}; } catch (e) { v = {}; }
+  return Object.assign({ on: true, call: "resume", notice: "duck", wifiOnly: false }, v);
+})();
+const AF = (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.AudioFocus) || null;
+
+function sndSave() { try { localStorage.setItem(SND_KEY, JSON.stringify(SND)); } catch (e) {} }
+function volBase() { return Number((UI.vol && UI.vol.value) || 0) / 100; }
+function applyVol() {
+  try {
+    const v = APP.duck ? Math.max(0.06, volBase() * 0.3) : volBase();
+    /* 值没变就别写：audio.volume 每写一次都会让媒体管线重算一次音量，
+       频繁写会产生听感上的音量抖动 */
+    if (Math.abs((audio.volume || 0) - v) > 0.005) audio.volume = v;
+  } catch (e) {}
+}
+
+/* 音量渐变：切歌淡入、暂停淡出，避免突然出声 */
+const FADE = { timer: null };
+const FADE_KEY = "duet_fade_v1";
+APP.fadeMs = 300;
+try {
+  const v = Number(localStorage.getItem(FADE_KEY));
+  if (isFinite(v) && v >= 0 && v <= 3000) APP.fadeMs = v;
+} catch (e) {}
+function applyFadeCfg() {
+  if (!UI.fadeChips) return;
+  UI.fadeChips.querySelectorAll(".chip").forEach((c) => c.classList.toggle("on", Number(c.dataset.v) === APP.fadeMs));
+}
+function setFadeMs(ms) {
+  APP.fadeMs = Math.max(0, Number(ms) || 0);
+  try { localStorage.setItem(FADE_KEY, APP.fadeMs); } catch (e) {}
+  applyFadeCfg();
+  toast(APP.fadeMs ? "音量渐变 " + (APP.fadeMs / 1000).toFixed(1) + " 秒" : "已关闭音量渐变", 1600);
+}
+/* 取消正在跑的淡入淡出。不这样做的话：暂停时启动的 80ms 淡出会在
+   用户又点播放之后继续把音量压到 0 并执行 pause —— 表现就是「点了没反应」。 */
+function cancelFade() {
+  try { if (FADE.timer) { clearInterval(FADE.timer); FADE.timer = null; } } catch (e) {}
+}
+function fadeTo(target, ms, cb) {
+  cancelFade();
+  const to = Math.max(0, Math.min(1, Number(target) || 0));
+  const from = Number(audio.volume) || 0;
+  const dur = Math.max(0, Number(ms == null ? APP.fadeMs : ms));
+  if (dur <= 0) {
+    try { audio.volume = to; } catch (e) {}
+    if (cb) cb();
+    return;
+  }
+  const t0 = Date.now();
+  const step = () => {
+    const k = Math.min(1, (Date.now() - t0) / dur);
+    try { audio.volume = from + (to - from) * k; } catch (e) {}
+    if (k >= 1) {
+      if (FADE.timer) clearInterval(FADE.timer);
+      FADE.timer = null;
+      if (cb) cb();
+    }
+  };
+  FADE.timer = setIntervalNative(step, 30);
+  step();
+}
+if (UI.fadeChips) {
+  UI.fadeChips.querySelectorAll(".chip").forEach((c) => { c.onclick = () => setFadeMs(c.dataset.v); });
+}
+applyFadeCfg();
+
+/* ===== 音量均衡（默认关闭；开启后声音经过 WebAudio 处理） ===== */
+const NORM_KEY = "duet_norm_v1";
+const NORM = {
+  ctx: null, src: null, gain: null, comp: null, an: null, buf: null, eq: [],
+  map: {}, timer: null, measuring: "", dead: false,
+};
+try {
+  const v = JSON.parse(localStorage.getItem(NORM_KEY) || "0");
+  if (v === 0 || v === 0.6 || v === 1) APP.norm = v;
+} catch (e) {}
+try {
+  const m = JSON.parse(localStorage.getItem(NORM_KEY + "_map") || "{}");
+  if (m && typeof m === "object") NORM.map = m;
+} catch (e) {}
+function normSaveMap() {
+  try {
+    const ks = Object.keys(NORM.map);
+    if (ks.length > 400) ks.slice(0, ks.length - 400).forEach((k) => delete NORM.map[k]);
+    localStorage.setItem(NORM_KEY + "_map", JSON.stringify(NORM.map));
+  } catch (e) {}
+}
+function normBuild() {
+  if (NORM.ctx) return true;
+  if (NORM.dead) return false;
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) { NORM.dead = true; return false; }
+    const ctx = new AC();
+    const src = ctx.createMediaElementSource(audio);
+    const an = ctx.createAnalyser();
+    an.fftSize = 1024;
+    const gain = ctx.createGain();
+    gain.gain.value = 1;
+    const comp = ctx.createDynamicsCompressor();
+    comp.threshold.value = -10;
+    comp.knee.value = 10;
+    comp.ratio.value = 6;
+    comp.attack.value = 0.004;
+    comp.release.value = 0.22;
+    /* 5 段均衡器：默认 0 dB，插在音量增益和压缩器之间 */
+    const eqs = [];
+    for (let i = 0; i < 5; i++) {
+      const f = ctx.createBiquadFilter();
+      f.type = "peaking";
+      f.frequency.value = [60, 230, 910, 3600, 14000][i];
+      f.Q.value = 1;
+      f.gain.value = 0;
+      eqs.push(f);
+    }
+    src.connect(an);
+    an.connect(gain);
+    let prev = gain;
+    eqs.forEach((f) => { prev.connect(f); prev = f; });
+    prev.connect(comp);
+    comp.connect(ctx.destination);
+    NORM.ctx = ctx; NORM.src = src; NORM.an = an; NORM.gain = gain; NORM.comp = comp;
+    NORM.eq = eqs;
+    NORM.buf = new Uint8Array(an.fftSize);
+    return true;
+  } catch (e) {
+    NORM.dead = true;
+    return false;
+  }
+}
+function normTrackId() {
+  const t = APP.curId ? findTrack(APP.curId) : null;
+  return t ? trackKey(t) : "";
+}
+function normSetGain(g) {
+  if (!NORM.gain || !NORM.ctx) return;
+  try {
+    const v = Math.max(0.25, Math.min(2.2, Number(g) || 1));
+    NORM.gain.gain.setTargetAtTime(v, NORM.ctx.currentTime, 0.25);
+  } catch (e) {}
+}
+function normRms() {
+  if (!NORM.an || !NORM.buf) return 0;
+  NORM.an.getByteTimeDomainData(NORM.buf);
+  let s = 0;
+  for (let i = 0; i < NORM.buf.length; i++) { const x = (NORM.buf[i] - 128) / 128; s += x * x; }
+  return Math.sqrt(s / NORM.buf.length);
+}
+function normApplyForTrack() {
+  if (!APP.norm) { normSetGain(1); return; }
+  const id = normTrackId();
+  if (!id) return;
+  const hit = NORM.map[id];
+  if (hit && isFinite(hit)) { normSetGain(hit); return; }
+  normSetGain(1);
+  normMeasure(id);
+}
+function normMeasure(id) {
+  if (!APP.norm || !NORM.ctx || NORM.dead || NORM.measuring === id) return;
+  NORM.measuring = id;
+  const t0 = Date.now();
+  let sum = 0, n = 0;
+  const tick = () => {
+    NORM.timer = null;
+    if (!APP.norm || !NORM.ctx || NORM.dead || audio.paused || normTrackId() !== id) {
+      NORM.measuring = "";
+      return;
+    }
+    const r = normRms();
+    if (r > 0.004) { sum += r; n++; }
+    const spent = Date.now() - t0;
+    if (spent < 2200 || n < 8) {
+      if (spent < 6000) { NORM.timer = setTimeout(tick, 120); return; }
+    }
+    NORM.measuring = "";
+    if (!n) return;
+    const avg = sum / n;
+    const std = APP.norm >= 1;
+    let g = 0.18 / Math.max(0.01, avg);
+    g = Math.max(std ? 0.55 : 0.75, Math.min(std ? 1.9 : 1.35, g));
+    NORM.map[id] = Math.round(g * 100) / 100;
+    normSetGain(g);
+    normSaveMap();
+  };
+  NORM.timer = setTimeout(tick, 400);
+}
+function setNorm(v) {
+  if (NORM.timer) { clearTimeout(NORM.timer); NORM.timer = null; }
+  NORM.measuring = "";
+  APP.norm = v === 1 || v === 0.6 ? v : 0;
+  const box = $("#normChips");
+  const paint = () => {
+    if (box) box.querySelectorAll("[data-norm]").forEach((b) => b.classList.toggle("on", Number(b.getAttribute("data-norm")) === APP.norm));
+  };
+  try { localStorage.setItem(NORM_KEY, JSON.stringify(APP.norm)); } catch (e) {}
+  if (!APP.norm) {
+    normSetGain(1);
+    paint();
+    toast("音量均衡已关闭", 1600);
+    return;
+  }
+  if (!normBuild()) {
+    APP.norm = 0;
+    try { localStorage.setItem(NORM_KEY, "0"); } catch (e) {}
+    paint();
+    toast("这台设备不支持音量均衡，已自动关闭", 3200);
+    return;
+  }
+  try { NORM.ctx.resume(); } catch (e) {}
+  paint();
+  normApplyForTrack();
+  toast(APP.norm >= 1 ? "音量均衡：标准（响度差更小）" : "音量均衡：轻度", 2000);
+}
+(function initNorm() {
+  const box = $("#normChips");
+  if (box) {
+    box.querySelectorAll("[data-norm]").forEach((b) => {
+      b.classList.toggle("on", Number(b.getAttribute("data-norm")) === APP.norm);
+      b.onclick = () => setNorm(Number(b.getAttribute("data-norm")));
+    });
+  }
+  /* 上次开着就恢复：等界面就绪再建音频图，避免启动阶段抢资源 */
+  if (APP.norm) setTimeout(() => { if (APP.norm) setNorm(APP.norm); }, 1200);
+})();
+audio.addEventListener("playing", () => {
+  if (!APP.norm) return;
+  if (NORM.ctx && NORM.ctx.state === "suspended") { try { NORM.ctx.resume(); } catch (e) {} }
+  normApplyForTrack();
+});
+
+/* ===== 均衡器（5 段）+ 夜间模式 ===== */
+const EQ_KEY = "duet_eq_v1";
+const NIGHT_KEY = "duet_night_v1";
+const EQ_PRESETS = {
+  pop: [3, 1, -1, 2, 3],
+  rock: [4, 2, -2, 3, 4],
+  bass: [6, 3, 0, 1, 2],
+  vocal: [-2, 0, 4, 3, 1],
+};
+const EQ = { mode: "off", bands: [0, 0, 0, 0, 0] };
+try {
+  const v = JSON.parse(localStorage.getItem(EQ_KEY) || "0");
+  if (v && typeof v === "object") {
+    if (typeof v.mode === "string") EQ.mode = v.mode;
+    if (Array.isArray(v.bands) && v.bands.length === 5) {
+      EQ.bands = v.bands.map((x) => Math.max(-12, Math.min(12, Number(x) || 0)));
+    }
+  }
+} catch (e) {}
+try { APP.night = localStorage.getItem(NIGHT_KEY) === "1"; } catch (e) {}
+function eqSave() { try { localStorage.setItem(EQ_KEY, JSON.stringify(EQ)); } catch (e) {} }
+function eqPaint() {
+  const box = $("#eqPresets");
+  if (box) box.querySelectorAll("[data-eq]").forEach((b) => b.classList.toggle("on", b.getAttribute("data-eq") === EQ.mode));
+  for (let i = 0; i < 5; i++) {
+    const el = $("#eq" + i);
+    if (el && document.activeElement !== el) el.value = String(EQ.bands[i]);
+  }
+}
+function eqApply() {
+  if (!NORM.eq || !NORM.eq.length || !NORM.ctx) return;
+  const t = NORM.ctx.currentTime;
+  NORM.eq.forEach((n, i) => {
+    const v = EQ.mode === "off" ? 0 : (EQ.bands[i] || 0);
+    try { n.gain.setTargetAtTime(v, t, 0.06); } catch (e) { n.gain.value = v; }
+  });
+}
+function eqEnsure() {
+  if (!normBuild()) { toast("这台设备不支持均衡器", 3000); return false; }
+  try { if (NORM.ctx.state === "suspended") NORM.ctx.resume(); } catch (e) {}
+  return true;
+}
+function applyNight() {
+  if (NORM.comp) {
+    const c = NORM.comp;
+    c.threshold.value = APP.night ? -28 : -10;
+    c.knee.value = APP.night ? 6 : 10;
+    c.ratio.value = APP.night ? 12 : 6;
+    c.release.value = APP.night ? 0.38 : 0.22;
+  }
+  const sw = $("#nightOn");
+  if (sw) sw.checked = !!APP.night;
+}
+function setNight(on) {
+  APP.night = !!on;
+  try { localStorage.setItem(NIGHT_KEY, APP.night ? "1" : "0"); } catch (e) {}
+  if (!eqEnsure()) return;
+  applyNight();
+  toast(APP.night ? "夜间模式已开启" : "夜间模式已关闭", 1800);
+}
+function setEqMode(mode) {
+  if (!mode || mode === "off") {
+    EQ.mode = "off";
+    EQ.bands = [0, 0, 0, 0, 0];
+  } else if (EQ_PRESETS[mode]) {
+    EQ.mode = mode;
+    EQ.bands = EQ_PRESETS[mode].slice();
+  } else {
+    EQ.mode = "custom";
+  }
+  if (!eqEnsure()) return;
+  eqSave(); eqPaint(); eqApply();
+  toast(EQ.mode === "off" ? "均衡器已关闭" : "均衡器：" + (EQ.mode === "custom" ? "自定义" : {
+    pop: "流行", rock: "摇滚", bass: "低音增强", vocal: "人声",
+  }[EQ.mode]), 1600);
+}
+function setEqBand(i, v) {
+  EQ.bands[i] = Math.max(-12, Math.min(12, Number(v) || 0));
+  EQ.mode = EQ.bands.every((x) => !x) ? "off" : "custom";
+  if (!eqEnsure()) return;
+  eqSave(); eqPaint(); eqApply();
+}
+(function initEq() {
+  const box = $("#eqPresets");
+  if (box) box.querySelectorAll("[data-eq]").forEach((b) => { b.onclick = () => setEqMode(b.getAttribute("data-eq")); });
+  for (let i = 0; i < 5; i++) {
+    const el = $("#eq" + i);
+    if (el) el.oninput = () => setEqBand(i, el.value);
+  }
+  const sw = $("#nightOn");
+  if (sw) sw.onchange = () => setNight(sw.checked);
+  eqPaint();
+  applyNight();
+  /* 上次开着就等第一次出声再建音频图，避免启动阶段抢资源 */
+  if (EQ.mode !== "off" || APP.night) {
+    audio.addEventListener("playing", function firstBuild() {
+      audio.removeEventListener("playing", firstBuild);
+      if (eqEnsure()) { applyNight(); eqApply(); }
+    });
+  }
+})();
+
+/* ===== 无缝衔接：快结束时先淡出，下一首接上再淡入（单曲循环不淡出） ===== */
+let _fadeOutArmed = false;
+audio.addEventListener("timeupdate", () => {
+  const ms = Number(APP.fadeMs) || 0;
+  if (ms < 200 || audio.paused || APP.repeat === 2) return;
+  const d = audio.duration;
+  if (!d || !isFinite(d)) return;
+  const left = d - (audio.currentTime || 0);
+  if (left <= 0.02) return;
+  if (left * 1000 > ms + 260) { _fadeOutArmed = false; return; }
+  if (_fadeOutArmed) return;
+  const nx = typeof peekNext === "function" ? peekNext() : null;
+  if (!nx || nx.id === APP.curId) return;
+  _fadeOutArmed = true;
+  fadeTo(0, left * 1000);
+});
+audio.addEventListener("playing", () => { _fadeOutArmed = false; });
+audio.addEventListener("seeked", () => { _fadeOutArmed = false; });
+audio.addEventListener("emptied", () => { _fadeOutArmed = false; });
+
+/* ===== 悬浮迷你播放器 + 桌面歌词（应用内悬浮） ===== */
+const MINI_POS_KEY = "duet_mini_pos_v1";
+const FLRC_KEY = "duet_floatlrc_v1";
+const FLRC_POS_KEY = "duet_floatlrc_pos_v1";
+const FLRC = { on: false };
+try { FLRC.on = localStorage.getItem(FLRC_KEY) === "1"; } catch (e) {}
+
+function makeDraggable(el, key) {
+  if (!el) return;
+  try {
+    const p = JSON.parse(localStorage.getItem(key) || "0");
+    if (p && isFinite(p.l) && isFinite(p.t)) {
+      el.style.left = p.l + "px";
+      el.style.top = p.t + "px";
+      el.style.right = "auto";
+      el.style.bottom = "auto";
+      el.style.transform = "none";
+    }
+  } catch (e) {}
+  let dragging = false, sx = 0, sy = 0, bl = 0, bt = 0;
+  el.addEventListener("pointerdown", (e) => {
+    if (e.target.closest("button")) return;
+    dragging = true;
+    sx = e.clientX; sy = e.clientY;
+    const r = el.getBoundingClientRect();
+    bl = r.left; bt = r.top;
+    el.style.cursor = "grabbing";
+  });
+  el.addEventListener("pointermove", (e) => {
+    if (!dragging) return;
+    const l = Math.max(4, Math.min((window.innerWidth || 400) - el.offsetWidth - 4, bl + e.clientX - sx));
+    const t = Math.max(4, Math.min((window.innerHeight || 800) - el.offsetHeight - 4, bt + e.clientY - sy));
+    el.style.left = l + "px";
+    el.style.top = t + "px";
+    el.style.right = "auto";
+    el.style.bottom = "auto";
+    el.style.transform = "none";
+  });
+  const end = () => {
+    if (!dragging) return;
+    dragging = false;
+    el.style.cursor = "";
+    const r = el.getBoundingClientRect();
+    try { localStorage.setItem(key, JSON.stringify({ l: Math.round(r.left), t: Math.round(r.top) })); } catch (e) {}
+  };
+  el.addEventListener("pointerup", end);
+  el.addEventListener("pointercancel", end);
+}
+
+const MINI = { off: false };
+function renderMini() {
+  const el = $("#miniPly");
+  if (!el) return;
+  const t = APP.curId ? findTrack(APP.curId) : null;
+  const stageOpen = UI.stage && !UI.stage.classList.contains("hidden");
+  const _pp = document.getElementById("ptabPlay");
+  /* 只有「播放卡片真的在前面，而且停在前面的就是播放页签」时才让位；
+     否则回到首页时 ptabPlay 自身没 hidden，迷你条会被误判成多余而藏起来——
+     结果是首页能听见歌、却找不到任何播放控件。 */
+  const playerOn = !!(UI.cardPlayer && !UI.cardPlayer.classList.contains("hidden"));
+  const onPlayTab = playerOn && !!(_pp && !_pp.classList.contains("hidden"));
+  const sheetOpen = !!document.querySelector(".sheet.on");
+  if (MINI.off || !t || !audio.src || stageOpen || onPlayTab || sheetOpen) { el.classList.add("hidden"); return; }
+  el.classList.remove("hidden");
+  const nm = $("#miniName"), ar = $("#miniArtist"), img = $("#miniCover"), bp = $("#miniPlay");
+  if (nm) nm.textContent = biPretty(t.name) || "—";
+  if (ar) ar.textContent = t.artist || t.coverArtist || (APP.mode === "duet" ? "一起听" : "单机听歌");
+  if (img) {
+    if (t.coverUrl) { if (img.getAttribute("src") !== t.coverUrl) img.src = t.coverUrl; img.style.display = ""; }
+    else { img.removeAttribute("src"); img.style.display = "none"; }
+  }
+  if (bp) bp.textContent = audio.paused ? "▶" : "❚❚";
+}
+function floatLrcIndex(t) {
+  if (!Array.isArray(t.lrc) || !t.lrc.length) return -1;
+  const ct = (Number(audio.currentTime) || 0) + (Number(APP.lrcOff) || 0);
+  let idx = -1;
+  for (let i = 0; i < t.lrc.length; i++) {
+    if ((Number(t.lrc[i].t) || 0) <= ct) idx = i; else break;
+  }
+  return idx;
+}
+function floatLrcTick() {
+  if (!FLRC.on) return;
+  const el = $("#floatLrcText");
+  if (!el) return;
+  if (!APP.curId) { el.textContent = "还没有在放歌"; return; }
+  const t = findTrack(APP.curId);
+  if (!t) { el.textContent = "—"; return; }
+  let txt = biPretty(t.name) || "—";
+  const i = floatLrcIndex(t);
+  if (i >= 0 && t.lrc[i] && t.lrc[i].text) txt = t.lrc[i].text;
+  if (el.textContent !== txt) el.textContent = txt;
+}
+function floatLrcToggle(on) {
+  FLRC.on = on === undefined ? !FLRC.on : !!on;
+  try { localStorage.setItem(FLRC_KEY, FLRC.on ? "1" : "0"); } catch (e) {}
+  const el = $("#floatLrc");
+  if (el) el.classList.toggle("hidden", !FLRC.on);
+  if (FLRC.on) { floatLrcTick(); toast("悬浮歌词已开启：可拖动，点 ✕ 关闭", 2600); }
+  else toast("悬浮歌词已关闭", 1500);
+}
+(function initMiniFloat() {
+  const el = $("#miniPly");
+  makeDraggable(el, MINI_POS_KEY);
+  makeDraggable($("#floatLrc"), FLRC_POS_KEY);
+  if (el) {
+    el.addEventListener("click", (e) => {
+      if (e.target.closest("button")) return;
+      openStage();
+    });
+    const bp = $("#miniPlay"), bn = $("#miniNext"), bc = $("#miniClose");
+    if (bp) bp.onclick = (e) => { e.stopPropagation(); UI.btnPlay.click(); renderMini(); };
+    if (bn) bn.onclick = (e) => { e.stopPropagation(); stepTrack(1); };
+    if (bc) bc.onclick = (e) => { e.stopPropagation(); MINI.off = true; renderMini(); };
+  }
+  const fx = $("#floatLrcClose");
+  if (fx) fx.onclick = () => floatLrcToggle(false);
+  const sf = $("#stageFloatLrc");
+  if (sf) sf.onclick = () => floatLrcToggle();
+  if (FLRC.on) {
+    const fe = $("#floatLrc");
+    if (fe) fe.classList.remove("hidden");
+  }
+  audio.addEventListener("play", () => { MINI.off = false; });
+  setInterval(renderMini, 900);
+  setIntervalNative(floatLrcTick, 400);
+})();
+
+/* ===================== 桌面歌词（跨应用悬浮窗，v1.22.4） ===================== */
+const OVL = (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.OverlayLyric) || null;
+const OVL_KEY = "duet_ovl_lrc_v1";
+function ovlOn() { try { return localStorage.getItem(OVL_KEY) === "1"; } catch (e) { return false; } }
+let _ovlKey = "";
+function ovlLine() {
+  const t = findTrack(APP.curId);
+  if (!t) return { text: "♪ 一起听", tr: "", playing: false };
+  let txt = biPretty(t.name) || "♪ 一起听", tr = "";
+  const i = floatLrcIndex(t);
+  if (i >= 0 && t.lrc && t.lrc[i]) {
+    txt = t.lrc[i].text || txt;
+    tr = t.lrc[i].tr || "";
+  }
+  return { text: txt, tr: tr, playing: !audio.paused };
+}
+function ovlPush(force) {
+  if (!OVL || !ovlOn()) return;
+  const l = ovlLine();
+  const key = l.text + "|" + l.tr + "|" + (l.playing ? 1 : 0);
+  if (!force && key === _ovlKey) return;
+  _ovlKey = key;
+  try {
+    const r = OVL.update({ text: l.text, tr: l.tr, playing: l.playing });
+    if (r && r.catch) r.catch(() => {});
+  } catch (e) {}
+}
+async function ovlEnable(on) {
+  const sw = $("#ovlLrcOn");
+  if (!OVL) {
+    if (sw) sw.checked = false;
+    toast("桌面歌词只在安卓 App 里可用", 3200);
+    return;
+  }
+  if (!on) {
+    try { localStorage.setItem(OVL_KEY, "0"); } catch (e) {}
+    try { OVL.hide(); } catch (e) {}
+    _ovlKey = "";
+    return;
+  }
+  let granted = false;
+  try { const r = await OVL.hasPermission(); granted = !!(r && r.granted); } catch (e) {}
+  if (!granted) {
+    try { OVL.requestPermission(); } catch (e) {}
+    if (sw) sw.checked = false;
+    toast("先在系统设置里允许「显示在其他应用上层」，再回来打开", 5200);
+    return;
+  }
+  try { localStorage.setItem(OVL_KEY, "1"); } catch (e) {}
+  const l = ovlLine();
+  try {
+    const r = await OVL.show({ text: l.text, tr: l.tr, playing: l.playing });
+    if (r && r.granted === false) {
+      if (sw) sw.checked = false;
+      toast("还没有悬浮窗权限", 3500);
+    } else {
+      _ovlKey = l.text + "|" + l.tr + "|" + (l.playing ? 1 : 0);
+      toast("桌面歌词已开：可上下拖动，关掉开关就消失", 3800);
+    }
+  } catch (e) {}
+}
+(function initOvl() {
+  const sw = $("#ovlLrcOn");
+  if (sw) {
+    sw.checked = ovlOn() && !!OVL;
+    sw.onchange = () => ovlEnable(sw.checked);
+  }
+  if (OVL && ovlOn()) setTimeout(() => ovlEnable(true), 1500);
+  setIntervalNative(() => ovlPush(false), 700);
+})();
+
+
+/* ===== 权限中心 + 首次启动引导 ===== */
+const WELCOME_KEY = "duet_welcome_v1";
+function notifyState() {
+  try {
+    if (!("Notification" in window)) return "unsupported";
+    return Notification.permission;
+  } catch (e) { return "unsupported"; }
+}
+async function requestNotify() {
+  try {
+    if (!("Notification" in window)) { toast("这个系统不支持网页通知，锁屏控制仍可用", 3500); return false; }
+    const r = await Notification.requestPermission();
+    if (r === "granted") {
+      toast("通知已开启", 2000);
+      try { new Notification("一起听", { body: "通知已开启，锁屏也能控制播放" }); } catch (e) {}
+      return true;
+    }
+    toast(r === "denied" ? "通知被拒绝了，可以到系统设置里改" : "还没有选择", 3500);
+    return false;
+  } catch (e) {
+    toast("申请通知失败，可以到系统设置里手动开", 3500);
+    return false;
+  }
+}
+function permItems() {
+  const n = notifyState();
+  return [
+    {
+      name: "通知与锁屏控制",
+      desc: "锁屏和通知栏显示歌名、播放按钮。不给也能播，只是控制弱一点。",
+      state: n === "granted" ? "已允许" : (n === "denied" ? "已拒绝" : (n === "unsupported" ? "系统不支持" : "未设置")),
+      cls: n === "granted" ? "ok" : (n === "denied" ? "no" : ""),
+      btn: n === "granted" ? "测试" : "去开启",
+      act: requestNotify,
+    },
+    {
+      name: "音乐文件访问",
+      desc: "只在选歌 / 选文件夹时临时读取，不会扫描相册或整个存储。",
+      state: "按需授权",
+      cls: "ok",
+      btn: "去选歌",
+      act: () => { closeSheets(); setTimeout(() => { const b = $("#btnScan"); if (b) b.click(); }, 260); },
+    },
+    {
+      name: "后台运行 / 电池优化",
+      desc: "安卓把一起听设为「不限制电池」后，锁屏继续播、一起听更少掉线。需要到系统设置里改。",
+      state: "需手动设置",
+      cls: "",
+      btn: "查看路径",
+      act: () => hint("设置 → 应用 → 一起听 → 电池 → 选「不限制 / 允许后台活动」", 7000),
+    },
+    {
+      name: "悬浮窗（跨应用桌面歌词）",
+      desc: "把当前歌词盖在其他应用上。需要在系统里允许「显示在其他应用上层」。",
+      state: !OVL ? "当前环境不支持" : (ovlOn() ? "已开启" : "未开启"),
+      cls: !OVL ? "no" : (ovlOn() ? "ok" : ""),
+      btn: !OVL ? "" : (ovlOn() ? "关闭" : "去开启"),
+      act: !OVL ? null : () => { ovlEnable(!ovlOn()); },
+    },
+  ];
+}
+function renderPerm() {
+  const box = $("#permList");
+  if (!box) return;
+  const items = permItems();
+  box.innerHTML = items.map((p, i) =>
+    '<div class="permRow"><div class="permMain"><div class="permName">' + p.name + "</div>" +
+    '<div class="permDesc">' + p.desc + "</div></div>" +
+    '<span class="permState ' + p.cls + '">' + p.state + "</span>" +
+    (p.btn ? '<button class="topBtn" data-p="' + i + '" style="flex:none">' + p.btn + "</button>" : "") +
+    "</div>").join("");
+  box.querySelectorAll("[data-p]").forEach((b) => {
+    b.onclick = async () => {
+      const it = items[Number(b.getAttribute("data-p"))];
+      if (it && typeof it.act === "function") {
+        const r = it.act();
+        if (r && typeof r.then === "function") await r;
+      }
+      renderPerm();
+    };
+  });
+}
+const FR = {
+  i: 0,
+  steps: [
+    { t: "欢迎来到一起听", b: "一个人安静听，也可以拉上同桌一起听（一间房两个人）。歌单、收藏、聊天、统计全部只存在这台设备上，不会上传。" },
+    { t: "歌曲怎么来", b: "点「添加歌曲」选本机音乐，点「扫描文件」整文件夹导入。App 只记文件位置，不复制音频，不会偷偷占你空间。" },
+    { t: "要不要开通知", b: "开了之后锁屏和通知栏能直接切歌、暂停。不想开也可以，随时在设置 → 权限中心里改。", perm: true },
+  ],
+};
+function frShow() {
+  const el = $("#firstRun");
+  if (!el) return;
+  FR.i = 0;
+  frPaint();
+  el.classList.remove("hidden");
+}
+function frPaint() {
+  const s = FR.steps[FR.i] || FR.steps[0];
+  const st = $("#frStep"), ti = $("#frTitle"), bo = $("#frBody"), pm = $("#frPerm"), nx = $("#frNext");
+  if (st) st.textContent = (FR.i + 1) + " / " + FR.steps.length;
+  if (ti) ti.textContent = s.t;
+  if (bo) bo.textContent = s.b;
+  if (nx) nx.textContent = FR.i >= FR.steps.length - 1 ? "开始使用" : "下一步";
+  if (pm) {
+    if (s.perm) {
+      const n = notifyState();
+      pm.innerHTML = n === "granted"
+        ? '<span class="permState ok">通知已允许</span>'
+        : '<button class="btn primary" id="frNotify">开启通知</button><span class="permState">可以跳过</span>';
+      const b = $("#frNotify");
+      if (b) b.onclick = async () => { await requestNotify(); frPaint(); };
+    } else pm.innerHTML = "";
+  }
+}
+function frDone() {
+  const el = $("#firstRun");
+  if (el) el.classList.add("hidden");
+  try { localStorage.setItem(WELCOME_KEY, "1"); } catch (e) {}
+}
+(function initPerm() {
+  const close = $("#closePerm");
+  if (close) close.onclick = closeSheets;
+  const bp = $("#btnPerm");
+  if (bp) bp.onclick = () => { renderPerm(); openSheet("perm"); };
+  const br = $("#btnPermRefresh");
+  if (br) br.onclick = () => { renderPerm(); toast("已刷新", 1200); };
+  const bg = $("#btnPermGuide");
+  if (bg) bg.onclick = () => { closeSheets(); frShow(); };
+  const nx = $("#frNext"), sk = $("#frSkip");
+  if (nx) nx.onclick = () => {
+    if (FR.i >= FR.steps.length - 1) { frDone(); return; }
+    FR.i++;
+    frPaint();
+  };
+  if (sk) sk.onclick = frDone;
+  let seen = "1";
+  try { seen = localStorage.getItem(WELCOME_KEY) || ""; } catch (e) {}
+  if (!seen) setTimeout(frShow, 700);
+})();
+
+/* ===== 锁屏 / 通知栏按键补全 ===== */
+(function initMediaSession() {
+  if (!("mediaSession" in navigator)) return;
+  const ms = navigator.mediaSession;
+  const set = (a, f) => { try { ms.setActionHandler(a, f); } catch (e) {} };
+  set("play", () => { if (audio.paused) UI.btnPlay.click(); });
+  set("pause", () => { if (!audio.paused) UI.btnPlay.click(); });
+  set("previoustrack", () => stepTrack(-1));
+  set("nexttrack", () => stepTrack(1));
+  set("seekbackward", (d) => {
+    const step = (d && d.seekOffset) || 10;
+    try { audio.currentTime = Math.max(0, audio.currentTime - step); } catch (e) {}
+  });
+  set("seekforward", (d) => {
+    const step = (d && d.seekOffset) || 10;
+    try { audio.currentTime = Math.min(audio.duration || 0, audio.currentTime + step); } catch (e) {}
+  });
+  set("seekto", (d) => {
+    if (!d || !isFinite(d.seekTime)) return;
+    try { audio.currentTime = Math.max(0, Math.min(audio.duration || 0, d.seekTime)); } catch (e) {}
+  });
+  set("stop", () => { try { audio.pause(); } catch (e) {} });
+})();
+
+/* ===== 搜索历史 ===== */
+const SH_KEY = "duet_search_hist_v1";
+let SH = [];
+try { SH = JSON.parse(localStorage.getItem(SH_KEY) || "[]") || []; } catch (e) { SH = []; }
+if (!Array.isArray(SH)) SH = [];
+function shSave() { try { localStorage.setItem(SH_KEY, JSON.stringify(SH)); } catch (e) {} }
+function shAdd(q) {
+  q = String(q || "").trim();
+  if (!q || q.length > 24) return;
+  SH = [q].concat(SH.filter((x) => x !== q)).slice(0, 8);
+  shSave();
+  renderSh();
+}
+function renderSh() {
+  const box = $("#searchHistory");
+  if (!box) return;
+  const cur = UI.plSearch ? String(UI.plSearch.value || "").trim() : "";
+  if (cur || !SH.length) { box.classList.add("hidden"); return; }
+  box.classList.remove("hidden");
+  box.innerHTML = SH.map((x, i) => '<button class="chip" data-sh="' + i + '">' + esc(x) + "</button>").join("") +
+    '<button class="chip" data-shc="1" style="color:var(--err)">清空</button>';
+  box.querySelectorAll("[data-sh]").forEach((b) => {
+    b.onclick = () => {
+      const q = SH[Number(b.getAttribute("data-sh"))] || "";
+      if (UI.plSearch) { UI.plSearch.value = q; UI.plSearch.dispatchEvent(new Event("input")); }
+    };
+  });
+  const c = box.querySelector("[data-shc]");
+  if (c) c.onclick = () => { SH = []; shSave(); renderSh(); };
+}
+
+/* ===== 智能歌单 / 电台 ===== */
+function smartRules() {
+  const all = APP.lib.slice();
+  const played = (t) => isPlayed(t);
+  return [
+    {
+      name: "睡前 30 分钟",
+      desc: "短一点的歌 + 有歌词，适合躺着听",
+      pick: () => all.filter((t) => (Number(t.dur) || 0) <= 360 && ((t.lrc && t.lrc.length) || t.lrcText) && played(t)).slice(0, 10),
+    },
+    {
+      name: "通勤快听",
+      desc: "4 分钟以内的歌，一节课的时间刚好",
+      pick: () => all.filter((t) => (Number(t.dur) || 0) > 0 && (Number(t.dur) || 0) <= 240).slice(0, 12),
+    },
+    {
+      name: "收藏精选",
+      desc: "收藏里随机挑 20 首",
+      pick: () => all.filter((t) => t.fav).sort(() => Math.random() - 0.5).slice(0, 20),
+    },
+    {
+      name: "还没听过的",
+      desc: "曲库里一次都没播过的歌",
+      pick: () => all.filter((t) => !played(t)).slice(0, 15),
+    },
+  ];
+}
+function openSmart() {
+  const box = $("#sheetSmartBody");
+  if (!box) return;
+  const rules = smartRules();
+  box.innerHTML = rules.map((r, i) => {
+    const n = r.pick().length;
+    return '<div class="permRow"><div class="permMain"><div class="permName">' + r.name + "</div>" +
+      '<div class="permDesc">' + r.desc + " · 可加入 " + n + " 首</div></div>" +
+      '<button class="topBtn" data-sm="' + i + '" style="flex:none"' + (n ? "" : " disabled") + ">生成</button></div>";
+  }).join("");
+  box.querySelectorAll("[data-sm]").forEach((b) => {
+    b.onclick = () => {
+      const r = rules[Number(b.getAttribute("data-sm"))];
+      const list = r ? r.pick() : [];
+      if (!list.length) { toast("这个规则现在没有合适的歌"); return; }
+      const p = newPlaylist(r.name);
+      p.ids = list.map((t) => t.id);
+      p.intro = r.desc;
+      savePls();
+      closeSheets();
+      APP.plTab = "pl";
+      APP.plCur = p.id;
+      syncTabs();
+      renderPlaylist();
+      toast("已生成歌单「" + p.name + "」，共 " + list.length + " 首");
+    };
+  });
+  openSheet("smart");
+}
+function startRadio() {
+  let pool = APP.lib.filter((t) => t.fav);
+  if (pool.length < 5) pool = APP.lib.slice();
+  pool = pool.filter((t) => t.name);
+  if (!pool.length) { toast("曲库里还没有歌"); return; }
+  for (let i = pool.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const tmp = pool[i]; pool[i] = pool[j]; pool[j] = tmp;
+  }
+  const list = pool.slice(0, 50);
+  const p = newPlaylist("📻 电台");
+  p.ids = list.map((t) => t.id);
+  p.intro = "随机连播，本轮不重复";
+  savePls();
+  APP.plTab = "pl";
+  APP.plCur = p.id;
+  syncTabs();
+  renderPlaylist();
+  selectTrack(list[0].id, true);
+  toast("电台开始：随机 " + list.length + " 首，本轮不重复");
+}
+
+/* ===== 导入时读取内嵌信息（ID3v2 / FLAC） ===== */
+function ssize(u8, p) { return ((u8[p] & 0x7f) << 21) | ((u8[p + 1] & 0x7f) << 14) | ((u8[p + 2] & 0x7f) << 7) | (u8[p + 3] & 0x7f); }
+function decodeTagText(u8, enc) {
+  const dec = (name) => { try { return new TextDecoder(name).decode(u8).replace(/\u0000+$/g, "").trim(); } catch (e) { return ""; } };
+  if (enc === 1) {
+    if (u8[0] === 0xff && u8[1] === 0xfe) return dec("utf-16le");
+    if (u8[0] === 0xfe && u8[1] === 0xff) return dec("utf-16be");
+    return dec("utf-16le");
+  }
+  if (enc === 2) return dec("utf-16be");
+  if (enc === 3) return dec("utf-8");
+  return dec("gbk") || dec("latin1");
+}
+function parseId3(buf) {
+  if (buf.length < 20 || buf[0] !== 0x49 || buf[1] !== 0x44 || buf[2] !== 0x33) return null;
+  const major = buf[3];
+  const size = ssize(buf, 6);
+  const end = Math.min(buf.length, 10 + size);
+  let p = 10;
+  if (buf[5] & 0x40) { const ex = ssize(buf, p); p += ex; }
+  const out = {};
+  while (p + 10 <= end) {
+    const id = String.fromCharCode(buf[p], buf[p + 1], buf[p + 2], buf[p + 3]);
+    if (!/^[A-Z0-9]{4}$/.test(id)) break;
+    const fsz = major === 4 ? ssize(buf, p + 4) : (((buf[p + 4] << 24) | (buf[p + 5] << 16) | (buf[p + 6] << 8) | buf[p + 7]) >>> 0);
+    if (!fsz || p + 10 + fsz > buf.length) break;
+    const body = buf.subarray(p + 10, p + 10 + fsz);
+    if (id === "TIT2" || id === "TPE1" || id === "TALB") {
+      const key = id === "TIT2" ? "title" : (id === "TPE1" ? "artist" : "album");
+      out[key] = decodeTagText(body.subarray(1), body[0]);
+    } else if (id === "APIC" && !out.cover) {
+      let i = 1;
+      while (i < body.length && body[i] !== 0) i++;
+      const mime = decodeTagText(body.subarray(1, i), 3) || "image/jpeg";
+      i += 2;
+      while (i < body.length && body[i] !== 0) i++;
+      i++;
+      if (body.length - i > 200) out.cover = new Blob([body.subarray(i)], { type: mime.indexOf("/") > 0 ? mime : "image/jpeg" });
+    }
+    p += 10 + fsz;
+  }
+  return out;
+}
+function parseFlac(buf) {
+  if (buf.length < 8 || buf[0] !== 0x66 || buf[1] !== 0x4c || buf[2] !== 0x61 || buf[3] !== 0x43) return null;
+  let p = 4;
+  const out = {};
+  while (p + 4 <= buf.length) {
+    const h = buf[p];
+    const last = h & 0x80;
+    const type = h & 0x7f;
+    const len = (buf[p + 1] << 16) | (buf[p + 2] << 8) | buf[p + 3];
+    const body = buf.subarray(p + 4, Math.min(buf.length, p + 4 + len));
+    try {
+      const v = new DataView(body.buffer, body.byteOffset, body.byteLength);
+      if (type === 4) {
+        let q = 4;
+        const vl = v.getUint32(q, true); q += 4 + vl;
+        const cnt = v.getUint32(q, true); q += 4;
+        for (let i = 0; i < cnt && q + 4 <= body.length; i++) {
+          const l = v.getUint32(q, true); q += 4;
+          if (q + l > body.length) break;
+          const s = new TextDecoder("utf-8").decode(body.subarray(q, q + l)); q += l;
+          const eq = s.indexOf("=");
+          if (eq < 0) continue;
+          const k = s.slice(0, eq).toUpperCase();
+          const val = s.slice(eq + 1);
+          if (k === "TITLE") out.title = val;
+          else if (k === "ARTIST") out.artist = val;
+          else if (k === "ALBUM") out.album = val;
+        }
+      } else if (type === 6 && !out.cover) {
+        let q = 4;
+        const ml = v.getUint32(q, false); q += 4;
+        const mime = new TextDecoder("latin1").decode(body.subarray(q, q + ml)); q += ml;
+        const dl = v.getUint32(q, false); q += 4 + dl;
+        q += 16;
+        const plen = v.getUint32(q, false); q += 4;
+        if (plen > 200 && q + plen <= body.length) {
+          out.cover = new Blob([body.subarray(q, q + plen)], { type: mime || "image/jpeg" });
+        }
+      }
+    } catch (e) {}
+    if (last) break;
+    p += 4 + len;
+  }
+  return out;
+}
+async function readTrackTags(file) {
+  try {
+    if (!file || !file.size) return {};
+    const head = new Uint8Array(await file.slice(0, Math.min(file.size, 1536 * 1024)).arrayBuffer());
+    return parseId3(head) || parseFlac(head) || {};
+  } catch (e) { return {}; }
+}
+function blobToDataUrl(b) {
+  return new Promise((r) => {
+    try {
+      const fr = new FileReader();
+      fr.onload = () => r(String(fr.result || ""));
+      fr.onerror = () => r("");
+      fr.readAsDataURL(b);
+    } catch (e) { r(""); }
+  });
+}
+async function enrichTracks(files) {
+  let n = 0;
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i];
+    if (i >= 80) break;
+    const tags = await readTrackTags(f);
+    if (!tags || (!tags.title && !tags.artist && !tags.album && !tags.cover)) continue;
+    const t = APP.lib.find((x) => (x.name || "") === f.name && Math.abs((Number(x.size) || 0) - (Number(f.size) || 0)) < 2048);
+    if (!t) continue;
+    let hit = false;
+    if (tags.artist && !t.artist) { t.artist = tags.artist.slice(0, 40); hit = true; }
+    if (tags.album && !t.album) { t.album = tags.album.slice(0, 40); hit = true; }
+    if (tags.title && !t.tag && tags.title !== t.name.replace(/\.[a-z0-9]+$/i, "")) { t.tag = tags.title.slice(0, 40); hit = true; }
+    if (tags.cover && !t.coverUrl) {
+      const d = await blobToDataUrl(tags.cover);
+      if (d) { t.coverUrl = d; hit = true; }
+    }
+    if (hit) { n++; saveTrack(t); }
+  }
+  if (n) { renderPlaylist(); hint("已从文件里读出 " + n + " 首的歌手 / 专辑 / 封面", 4000); }
+  return n;
+}
+
+/* 启动时的增量检查：只补还缺信息的那几首，每次最多 40 首，不拖慢启动 */
+let _bootScanRan = false;
+async function bootScan() {
+  if (_bootScanRan) return;
+  _bootScanRan = true;
+  try {
+    const lack = APP.lib.filter((t) => t.blob && !t.missing && (!t.artist || !t.album));
+    let n = 0;
+    for (let i = 0; i < lack.length && i < 40; i++) {
+      const t = lack[i];
+      const tags = await readTrackTags(t.blob);
+      if (!tags) continue;
+      let hit = false;
+      if (tags.artist && !t.artist) { t.artist = tags.artist.slice(0, 40); hit = true; }
+      if (tags.album && !t.album) { t.album = tags.album.slice(0, 40); hit = true; }
+      if (tags.title && !t.tag) { t.tag = tags.title.slice(0, 40); hit = true; }
+      if (hit) { n++; saveTrack(t); }
+    }
+    let miss = 0;
+    APP.lib.forEach((t) => {
+      if (!t.blob && !t.ref && !t.missing) { t.missing = true; miss++; }
+    });
+    if (n) { renderPlaylist(); hint("启动检查：补全了 " + n + " 首的歌手 / 专辑信息", 3500); }
+    else if (miss) hint("启动检查：有 " + miss + " 首歌找不到文件，点「批量重绑」可以接回来", 4500);
+  } catch (e) {}
+}
+
+/* ===== 快捷入口绑定 ===== */
+(function initQuick() {
+  const sp = $("#btnSmartPl");
+  if (sp) sp.onclick = openSmart;
+  const rd = $("#btnRadio");
+  if (rd) rd.onclick = startRadio;
+  const rb = $("#btnRebindAll");
+  if (rb) {
+    rb.onclick = () => {
+      const miss = APP.lib.filter((t) => t.missing).length;
+      hint("选文件时会自动接回同名同大小的歌，现在有 " + miss + " 首需要重绑", 4500);
+      if (typeof FREF !== "undefined" && FREF && FREF.pickFolder) pickRefs();
+      else scanPicker.click();
+    };
+  }
+  const cs = $("#closeSmart");
+  if (cs) cs.onclick = closeSheets;
+  renderSh();
+})();
+
+/* ===== 定时开始播放（App 在运行时生效） ===== */
+const AUTO_KEY = "duet_autoplay_v1";
+let AUTO = { on: false, time: "07:00", last: "" };
+try { AUTO = Object.assign(AUTO, JSON.parse(localStorage.getItem(AUTO_KEY) || "{}") || {}); } catch (e) {}
+function autoSave() { try { localStorage.setItem(AUTO_KEY, JSON.stringify(AUTO)); } catch (e) {} }
+function paintAuto() {
+  const on = $("#autoPlayOn"), tm = $("#autoPlayTime");
+  if (on) on.checked = !!AUTO.on;
+  if (tm) tm.value = AUTO.time || "07:00";
+}
+function autoTick() {
+  if (!AUTO.on) return;
+  const now = new Date();
+  const hh = String(now.getHours()).padStart(2, "0"), mm = String(now.getMinutes()).padStart(2, "0");
+  const day = now.getFullYear() + "-" + String(now.getMonth() + 1).padStart(2, "0") + "-" + String(now.getDate()).padStart(2, "0");
+  if (hh + ":" + mm !== AUTO.time || AUTO.last === day) return;
+  if (!audio.paused) return;
+  const favs = APP.lib.filter((t) => t.fav);
+  const list = favs.length ? favs : APP.lib;
+  if (!list.length) return;
+  AUTO.last = day;
+  autoSave();
+  APP.plTab = "fav";
+  syncTabs();
+  renderPlaylist();
+  selectTrack(list[0].id, true);
+  toast("定时播放：开始播" + (favs.length ? "收藏" : "全部音乐"), 3500);
+}
+(function initAuto() {
+  paintAuto();
+  const on = $("#autoPlayOn"), tm = $("#autoPlayTime");
+  if (on) on.onchange = () => { AUTO.on = on.checked; autoSave(); toast(AUTO.on ? "定时开始已开启" : "定时开始已关闭", 1800); };
+  if (tm) tm.onchange = () => { AUTO.time = tm.value || "07:00"; autoSave(); toast("定时开始：" + AUTO.time, 1800); };
+  setInterval(autoTick, 20000);
+})();
+if (UI.chatQuick) {
+  UI.chatQuick.querySelectorAll(".chip").forEach((c) => {
+    if (c.id === "chatImgBtn") return;   // 发图片单独绑定
+    c.onclick = () => {
+      if (c.dataset.f) { sendFloatEmoji(c.dataset.f); return; }
+      UI.chatInput.value = c.dataset.t || "";
+      sendChat();
+    };
+  });
+}
+/* v1.12.0：发图片 / 提醒开关 / 长按撤回 */
+(function bindChatV12() {
+  const imgBtn = $("#chatImgBtn");
+  const imgInput = $("#chatImg");
+  if (imgBtn && imgInput) {
+    imgBtn.onclick = () => { imgInput.value = ""; imgInput.click(); };
+    imgInput.onchange = () => {
+      const f = imgInput.files && imgInput.files[0];
+      imgInput.value = "";
+      if (f) sendChatImage(f);
+    };
+  }
+  const vib = $("#chatVibBtn");
+  const snd = $("#chatSndBtn");
+  chatApplyNotifyUI();
+  if (vib) vib.onclick = () => {
+    APP.notify.vib = !APP.notify.vib;
+    chatNotifySave();
+    chatApplyNotifyUI();
+    toast(APP.notify.vib ? "新消息震动已开" : "新消息震动已关", 1600);
+  };
+  if (snd) snd.onclick = () => {
+    APP.notify.snd = !APP.notify.snd;
+    chatNotifySave();
+    chatApplyNotifyUI();
+    if (APP.notify.snd) chatBeep();
+    toast(APP.notify.snd ? "新消息提示音已开" : "新消息提示音已关", 1600);
+  };
+  if (UI.chatList) {
+    let holdTimer = null;
+    let holdEl = null;
+    let moved = false;
+    /* 点空白 / 滚动聊天列表时收起「撤回」按钮；长按后的那一下 click 不算 */
+    document.addEventListener("click", (e) => {
+      if (!_recallPop) return;
+      if (_recallPop.contains(e.target)) return;
+      if (Date.now() - (APP._recallHold || 0) < 600) return;
+      hideRecallPop();
+    });
+    UI.chatList.addEventListener("scroll", hideRecallPop);
+    const startHold = (ev) => {
+      const el = ev.target.closest(".chatMsg.me");
+      if (!el) return;
+      const rec = chatById(el.getAttribute("data-id"));
+      if (!rec || rec.del) return;
+      if (Date.now() - rec.ts > CHAT_RECALL_MS) return;
+      holdEl = el;
+      moved = false;
+      clearTimeout(holdTimer);
+      holdTimer = setTimeout(() => { holdTimer = null; if (!moved && holdEl) showRecallPop(holdEl); }, 550);
+    };
+    const cancelHold = () => { if (holdTimer) { clearTimeout(holdTimer); holdTimer = null; } };
+    UI.chatList.addEventListener("touchstart", (e) => {
+      if (e.touches && e.touches.length === 1) startHold(e);
+    }, { passive: true });
+    UI.chatList.addEventListener("touchmove", () => { moved = true; cancelHold(); }, { passive: true });
+    UI.chatList.addEventListener("touchend", cancelHold);
+    UI.chatList.addEventListener("mousedown", startHold);
+    UI.chatList.addEventListener("mousemove", () => { moved = true; cancelHold(); });
+    UI.chatList.addEventListener("mouseup", cancelHold);
+    UI.chatList.addEventListener("mouseleave", cancelHold);
+    UI.chatList.addEventListener("contextmenu", (e) => {
+      const el = e.target.closest(".chatMsg.me");
+      if (!el) return;
+      const rec = chatById(el.getAttribute("data-id"));
+      if (rec && !rec.del && Date.now() - rec.ts <= CHAT_RECALL_MS) {
+        e.preventDefault();
+        showRecallPop(el);
+      }
+    });
+  }
+})();
+/* 表情面板：默认点一下追加到输入框；打开「飘屏」后点一下直接飘给房间里所有人 */
+(function bindChatExtras() {
+  const EMOJI = ["😀", "😄", "😁", "😆", "🥰", "😍", "😘", "😂", "🤣", "😅", "😭", "😢",
+    "😡", "🤔", "😴", "🥳", "👍", "👌", "✌️", "🙏", "💪", "🎵", "🎶", "❤️", "💔", "🌙",
+    "☀️", "🔥", "✨", "🍻"];
+  const panel = $("#emojiPanel");
+  const btn = $("#chatEmojiBtn");
+  if (panel) {
+    panel.innerHTML = '<button type="button" class="emojiMode" data-mode="1">🎈 点表情飘屏：关</button>' +
+      EMOJI.map((e) => '<button type="button" data-e="' + e + '">' + e + "</button>").join("");
+    panel.onclick = (ev) => {
+      const mo = ev.target.closest("[data-mode]");
+      if (mo) {
+        APP.emojiFly = !APP.emojiFly;
+        mo.classList.toggle("on", !!APP.emojiFly);
+        mo.textContent = "🎈 点表情飘屏：" + (APP.emojiFly ? "开" : "关");
+        toast(APP.emojiFly ? "飘屏已开：点表情直接飘给房间里所有人" : "飘屏已关：点表情插入输入框");
+        return;
+      }
+      const b = ev.target.closest("[data-e]");
+      if (!b) return;
+      const e = b.getAttribute("data-e");
+      if (APP.emojiFly) { sendFloatEmoji(e); return; }
+      UI.chatInput.value = (UI.chatInput.value || "") + e;
+      try { UI.chatInput.focus(); } catch (err) {}
+    };
+  }
+  if (btn && panel) btn.onclick = () => panel.classList.toggle("hidden");
+  const bar = $("#chatReplyBar");
+  if (bar) $("#chatReplyCancel").onclick = () => clearChatReply();
+  if (UI.chatList) {
+    UI.chatList.addEventListener("click", (e) => {
+      /* 刚长按弹过撤回按钮，别顺手触发引用回复 */
+      if (Date.now() - (APP._recallHold || 0) < 500) return;
+      const el = e.target.closest(".chatMsg");
+      if (!el || el.classList.contains("chatTomb")) return;
+      setChatReply({ name: el.getAttribute("data-nm") || "", text: el.getAttribute("data-tx") || "" });
+    });
+  }
+})();
+
+/* 移动网络检测（浏览器只在部分安卓上给 type，拿不到就当作没限制） */
+function onCellular() {
+  try {
+    const c = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    const t = c && String(c.type || "");
+    return !!(t && t !== "wifi" && t !== "ethernet" && t !== "none" && t !== "unknown");
+  } catch (e) { return false; }
+}
+function wifiBlocked() { return !!(SND.wifiOnly && onCellular()); }
+function wifiSkipHint(text) {
+  const now = Date.now();
+  if (now - (APP.wifiHintTs || 0) < 15000) return;
+  APP.wifiHintTs = now;
+  hint(text, 4000);
+}
+/* 网络类型变化：从流量切回 Wi-Fi 时，自动补传/继续排队 */
+(function watchNetChange() {
+  try {
+    const c = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    if (!c || !c.addEventListener) return;
+    c.addEventListener("change", () => {
+      if (wifiBlocked()) return;
+      try { ensureBuffer(); } catch (e) {}
+      try { pumpSendQueue(); } catch (e) {}
+    });
+  } catch (e) {}
+})();
+function afRequest() {
+  if (!AF || !SND.on) return;
+  try { const r = AF.request(); if (r && r.catch) r.catch(() => {}); } catch (e) {}
+}
+function afRelease() {
+  if (!AF) return;
+  try { const r = AF.release(); if (r && r.catch) r.catch(() => {}); } catch (e) {}
+}
+function focusUnduck() {
+  if (APP.duck) { APP.duck = false; applyVol(); }
+}
+/* 被系统夺走焦点：allowResume 决定焦点还回来时要不要自己续播 */
+function focusPause(allowResume, isCall) {
+  APP.focusWasPlaying = !audio.paused || !!APP.wantPlaying;
+  APP.focusResume = !!allowResume;
+  if (!APP.focusWasPlaying) return;
+  APP.wantPlaying = false;
+  try { audio.pause(); } catch (e) {}
+  hint(isCall ? "来电了，已暂停；挂掉后自动接着播" : "别的应用占了声音，已暂停", 4000);
+  /* 暂停要同步给对方，否则对方一直在唱，看着像设置没生效 */
+  setTimeout(onLocalAction, 60);
+}
+function focusResumeBack() {
+  if (!APP.focusWasPlaying) return;
+  APP.focusWasPlaying = false;
+  if (APP.focusResume) {
+    APP.wantPlaying = true;
+    playSafe();
+    hint("声音回来了，继续播放", 3000);
+    /* 续播同样要广播，双方才能对齐 */
+    setTimeout(onLocalAction, 80);
+  }
+}
+function onAudioFocus(a) {
+  if (!SND.on) return;
+  const f = Number(a && a.focus);
+  const isCall = !!(a && a.call);
+  const pol = isCall ? SND.call : SND.notice;
+  if (f === 1) { focusUnduck(); focusResumeBack(); return; }          // 焦点回来了
+  if (f === -3) {                                                     // 短时、可压低
+    if (pol === "ignore") return;
+    if (!isCall && pol === "duck") { APP.duck = true; applyVol(); return; }
+    focusPause(pol === "resume" || pol === "pause", isCall);
+    return;
+  }
+  if (f === -2 || f === -1) {                                         // 彻底/临时被夺走
+    if (pol === "ignore") return;
+    if (pol === "duck") { APP.duck = true; applyVol(); return; }
+    focusPause(pol === "resume" || pol === "pause", isCall);
+  }
+}
+function renderSound() {
+  if (!UI.sheetSound) return;
+  const mark = (box, v) => {
+    if (!box) return;
+    box.querySelectorAll(".chip").forEach((c) => c.classList.toggle("on", c.dataset.v === v));
+    box.style.opacity = SND.on ? 1 : 0.4;
+    box.style.pointerEvents = SND.on ? "auto" : "none";
+  };
+  if (UI.sndOn) UI.sndOn.checked = !!SND.on;
+  if (UI.sndWifiOnly) UI.sndWifiOnly.checked = !!SND.wifiOnly;
+  mark(UI.sndCall, SND.call);
+  mark(UI.sndNotice, SND.notice);
+  renderStore();
+}
+
+/* 「手机存储」只在安卓 App 里出现：显示 App 还压着多少音频副本 */
+function renderDupInfo() {
+  const el = $("#dupDesc");
+  if (!el) return;
+  const n = dupGroups().dup.length;
+  el.textContent = n ? "有 " + n + " 首重复（同名同大小），可合并成一条" : "没有重复歌曲";
+}
+function renderStore() {
+  renderDupInfo();
+  refreshFillInfo();
+  storageOverview();
+  const recvBox = $("#recvBox");
+  const r = recvInfo();
+  if (recvBox) {
+    recvBox.classList.toggle("hidden", !r.n);
+    const rd = $("#recvDesc");
+    if (rd) rd.textContent = r.n ? "有 " + r.n + " 首（约 " + fmtSize(r.bytes) + "），可清理" : "—";
+  }
+  const box = $("#storeBox");
+  if (!box || !FREF) return;
+  box.classList.remove("hidden");
+  const c = copiesInfo();
+  const d = $("#storeDesc");
+  if (d) {
+    d.textContent = c.n
+      ? "还存着 " + c.n + " 首（约 " + fmtSize(c.bytes) + "），点「释放」腾空间"
+      : "没有副本：歌曲只在手机原处占一份";
+  }
+  const b = $("#btnFree");
+  if (b) b.style.display = c.n ? "" : "none";
+  const refs = refTracks();
+  const miss = refs.filter((t) => t.missing).length;
+  const cd = $("#checkDesc");
+  if (cd) cd.textContent = refs.length
+    ? "共 " + refs.length + " 首引用" + (miss ? "，" + miss + " 首失效，重新选文件可接回" : "，都能正常读取")
+    : "没有引用模式的歌";
+  const cb = $("#btnCheck");
+  if (cb) cb.style.display = refs.length ? "" : "none";
+  coversInfo().then((ci) => {
+    const cd2 = $("#coverDesc");
+    if (cd2) cd2.textContent = ci.n ? "缓存了 " + ci.n + " 张（约 " + fmtSize(ci.bytes) + "）" : "没有封面缓存";
+    const ccb = $("#btnCleanCovers");
+    if (ccb) ccb.style.display = ci.n ? "" : "none";
+  });
+}
+
+/* v1.14.0 存储用量总览：localStorage / IndexedDB / 副本 / 封面 / 接收缓存 */
+function storageOverview() {
+  let lsBytes = 0, lsKeys = 0;
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i) || "";
+      const v = localStorage.getItem(k) || "";
+      lsBytes += (k.length + v.length) * 2;
+      lsKeys++;
+    }
+  } catch (e) {}
+  const lsEl = $("#stoLS");
+  if (lsEl) lsEl.textContent = lsKeys ? fmtSize(lsBytes) + " · " + lsKeys + " 项" : "没有数据";
+
+  const c = copiesInfo();
+  const r = recvInfo();
+  const localSum = c.bytes + r.bytes;
+  const aEl = $("#stoAudio"), rEl = $("#stoRecv"), idbEl = $("#stoIDB");
+  if (aEl) aEl.textContent = c.n ? fmtSize(c.bytes) + " · " + c.n + " 首" : "无";
+  if (rEl) rEl.textContent = r.n ? fmtSize(r.bytes) + " · " + r.n + " 首" : "无";
+
+  coversInfo().then((ci) => {
+    const cEl = $("#stoCover");
+    if (cEl) cEl.textContent = ci.n ? fmtSize(ci.bytes) + " · " + ci.n + " 张" : "无";
+    const sum = localSum + ci.bytes;
+    const paint = (usage, quota) => {
+      if (idbEl) idbEl.textContent = fmtSize(usage) + (quota ? " / " + fmtSize(quota) : "");
+      const bar = $("#stoBar");
+      if (bar) bar.style.width = quota > 0 ? Math.min(100, Math.max(1, (usage / quota) * 100)).toFixed(1) + "%" : "0%";
+      const hintEl = $("#stoHint");
+      if (hintEl) hintEl.textContent = quota
+        ? "浏览器给这个应用的空间约 " + fmtSize(quota) + "，当前用掉 " + ((usage / quota) * 100).toFixed(1) + "%。"
+        : "当前已用约 " + fmtSize(usage) + "。";
+    };
+    if (navigator.storage && navigator.storage.estimate) {
+      navigator.storage.estimate().then((est) => {
+        paint(Number(est && est.usage) || sum, Number(est && est.quota) || 0);
+      }).catch(() => paint(sum, 0));
+    } else {
+      paint(sum, 0);
+    }
+  });
+}
+
+async function cleanAllCache() {
+  const ci = await coversInfo();
+  const r = recvInfo();
+  if (!ci.n && !r.n) { hint("没有可清理的缓存", 3000); return; }
+  if (!confirm("清理封面缓存" + (ci.n ? "（" + ci.n + " 张）" : "") +
+    (r.n ? "和接收缓存（" + r.n + " 首）" : "") + "？不会删除你的歌曲文件。")) return;
+  await cleanCovers();
+  const n = r.n ? await cleanRecvNow() : 0;
+  renderStore();
+  hint("已清理封面" + (ci.n ? " " + ci.n + " 张" : "") + (n ? "、接收缓存 " + n + " 首" : ""), 4000);
+}
+if ($("#btnCleanAll")) $("#btnCleanAll").onclick = cleanAllCache;
+
+/* ===================== v1.17.0 数据备份 / 恢复 / 清空 ===================== */
+const BK_PREFIX = "duet_";
+function backupCollect() {
+  const data = Object.create(null);
+  let bytes = 0;
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i) || "";
+      if (k.indexOf(BK_PREFIX) !== 0) continue;
+      const v = localStorage.getItem(k) || "";
+      data[k] = v;
+      bytes += (k.length + v.length) * 2;
+    }
+  } catch (e) {}
+  return { data: data, bytes: bytes, n: Object.keys(data).length };
+}
+function exportBackup() {
+  const c = backupCollect();
+  if (!c.n) { toast("还没有可以备份的数据"); return; }
+  const payload = {
+    app: "duet-listen", type: "backup", schema: 1, version: 1,
+    appVer: APP_VER, time: Date.now(), data: c.data,
+  };
+  const text = JSON.stringify(payload);
+  let bytes = text.length * 2;
+  try { bytes = new Blob([text]).size; } catch (e) {}
+  const mb = bytes / 1048576;
+  if (mb > 4 && !confirm("备份约 " + mb.toFixed(1) + " MB，主要是聊天图片。\n恢复时会慢一些，建议先清理聊天图片。仍然继续？")) return;
+  if (saveTextFile("一起听-备份-" + plsStamp() + ".json", text)) {
+    toast("已备份 " + c.n + " 项（约 " + fmtSize(c.bytes) + "）");
+  }
+}
+const bkRestorePicker = document.createElement("input");
+bkRestorePicker.type = "file";
+bkRestorePicker.accept = ".json,application/json";
+bkRestorePicker.style.display = "none";
+document.body.appendChild(bkRestorePicker);
+function restoreBackupAsk() {
+  bkRestorePicker.value = "";
+  bkRestorePicker.click();
+}
+bkRestorePicker.onchange = async () => {
+  const f = bkRestorePicker.files && bkRestorePicker.files[0];
+  if (!f) return;
+  try {
+    const obj = JSON.parse(await readFileText(f));
+    if (!obj || obj.type !== "backup" || !obj.data || typeof obj.data !== "object") throw new Error("bad");
+    const keys = Object.keys(obj.data).filter((k) => k.indexOf(BK_PREFIX) === 0 && typeof obj.data[k] === "string");
+    if (!keys.length) throw new Error("empty");
+    if (!confirm("恢复备份会覆盖当前的设置、歌单和聊天记录（共 " + keys.length + " 项），继续？")) return;
+    let ok = 0;
+    keys.forEach((k) => {
+      try { localStorage.setItem(k, obj.data[k]); ok++; } catch (e) {}
+    });
+    toast("已恢复 " + ok + " 项，正在重新加载…", 2500);
+    setTimeout(() => { try { location.reload(); } catch (e) {} }, 800);
+  } catch (e) {
+    toast("恢复失败：文件不是一起听导出的备份", 3500);
+  }
+};
+function wipeAllData() {
+  if (!confirm("清空全部数据？\n曲库、歌单、聊天、设置、封面和接收缓存都会被删除，回到刚安装的状态。\n手机里原来的音乐文件不会被删。")) return;
+  if (!confirm("再确认一次：清空后无法恢复，建议先「备份到文件」。")) return;
+  try { audio.pause(); } catch (e) {}
+  try {
+    const ks = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i) || "";
+      if (k.indexOf(BK_PREFIX) === 0) ks.push(k);
+    }
+    ks.forEach((k) => { try { localStorage.removeItem(k); } catch (e) {} });
+  } catch (e) {}
+  hint("正在清空数据…", 4000);
+  let done = false;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    try { location.reload(); } catch (e) {}
+  };
+  try {
+    if (_dbP) _dbP.then((db) => { try { db.close(); } catch (e) {} }).catch(() => {});
+    const rq = indexedDB.deleteDatabase("duetlisten");
+    rq.onsuccess = finish;
+    rq.onerror = finish;
+    rq.onblocked = () => setTimeout(finish, 300);
+    setTimeout(finish, 1500);
+  } catch (e) { finish(); }
+}
+if ($("#btnBackup")) $("#btnBackup").onclick = exportBackup;
+if ($("#btnRestore")) $("#btnRestore").onclick = restoreBackupAsk;
+if ($("#btnWipe")) $("#btnWipe").onclick = wipeAllData;
+
+if ($("#btnFree")) $("#btnFree").onclick = () => { freeLocalCopies().then(renderStore); };
+if ($("#btnCleanCovers")) $("#btnCleanCovers").onclick = () => {
+  cleanCovers().then(() => { toast("封面缓存已清理，下次打开会重新获取", 1800); renderStore(); });
+};
+if ($("#btnCheck")) $("#btnCheck").onclick = checkRefs;
+if ($("#btnCleanRecv")) $("#btnCleanRecv").onclick = cleanRecvCache;
+if (UI.btnResume) UI.btnResume.onclick = () => { resumeLast(); };
+/* ===== 歌曲信息（长按歌单行 / 右键） ===== */
+function trackBlobSize(t) {
+  if (!t) return 0;
+  if (t.blob && t.blob.size) return t.blob.size;
+  if (t.file && t.file.size) return t.file.size;
+  return 0;
+}
+function openTrackInfo(id) {
+  const t = findTrack(id) || findInQueue(id) || APP.lib.find((x) => x.id === id);
+  if (!t || !UI.infoBody) return;
+  const kind = t.blob ? (t.blob.type || "本地副本") : t.file ? "引用原文件" : t.peerId ? "对方传入" : "未知";
+  const size = trackBlobSize(t);
+  const rows = [
+    ["歌名", t.name || "—"],
+    ["歌手", t.artist || "—"],
+    ["专辑", t.album || "—"],
+    ["封面信息", t.coverArtist || "—"],
+    ["时长", fmtTime(Number(t.dur) || 0)],
+    ["文件大小", size ? fmtSize(size) : "—"],
+    ["来源", kind],
+    ["归属", t.peerId ? "对方" : "本机"],
+    ["歌词", Array.isArray(t.lrc) && t.lrc.length ? t.lrc.length + " 行" : "没有"],
+    ["收藏", t.fav ? "是" : "否"],
+    ["标签", t.tag || "—"],
+    ["备注", t.note || "—"],
+    ["最近听过", APP.played[trackKey(t)] ? new Date(APP.played[trackKey(t)]).toLocaleString() : "还没听过"],
+    ["本机状态", t.missing || !(t.url || t.ref || t.blob) ? "需要重新选文件或等对方传" : "可播放"],
+  ];
+  APP.infoId = t.id;
+  UI.infoBody.innerHTML =
+    '<div class="infoHead"><div class="infoCover">' + (t.coverArt ? '<img src="' + t.coverArt + '" alt="">' : "♪") + "</div>" +
+    '<div style="min-width:0"><div class="songName">' + esc(t.name || "—") + "</div>" +
+    '<div class="songArtist">' + esc(t.artist || t.coverArtist || "") + "</div></div></div>" +
+    '<div class="infoRows">' + rows.map((r) =>
+      '<div class="infoRow"><span>' + r[0] + "</span><b>" + esc(String(r[1])) + "</b></div>").join("") + "</div>" +
+    '<div class="infoActs">' +
+      '<button class="topBtn" data-iact="played">' + (isPlayed(t) ? "标成未听" : "标成已听") + "</button>" +
+      '<button class="topBtn" data-iact="meta">✎ 歌手 / 专辑</button>' +
+      '<button class="topBtn" data-iact="tag">🏷 标签</button>' +
+      '<button class="topBtn" data-iact="note">🗒 备注</button>' +
+    "</div>";
+  openSheet("info");
+}
+if (UI.infoBody) UI.infoBody.addEventListener("click", (e) => {
+  const b = e.target.closest("[data-iact]");
+  if (!b || !APP.infoId) return;
+  const act = b.getAttribute("data-iact");
+  if (act === "played") togglePlayed(APP.infoId);
+  else if (act === "meta") editTrackInfo(APP.infoId);
+  else if (act === "tag") editTrackTag(APP.infoId);
+  else if (act === "note") editTrackNote(APP.infoId);
+  openTrackInfo(APP.infoId);
+});
+if (UI.playlist) {
+  let lpTimer = null;
+  const cancelLp = () => { if (lpTimer) { clearTimeout(lpTimer); lpTimer = null; } };
+  UI.playlist.addEventListener("touchstart", (e) => {
+    if (selOn() || APP.reorder) return;
+    const row = e.target.closest(".plItem");
+    if (!row) return;
+    const id = row.getAttribute("data-id");
+    lpTimer = setTimeout(() => {
+      lpTimer = null;
+      APP._lpFired = true;
+      openTrackInfo(id);
+    }, 520);
+  }, { passive: true });
+  UI.playlist.addEventListener("touchmove", cancelLp, { passive: true });
+  UI.playlist.addEventListener("touchend", cancelLp);
+  UI.playlist.addEventListener("touchcancel", cancelLp);
+  UI.playlist.addEventListener("contextmenu", (e) => {
+    const row = e.target.closest(".plItem");
+    if (!row) return;
+    e.preventDefault();
+    openTrackInfo(row.getAttribute("data-id"));
+  });
+}
+if ($("#closeInfo")) $("#closeInfo").onclick = closeSheets;
+/* ===== 一键对齐对方进度 ===== */
+function alignToPeer() {
+  const b = APP.remoteBase;
+  if (!b || !b.playing) { toast("现在没有对方的播放进度可对齐", 2000); return; }
+  if (!audio.src || !isFinite(audio.duration) || audio.duration <= 0) { toast("还没有在播放的歌", 2000); return; }
+  const target = b.pos + (Date.now() - b.ts) / 1000 * effectiveSpeed();
+  APP.localIntentTs = Date.now();
+  audio.currentTime = Math.max(0, Math.min(audio.duration, target));
+  if (audio.paused) audio.play().catch(() => {});
+  UI.lagVal.textContent = "0ms";
+  toast("已对齐到对方的位置", 1600);
+}
+if (UI.btnAlignLag) UI.btnAlignLag.onclick = alignToPeer;
+if (UI.btnPeerSync) UI.btnPeerSync.onclick = alignToPeer;
+/* ===== v1.13.0 外观自定义（字号 / 强调色 / 密度 / 触感 / 快捷入口 / 定时主题 / 封面） ===== */
+const LOOK_KEY = "duet_ui_v1";
+const LOOK_DEFAULT = {
+  font: "m", accent: "default", accentCustom: "#5b8cff", density: "std",
+  haptic: { on: true, longPress: true, switchSong: true, action: true },
+  quick: ["add"],
+  autoTheme: { on: false, from: "19:00", to: "07:00" },
+  cover: "round",
+};
+const LOOK = (function () {
+  const d = JSON.parse(JSON.stringify(LOOK_DEFAULT));
+  let o = {};
+  try { o = JSON.parse(localStorage.getItem(LOOK_KEY) || "{}") || {}; } catch (e) {}
+  Object.keys(d).forEach((k) => {
+    if (o[k] === undefined || o[k] === null) return;
+    if (k === "haptic" || k === "autoTheme") {
+      if (typeof o[k] === "object") Object.keys(d[k]).forEach((kk) => {
+        if (o[k][kk] !== undefined && o[k][kk] !== null) d[k][kk] = o[k][kk];
+      });
+    } else if (k === "quick") {
+      if (Array.isArray(o[k])) d.quick = o[k].slice();
+    } else d[k] = o[k];
+  });
+  return d;
+})();
+const ACCENTS = {
+  blue: { c: "#5b8cff", c2: "#8a6bff" },
+  purple: { c: "#a06bff", c2: "#c86bff" },
+  pink: { c: "#ff6b9d", c2: "#ff8a6b" },
+  green: { c: "#2fbf71", c2: "#5b8cff" },
+  orange: { c: "#ff9a3c", c2: "#ff6b6b" },
+};
+const QUICK_DEFS = {
+  add: { label: "＋ 添加", run() { const b = $("#btnAddSongsMain"); if (b) b.click(); } },
+  lrc: { label: "加歌词", run() { const b = $("#btnLrc"); if (b) b.click(); } },
+  find: { label: "找歌词", run() { const b = $("#btnLrcAuto"); if (b) b.click(); } },
+  fill: { label: "整单补全", run() { const b = $("#btnFillAll2"); if (b) b.click(); } },
+  list: { label: "☰ 歌单", run() { const b = $("#btnOpenList"); if (b) b.click(); } },
+  chat: { label: "消息", run() { const b = $("#btnOpenChat"); if (b) b.click(); } },
+  card: { label: "分享卡片", run() { openShareCard(); } },
+};
+function hexRgb(h) {
+  const s = String(h || "").replace("#", "");
+  const v = s.length === 3 ? s.split("").map((x) => x + x).join("") : s;
+  const n = parseInt(v, 16) || 0;
+  return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
+}
+function lightenHex(hex, amt) {
+  const c = hexRgb(hex);
+  const f = (x) => Math.round(x + (255 - x) * amt);
+  return "#" + [f(c.r), f(c.g), f(c.b)].map((x) => x.toString(16).padStart(2, "0")).join("");
+}
+function lookAccent() {
+  if (LOOK.accent === "custom") {
+    const c = LOOK.accentCustom || "#5b8cff";
+    const rgb = hexRgb(c);
+    return { c, c2: lightenHex(c, .25), rgb: rgb.r + "," + rgb.g + "," + rgb.b };
+  }
+  const a = ACCENTS[LOOK.accent];
+  if (!a) return null;
+  const rgb = hexRgb(a.c);
+  return { c: a.c, c2: a.c2, rgb: rgb.r + "," + rgb.g + "," + rgb.b };
+}
+function lookSave() { try { localStorage.setItem(LOOK_KEY, JSON.stringify(LOOK)); } catch (e) {} }
+function lookAutoDark() {
+  if (!LOOK.autoTheme.on) return null;
+  const sm = (v) => { const p = String(v || "").split(":"); return (Number(p[0]) || 0) * 60 + (Number(p[1]) || 0); };
+  const now = new Date();
+  const cur = now.getHours() * 60 + now.getMinutes();
+  const f = sm(LOOK.autoTheme.from), t = sm(LOOK.autoTheme.to);
+  return f <= t ? (cur >= f && cur < t) : (cur >= f || cur < t);
+}
+function haptic(kind) {
+  const h = LOOK.haptic || {};
+  if (!h.on) return;
+  if (kind === "longPress" && !h.longPress) return;
+  if (kind === "switch" && !h.switchSong) return;
+  if (kind === "action" && !h.action) return;
+  try { if (navigator.vibrate) navigator.vibrate(kind === "longPress" ? 18 : 12); } catch (e) {}
+}
+function quickIdsForMode() {
+  const seen = new Set();
+  return (LOOK.quick || []).filter((id) => {
+    if (!QUICK_DEFS[id] || seen.has(id)) return false;   // 老存档里可能残留已下线的 id
+    if (id === "chat" && APP.mode !== "duet") return false;
+    seen.add(id);
+    return true;
+  });
+}
+function renderQuickBar() {
+  const bar = $("#quickBar");
+  if (!bar) return;
+  let ids = [];
+  try { ids = quickIdsForMode(); } catch (e) { return; }
+  bar.innerHTML = "";
+  ids.forEach((id) => {
+    const d = QUICK_DEFS[id];
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "chip";
+    btn.setAttribute("data-q", id);
+    btn.textContent = d.label;
+    btn.onclick = () => { haptic("action"); d.run(); };
+    bar.appendChild(btn);
+  });
+  bar.classList.toggle("hidden", !ids.length);
+}
+function lookChipSet(box, v) {
+  if (!box) return;
+  box.querySelectorAll(".chip").forEach((c) => c.classList.toggle("on", c.dataset.v === v));
+}
+function renderQuickEdit() {
+  const box = $("#quickEdit");
+  if (!box) return;
+  const order = (LOOK.quick || []).filter((id) => QUICK_DEFS[id]);
+  Object.keys(QUICK_DEFS).forEach((id) => { if (order.indexOf(id) < 0) order.push(id); });
+  box.innerHTML = "";
+  order.forEach((id) => {
+    const on = (LOOK.quick || []).indexOf(id) >= 0;
+    const row = document.createElement("div");
+    row.className = "lookItem" + (on ? "" : " off");
+    row.setAttribute("data-id", id);
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = on;
+    cb.style.cssText = "flex:none;width:18px;height:18px;accent-color:var(--accent)";
+    const nm = document.createElement("span");
+    nm.className = "lookName";
+    nm.textContent = QUICK_DEFS[id].label;
+    const up = document.createElement("button");
+    up.type = "button"; up.className = "miniBtn"; up.textContent = "↑";
+    const dn = document.createElement("button");
+    dn.type = "button"; dn.className = "miniBtn"; dn.textContent = "↓";
+    const idx = (LOOK.quick || []).indexOf(id);
+    up.disabled = !on || idx <= 0;
+    dn.disabled = !on || idx < 0 || idx >= LOOK.quick.length - 1;
+    row.appendChild(cb); row.appendChild(nm); row.appendChild(up); row.appendChild(dn);
+    box.appendChild(row);
+  });
+}
+function renderLook() {
+  if (!document.getElementById("sheetLook")) return;
+  lookChipSet($("#fontChips"), LOOK.font);
+  lookChipSet($("#accentChips"), LOOK.accent);
+  lookChipSet($("#densityChips"), LOOK.density);
+  lookChipSet($("#coverChips"), LOOK.cover);
+  const ac = $("#accentColor");
+  if (ac) ac.value = LOOK.accentCustom || "#5b8cff";
+  const on = $("#autoThemeOn");
+  if (on) on.checked = !!LOOK.autoTheme.on;
+  const f = $("#themeFrom"), t = $("#themeTo");
+  if (f) f.value = LOOK.autoTheme.from || "19:00";
+  if (t) t.value = LOOK.autoTheme.to || "07:00";
+  const st = $("#autoThemeState");
+  if (st) {
+    if (!LOOK.autoTheme.on) st.textContent = "未开启：使用上面手动选择的主题";
+    else st.textContent = "已开启：" + LOOK.autoTheme.from + "–" + LOOK.autoTheme.to + " 为深色，其余时间浅色；现在是" + (lookAutoDark() ? "深色" : "浅色");
+  }
+  const hc = $("#hapChips");
+  if (hc) hc.querySelectorAll(".chip").forEach((c) => {
+    c.classList.toggle("on", !!LOOK.haptic[c.dataset.v]);
+    c.style.opacity = LOOK.haptic.on ? 1 : .4;
+    c.style.pointerEvents = LOOK.haptic.on ? "auto" : "none";
+  });
+  const ho = $("#hapOn");
+  if (ho) ho.checked = !!LOOK.haptic.on;
+  renderQuickEdit();
+}
+function lookApply() {
+  const b = document.body;
+  b.classList.toggle("fs-small", LOOK.font === "s");
+  b.classList.toggle("fs-large", LOOK.font === "l");
+  b.classList.toggle("fs-xlarge", LOOK.font === "xl");
+  b.classList.toggle("dn-compact", LOOK.density === "compact");
+  b.classList.toggle("dn-loose", LOOK.density === "loose");
+  b.classList.remove("cv-square", "cv-round", "cv-circle", "cv-vinyl");
+  b.classList.add("cv-" + (["square", "circle", "vinyl"].indexOf(LOOK.cover) >= 0 ? LOOK.cover : "round"));
+  const a = lookAccent();
+  if (!a) {
+    b.style.removeProperty("--accent");
+    b.style.removeProperty("--accent2");
+    b.style.removeProperty("--accentRgb");
+  } else {
+    b.style.setProperty("--accent", a.c);
+    b.style.setProperty("--accent2", a.c2);
+    b.style.setProperty("--accentRgb", a.rgb);
+  }
+  THEME.apply();
+  /* 开了动态配色就用封面取到的色覆盖上面的强调色 */
+  try { applyDynColor(); } catch (e) {}
+  renderQuickBar();
+  renderLook();
+}
+function bindLookChips(sel, key) {
+  const box = $(sel);
+  if (!box) return;
+  box.querySelectorAll(".chip").forEach((c) => {
+    c.onclick = () => {
+      LOOK[key] = c.dataset.v;
+      haptic("action");
+      lookSave();
+      lookApply();
+    };
+  });
+}
+bindLookChips("#fontChips", "font");
+bindLookChips("#accentChips", "accent");
+bindLookChips("#densityChips", "density");
+bindLookChips("#coverChips", "cover");
+if ($("#accentColor")) $("#accentColor").oninput = () => {
+  LOOK.accentCustom = $("#accentColor").value || "#5b8cff";
+  LOOK.accent = "custom";
+  lookSave();
+  lookApply();
+};
+if ($("#autoThemeOn")) $("#autoThemeOn").onchange = (e) => {
+  LOOK.autoTheme.on = !!e.target.checked;
+  haptic("action");
+  lookSave();
+  THEME.apply();
+  renderLook();
+};
+if ($("#themeFrom")) $("#themeFrom").onchange = (e) => {
+  LOOK.autoTheme.from = e.target.value || "19:00";
+  lookSave();
+  THEME.apply();
+  renderLook();
+};
+if ($("#themeTo")) $("#themeTo").onchange = (e) => {
+  LOOK.autoTheme.to = e.target.value || "07:00";
+  lookSave();
+  THEME.apply();
+  renderLook();
+};
+if ($("#hapOn")) $("#hapOn").onchange = (e) => {
+  LOOK.haptic.on = !!e.target.checked;
+  lookSave();
+  renderLook();
+  if (LOOK.haptic.on) haptic("action");
+};
+if ($("#hapChips")) $("#hapChips").querySelectorAll(".chip").forEach((c) => {
+  c.onclick = () => {
+    if (!LOOK.haptic.on) return;
+    const k = c.dataset.v;
+    LOOK.haptic[k] = !LOOK.haptic[k];
+    if (LOOK.haptic[k]) haptic("action");
+    lookSave();
+    renderLook();
+  };
+});
+if ($("#quickEdit")) $("#quickEdit").addEventListener("click", (e) => {
+  const row = e.target.closest(".lookItem");
+  const btn = e.target.closest("button");
+  if (!row || !btn) return;
+  const id = row.getAttribute("data-id");
+  const arr = LOOK.quick;
+  const i = arr.indexOf(id);
+  if (i < 0) return;
+  if (btn.textContent === "↑" && i > 0) { arr[i] = arr[i - 1]; arr[i - 1] = id; }
+  else if (btn.textContent === "↓" && i < arr.length - 1) { arr[i] = arr[i + 1]; arr[i + 1] = id; }
+  else return;
+  haptic("action");
+  lookSave();
+  renderQuickBar();
+  renderQuickEdit();
+});
+if ($("#quickEdit")) $("#quickEdit").addEventListener("change", (e) => {
+  const cb = e.target.closest('input[type="checkbox"]');
+  const row = cb && cb.closest(".lookItem");
+  if (!row) return;
+  const id = row.getAttribute("data-id");
+  const i = LOOK.quick.indexOf(id);
+  if (cb.checked && i < 0) LOOK.quick.push(id);
+  else if (!cb.checked && i >= 0) LOOK.quick.splice(i, 1);
+  else return;
+  haptic("action");
+  lookSave();
+  renderQuickBar();
+  renderQuickEdit();
+});
+if ($("#btnLook")) $("#btnLook").onclick = () => openSheet("look");
+if ($("#closeLook")) $("#closeLook").onclick = closeSheets;
+setInterval(() => {
+  if (!LOOK.autoTheme.on) return;
+  THEME.apply();
+  renderLook();
+}, 60000);
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && LOOK.autoTheme.on) { THEME.apply(); renderLook(); }
+});
+
+/* ===== 外观主题 ===== */
+const THEME = {
+  key: "duet.theme",
+  get() { try { return localStorage.getItem(this.key) || "dark"; } catch (e) { return "dark"; } },
+  isLight(v) {
+    const m = v || this.get();
+    if (m === "dark") return false;
+    if (m === "light") return true;
+    if (m === "oled") return false;
+    return !!(window.matchMedia && matchMedia("(prefers-color-scheme: light)").matches);
+  },
+  apply(v) {
+    let mode = v || this.get();
+    if (LOOK.autoTheme.on) mode = lookAutoDark() ? "dark" : "light";
+    const light = this.isLight(mode);
+    const oled = mode === "oled";
+    document.body.classList.toggle("light", light);
+    document.body.classList.toggle("oled", oled);
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute("content", oled ? "#000000" : light ? "#f3f5fa" : "#12131a");
+    const shown = LOOK.autoTheme.on ? (lookAutoDark() ? "dark" : "light") : this.get();
+    if (UI.themeChips) {
+      UI.themeChips.querySelectorAll(".chip").forEach((c) => c.classList.toggle("on", c.dataset.v === shown));
+    }
+  },
+  set(v) { try { localStorage.setItem(this.key, v); } catch (e) {} this.apply(v); },
+};
+THEME.apply();
+lookApply();
+if (UI.themeChips) {
+  UI.themeChips.querySelectorAll(".chip").forEach((c) => { c.onclick = () => THEME.set(c.dataset.v); });
+}
+if (window.matchMedia) {
+  const mq = matchMedia("(prefers-color-scheme: light)");
+  const onSys = () => { if (THEME.get() === "auto") THEME.apply("auto"); };
+  if (mq.addEventListener) mq.addEventListener("change", onSys);
+  else if (mq.addListener) mq.addListener(onSys);
+}
+
+const BG = (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Bg) || null;
+if (UI.btnSettings) {
+  UI.btnSettings.onclick = () => { THEME.apply(); renderSound(); if (BG) refreshBg(); openSheet("sound"); };
+  if (!AF) {
+    const native = $("#sndNative");
+    if (native) native.classList.add("hidden");
+    if ($("#setDesc")) $("#setDesc").textContent = "手机存储、接收缓存";
+  } else {
+    if ($("#setDesc")) $("#setDesc").textContent = "声音与通话、后台保活、存储与缓存";
+    try {
+      const h = AF.addListener ? AF.addListener("audioFocus", onAudioFocus) : null;
+      if (h && h.catch) h.catch(() => {});
+    } catch (e) {}
+    /* 耳机/蓝牙耳机断开：立刻暂停，不自动续播 */
+    try {
+      const h2 = AF.addListener ? AF.addListener("audioBecomingNoisy", () => {
+        if (audio.paused) return;
+        APP.wantPlaying = false;
+        try { audio.pause(); } catch (e) {}
+        afRelease();
+        hint("耳机已断开，已暂停", 4000);
+        setTimeout(onLocalAction, 60);
+      }) : null;
+      if (h2 && h2.catch) h2.catch(() => {});
+    } catch (e) {}
+    audio.addEventListener("play", afRequest);
+  }
+}
+/* 「后台运行」也只在安卓 App 里出现：引导加入用电优化白名单，减少被系统清后台 */
+const refreshBg = async () => {
+  if (!BG || !UI.bgBox) return;
+  UI.bgBox.classList.remove("hidden");
+  try {
+    const r = await BG.status();
+    const ign = !!(r && r.ignoring);
+    if (UI.bgDesc) UI.bgDesc.textContent = ign
+      ? "已加入用电优化白名单，后台更稳"
+      : "还没加入白名单，长时间挂机可能被系统清掉";
+    if (UI.btnBg) UI.btnBg.textContent = ign ? "已开启" : "去设置";
+  } catch (e) {}
+};
+if (BG && UI.btnBg) UI.btnBg.onclick = async () => {
+  try { await BG.request(); } catch (e) {}
+  setTimeout(refreshBg, 900);
+};
+if (BG) refreshBg();
+if ($("#closeSound")) $("#closeSound").onclick = closeSheets;
+if ($("#closeTpl")) $("#closeTpl").onclick = closeSheets;
+if (UI.tplBody) UI.tplBody.addEventListener("click", (e) => {
+  const el = e.target.closest("[data-tpl]");
+  if (el) makeFromTemplate(el.getAttribute("data-tpl"));
+});
+/* 睡眠定时：常用时长 + 自定义分钟 */
+function setSleepMinutes(n) {
+  n = Math.max(0, Math.min(600, Math.round(Number(n) || 0)));
+  if (n && n < 1) n = 1;
+  APP.sleepMin = n;
+  APP.sleepEnd = n ? Date.now() + n * 60000 : 0;
+  APP.sleepPending = false;
+  cancelSleepFade(true);
+  renderSleepChip();
+  const box = $("#sleepChips");
+  if (box) box.classList.add("hidden");
+  toast(n
+    ? n + " 分钟后" + (APP.sleepAfterTrack ? "（播完当前这首）" : "") + "暂停 · 约 " + hhmm(APP.sleepEnd)
+    : "已取消睡眠定时");
+}
+if (UI.btnSleep) UI.btnSleep.onclick = () => {
+  const box = $("#sleepChips");
+  if (!box) return;
+  box.classList.toggle("hidden");
+  if (!box.classList.contains("hidden")) renderSleepChip();
+};
+if ($("#sleepChips")) {
+  $("#sleepChips").addEventListener("click", (e) => {
+    const b = e.target.closest("[data-sleep]");
+    if (b) { setSleepMinutes(Number(b.getAttribute("data-sleep"))); return; }
+    const md = e.target.closest("[data-sleepmode]");
+    if (md) {
+      APP.sleepAfterTrack = md.getAttribute("data-sleepmode") === "1";
+      APP.sleepPending = false;
+      renderSleepChip();
+      toast(APP.sleepAfterTrack ? "到点后播完当前这首再暂停" : "到点后渐弱 8 秒再暂停", 2200);
+      return;
+    }
+    if (e.target.closest("#sleepApply")) {
+      const inp = $("#sleepCustom");
+      const n = Math.round(Number(inp && inp.value));
+      if (!n || n < 1 || n > 600) { toast("请输入 1–600 之间的分钟数"); return; }
+      setSleepMinutes(n);
+      return;
+    }
+    if (e.target.closest("#sleepOff")) setSleepMinutes(0);
+  });
+}
+renderSleepChip();
+/* 传歌暂停 / 继续 */
+if (UI.btnXferPause) UI.btnXferPause.onclick = () => {
+  APP.sendPaused = !APP.sendPaused;
+  if (!APP.sendPaused) pumpSendQueue();
+  else toast("传歌已暂停，点「继续」接着传");
+  renderXferBar();
+  renderPlaylist();
+};
+/* 传歌队列：展开/收起，失败项可手动重试 */
+if (UI.btnXferMore) UI.btnXferMore.onclick = () => {
+  APP.xferOpen = !APP.xferOpen;
+  renderXferBar();
+};
+if (UI.xferList) UI.xferList.onclick = (e) => {
+  const b = e.target.closest("[data-retry]");
+  if (!b) return;
+  const id = b.getAttribute("data-retry") || "";
+  const pid = b.getAttribute("data-pid") || "";
+  const t = findTrack(localId(id));
+  if (!t) return;
+  t.retry = 0;
+  t.fail = false;
+  queueTrackSend(t, pid);
+  toast("已重新加入传输队列");
+};
+/* ===== 连接诊断面板 ===== */
+function renderAudioDiag() {
+  const g = $("#audioGrid");
+  if (!g) return;
+  const t = APP.curId ? findTrack(APP.curId) : null;
+  let fmt = "—", srcKind = "—";
+  if (t) {
+    const ext = (String(t.name || "").match(/\.([a-z0-9]{2,5})$/i) || [])[1];
+    fmt = t.type || (ext ? "." + ext : "未知");
+    srcKind = t.blob ? "本地副本" : (t.url ? "文件 / 链接" : (t.ref ? "引用文件" : "无"));
+  }
+  let buf = "—";
+  try {
+    const b = audio.buffered;
+    if (b && b.length) buf = Math.max(0, b.end(b.length - 1) - (audio.currentTime || 0)).toFixed(1) + " 秒";
+  } catch (e) {}
+  const rate = NORM.ctx ? NORM.ctx.sampleRate + " Hz" : "未启用音频处理";
+  const can = (ty) => { try { return audio.canPlayType(ty) ? "支持" : "不支持"; } catch (e) { return "未知"; } };
+  const eqName = EQ.mode === "off" ? "关闭" : (EQ.mode === "custom" ? "自定义" : {
+    pop: "流行", rock: "摇滚", bass: "低音增强", vocal: "人声",
+  }[EQ.mode] || EQ.mode);
+  g.innerHTML =
+    netCell("播放状态", audio.paused ? "暂停" : "播放中", audio.paused ? "" : "ok") +
+    netCell("当前音源", srcKind, "") +
+    netCell("格式", esc(String(fmt)), "") +
+    netCell("缓冲", buf, "") +
+    netCell("采样率", rate, "") +
+    netCell("音量", Math.round((audio.volume || 0) * 100) + "%", "") +
+    netCell("均衡器", eqName, EQ.mode === "off" ? "" : "ok") +
+    netCell("夜间模式", APP.night ? "开" : "关", APP.night ? "ok" : "") +
+    netCell("MP3 / FLAC", can("audio/mpeg") + " / " + can("audio/flac"), "") +
+    netCell("M4A / OGG", can("audio/mp4") + " / " + can("audio/ogg"), "") +
+    netCell("当前进度", Math.round(audio.currentTime || 0) + " / " +
+      (isFinite(audio.duration) ? Math.round(audio.duration) : "—") + " 秒", "");
+}
+if ($("#btnAudioDiag")) $("#btnAudioDiag").onclick = () => renderAudioDiag();
+if (UI.btnDiag) UI.btnDiag.onclick = () => { openSheet("diag"); renderAudioDiag(); };
+if ($("#closeDiag")) $("#closeDiag").onclick = closeSheets;
+if ($("#btnDiagSave")) $("#btnDiagSave").onclick = () => {
+  try {
+    const blob = new Blob([DIAG.text()], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "duet-diag-" + new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-") + ".txt";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    toast("日志文件已导出");
+  } catch (e) {
+    toast("导出失败，可先复制日志");
+  }
+};
+
+/* ===== 网络质量面板（v1.18.0） ===== */
+function netCell(k, v, cls, hint, wide) {
+  return '<div class="netCell' + (wide ? " wide" : "") + '"><div class="nk">' + k +
+    '</div><div class="nv ' + (cls || "") + '">' + v + "</div>" +
+    (hint ? '<div class="nh">' + hint + "</div>" : "") + "</div>";
+}
+function renderNetPanel() {
+  if (!UI.netGrid) return;
+  const peers = peerList().filter((p) => p && !p.closing);
+  const direct = peers.filter((p) => p.paired).length;
+  const alive = (APP.mqs || []).filter((m) => m.alive()).length;
+  const lats = Object.keys(APP.latById || {})
+    .map((id) => APP.latById[id]).filter((v) => v >= 0 && v < 60000);
+  const rtt = lats.length ? Math.round(lats.reduce((a, b) => a + b, 0) / lats.length) : null;
+  const loss = pingLossRate();
+
+  let how, howCls, howHint;
+  if (!APP.room) {
+    how = "未进入房间"; howCls = "";
+    howHint = "先和对方连上，再回来看网络质量";
+  } else if (direct > 0) {
+    how = "直连 · " + direct + " 人"; howCls = "ok";
+    howHint = alive ? "中转服务器 " + alive + " 个在线，仅用于配对" : "已完全绕过服务器，音质和延迟最稳";
+  } else if (alive) {
+    how = "经中转 · " + alive + " 个服务器"; howCls = "warn";
+    howHint = "直连还没建立，声音会经由服务器转发";
+  } else {
+    how = "未连接"; howCls = "err";
+    howHint = "中转和直连都断开了，正在自动重试";
+  }
+
+  const rttCls = rtt == null ? "" : rtt < 80 ? "ok" : rtt < 200 ? "warn" : "err";
+  const lossCls = loss == null ? "" : loss === 0 ? "ok" : loss <= 10 ? "warn" : "err";
+  const lag = (UI.lagVal && UI.lagVal.textContent) || "—";
+  const offset = Math.round(APP.offset || 0);
+
+  UI.netGrid.innerHTML =
+    netCell("连接方式", how, howCls, howHint, true) +
+    netCell("延迟", rtt == null ? "—" : rtt + "ms", rttCls,
+      rtt == null ? "还没有测到对方" : rtt < 80 ? "很流畅" : rtt < 200 ? "略有延迟" : "延迟偏高，建议换网络") +
+    netCell("丢包", loss == null ? "采样中" : loss + "%", lossCls,
+      loss == null ? "等几轮心跳" : loss === 0 ? "最近 20 轮全部收到" : "有丢包，可能偶尔卡一下") +
+    netCell("对表偏差", (offset > 0 ? "+" : "") + offset + "ms", Math.abs(offset) < 200 ? "ok" : "warn",
+      "越大越容易对不齐进度") +
+    netCell("播放偏差", lag, "", "点右下角对齐可立即拉回") +
+    netCell("弱网降载", NETQ.slow ? "已降级" : "正常", NETQ.slow ? "warn" : "ok",
+      NETQ.slow ? "封面和歌词请求已放慢" : "按正常速度加载封面和歌词");
+
+  if (UI.netTip) {
+    UI.netTip.textContent = (!APP.room || !peers.length)
+      ? "还没有配对。双方连上后这里会显示真实的延迟和丢包。"
+      : (loss != null && loss > 10) || (rtt != null && rtt > 200)
+        ? "当前网络不太稳：卡顿时可以换 WiFi/流量，或让双方都重新打开应用。"
+        : "网络正常。播放偏差只显示不拉拽，点「对齐」才会一次性跳位。";
+  }
+}
+if ($("#closeNet")) $("#closeNet").onclick = closeSheets;
+if (UI.btnNet) UI.btnNet.onclick = () => openSheet("net");
+if (UI.btnNetPing) UI.btnNetPing.onclick = () => {
+  const seq = Math.floor(Math.random() * 1e6);
+  pingLogPush(seq);
+  publish({ k: "ping", from: APP.me, seq: seq, t1: Date.now() });
+  toast("已重新测速", 1200);
+  setTimeout(renderNetPanel, 900);
+};
+if (UI.btnNetDiag) UI.btnNetDiag.onclick = () => openSheet("diag");
+if (UI.clockVal) {
+  UI.clockVal.style.cursor = "pointer";
+  UI.clockVal.title = "查看网络质量";
+  UI.clockVal.onclick = () => openSheet("net");
+}
+setInterval(() => {
+  if (sheetOn("net")) renderNetPanel();
+}, 1000);
+
+if ($("#btnDiagClear")) $("#btnDiagClear").onclick = () => {
+  DIAG.items.length = 0;
+  DIAG.render();
+  toast("诊断日志已清空");
+};
+if ($("#btnDiagCopy")) $("#btnDiagCopy").onclick = async () => {
+  const txt = DIAG.text();
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(txt);
+      toast("日志已复制，粘贴发给开发者即可");
+      return;
+    }
+  } catch (e) {}
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = txt;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    toast(ok ? "日志已复制" : "复制失败，可长按日志手动复制");
+  } catch (e) {
+    toast("复制失败，可长按日志手动复制");
+  }
+};
+
+/* ===================== 本地错误日志（v1.23.0） ===================== */
+const ERR_KEY = "duet_errlog_v1";
+function errLogAdd(where, msg) {
+  try {
+    let arr = [];
+    try { arr = JSON.parse(localStorage.getItem(ERR_KEY) || "[]"); } catch (e) { arr = []; }
+    if (!Array.isArray(arr)) arr = [];
+    arr.unshift({ t: Date.now(), w: String(where || "").slice(0, 40), m: String(msg || "").slice(0, 400) });
+    localStorage.setItem(ERR_KEY, JSON.stringify(arr.slice(0, 40)));
+  } catch (e) {}
+}
+function errLogText() {
+  let arr = [];
+  try { arr = JSON.parse(localStorage.getItem(ERR_KEY) || "[]"); } catch (e) { arr = []; }
+  if (!Array.isArray(arr) || !arr.length) return "";
+  const p = (n) => String(n).padStart(2, "0");
+  return arr.map((x) => {
+    const d = new Date(x.t || Date.now());
+    return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " +
+      p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds()) +
+      " [" + (x.w || "") + "] " + (x.m || "");
+  }).join("\n");
+}
+function openErrSheet() {
+  const box = $("#errBody");
+  if (box) box.textContent = errLogText() || "暂无记录";
+  openSheet("err");
+}
+/* 同步抛出的错误：以前只写进「错误日志」，诊断面板里看不到，排查时两边对不上时间线；
+   而且同一个错连续出现会把 40 条日志刷满。现在进面板 + 1.5 秒内同一个错只记一条。 */
+let _errSig = "", _errAt = 0;
+window.addEventListener("error", (e) => {
+  try {
+    const src = String(e.filename || "").split("/").pop();
+    const where = src + (e.lineno ? ":" + e.lineno + (e.colno ? ":" + e.colno : "") : "");
+    const msg = (e.message || "未知错误") +
+      (e.error && e.error.stack ? "\n" + String(e.error.stack).slice(0, 600) : "");
+    const sig = where + "|" + msg.slice(0, 160);
+    if (sig === _errSig && Date.now() - _errAt < 1500) return;
+    _errSig = sig;
+    _errAt = Date.now();
+    errLogAdd("error", (e.message || "") + (src ? " @" + where : ""));
+    try { DIAG.push("错误", (where ? where + " " : "") + String(e.message || "")); } catch (e2) {}
+  } catch (e3) {}
+});
+window.addEventListener("unhandledrejection", (e) => {
+  const r = e.reason;
+  const msg = (r && (r.stack || r.message)) || String(r);
+  errLogAdd("reject", msg);
+  try { DIAG.push("错误", "Promise " + String(msg).split("\n")[0]); } catch (e2) {}
+});
+if ($("#btnErrLog")) $("#btnErrLog").onclick = () => openErrSheet();
+if ($("#closeErr")) $("#closeErr").onclick = () => closeSheets();
+if ($("#errClear")) $("#errClear").onclick = () => {
+  try { localStorage.removeItem(ERR_KEY); } catch (e) {}
+  openErrSheet();
+  toast("错误日志已清空");
+};
+if ($("#errCopy")) $("#errCopy").onclick = async () => {
+  const txt = errLogText();
+  if (!txt) { toast("还没有记录"); return; }
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(txt);
+      toast("已复制，粘贴发给开发者即可");
+      return;
+    }
+  } catch (e) {}
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = txt;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand("copy");
+    document.body.removeChild(ta);
+    toast(ok ? "已复制" : "复制失败，可长按日志手动复制");
+  } catch (e) { toast("复制失败，可长按日志手动复制"); }
+};
+/* v1.23.0：给符号按钮补齐无障碍标签，读屏与长按提示都能用 */
+(function a11yLabels() {
+  const map = {
+    btnPlay: "播放或暂停", btnPrev: "上一首", btnNext: "下一首",
+    btnOpenList: "打开歌单", btnRoomCode: "复制房间邀请", btnOpenChat: "打开消息",
+    btnReconnectTop: "重新连接", btnBackHome: "返回首页", btnProfile: "我的资料",
+    btnShuffle: "随机播放", btnRepeat: "循环模式", btnSpeed: "播放速度",
+    btnSleep: "睡眠定时", btnLrcMinus: "歌词提前 0.1 秒", btnLrcPlus: "歌词延后 0.1 秒",
+    btnLrcReset: "歌词偏移归零", btnLrcCal: "歌词校准", btnLrcSize: "歌词字号",
+    btnLrc: "添加歌词", btnLrcAuto: "自动找歌词", btnLyricPoster: "生成歌词海报",
+    btnAddSongsMain: "添加歌曲", btnUpdate: "刷新", btnUpdateLater: "稍后再说",
+    btnSolo: "单机听歌", btnDuet: "一起听", btnSettings: "设置",
+    btnErrLog: "错误日志", closeErr: "收起错误日志",
+  };
+  Object.keys(map).forEach((id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    if (!el.getAttribute("aria-label")) el.setAttribute("aria-label", map[id]);
+    if (!el.title) el.title = map[id];
+  });
+  document.querySelectorAll(".btnPlay,.btnSkip").forEach((el) => {
+    if (el.getAttribute("aria-label")) return;
+    const t = (el.textContent || "").trim();
+    el.setAttribute("aria-label", t === "⏮" ? "上一首" : t === "⏭" ? "下一首" : "播放或暂停");
+  });
+})();
+
+if (UI.sndOn) UI.sndOn.onchange = () => {
+  SND.on = !!UI.sndOn.checked;
+  sndSave();
+  renderSound();
+  if (SND.on) afRequest();
+  else { focusUnduck(); focusResumeBack(); afRelease(); }
+};
+if (UI.sndWifiOnly) {
+  UI.sndWifiOnly.checked = !!SND.wifiOnly;
+  UI.sndWifiOnly.onchange = () => {
+    SND.wifiOnly = !!UI.sndWifiOnly.checked;
+    sndSave();
+    toast(SND.wifiOnly ? "已开启：移动网络下不传歌，只同步播放状态" : "已关闭：任何网络都会传歌");
+  };
+}
+if (UI.sndCall) UI.sndCall.querySelectorAll(".chip").forEach((c) => {
+  c.onclick = () => { SND.call = c.dataset.v; sndSave(); renderSound(); };
+});
+if (UI.sndNotice) UI.sndNotice.querySelectorAll(".chip").forEach((c) => {
+  c.onclick = () => { SND.notice = c.dataset.v; sndSave(); renderSound(); };
+});
+renderSound();
+
+/* ===== 锁屏 / 通知栏控制（仅安卓 App）：把当前歌名和播放状态交给原生 ===== */
+function mediaSync() {
+  if (!MCTL) return;
+  const t = findTrack(APP.curId);
+  if (!t || !audio.src) return;   /* 没在放歌就不弹通知 */
+  try {
+    const r = MCTL.update({
+      title: t ? biPretty(t.name) : "一起听",
+      artist: (APP.pf && APP.pf.name) || "一起听",
+      playing: !audio.paused,
+      pos: audio.currentTime || 0,
+      dur: isFinite(audio.duration) ? audio.duration : 0,
+      art: (t && t.coverArt) || "",
+    });
+    if (r && r.catch) r.catch(() => {});
+  } catch (e) {}
+}
+
+if (MCTL) {
+  try {
+    const h = MCTL.addListener ? MCTL.addListener("mediaAction", (d) => {
+      const a = d && d.action;
+      if (a === "play") { APP.wantPlaying = true; playSafe(); setTimeout(onLocalAction, 80); }
+      else if (a === "pause") {
+        APP.wantPlaying = false;
+        cancelPendingNext();
+        try { audio.pause(); } catch (e) {}
+        afRelease();
+        setTimeout(onLocalAction, 80);
+      }
+      else if (a === "next") stepTrack(1);
+      else if (a === "prev") stepTrack(-1);
+      else if (a === "toggle") {
+        /* 耳机线控单击：按真实播放状态切换，避免通知栏状态滞后导致反着来 */
+        if (audio.paused) { APP.wantPlaying = true; playSafe(); }
+        else { APP.wantPlaying = false; try { audio.pause(); } catch (e) {} afRelease(); }
+        setTimeout(onLocalAction, 80);
+      }
+      else if (a === "seek") {
+        if (audio.src) {
+          audio.currentTime = Number(d.pos) || 0;
+          updateLyric(true);
+        }
+        setTimeout(onLocalAction, 80);
+      }
+    }) : null;
+    if (h && h.catch) h.catch(() => {});
+  } catch (e) {}
+  audio.addEventListener("play", mediaSync);
+  audio.addEventListener("pause", mediaSync);
+  audio.addEventListener("loadedmetadata", mediaSync);
+  audio.addEventListener("seeked", mediaSync);
+  /* 播放中每 15 秒刷新一次进度：锁屏/通知栏的进度条不会越走越偏 */
+  let _mPosTs = 0;
+  audio.addEventListener("timeupdate", () => {
+    if (audio.paused) return;
+    const now = Date.now();
+    if (now - _mPosTs < 15000) return;
+    _mPosTs = now;
+    mediaSync();
+  });
+  mediaSync();
+}
+
+/* iPhone：用 Safari 打开后「添加到主屏幕」才会全屏；这里给个一次性提示 */
+(function () {
+  const ua = navigator.userAgent || "";
+  const isIOS = /iPad|iPhone|iPod/.test(ua) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+  const standalone = navigator.standalone === true ||
+    (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches);
+  if (!isIOS || standalone) return;
+  setTimeout(() => {
+    toast("iPhone：点底部「分享」→「添加到主屏幕」，以后就能全屏打开", 6000);
+  }, 1500);
+})();
+
+/* 注册离线缓存（PWA 必须以 http/https 打开才会生效） */
+if ("serviceWorker" in navigator && /^http/.test(location.protocol)) {
+  window.addEventListener("load", () => {
+    navigator.serviceWorker.register("sw.js").catch(() => {});
+  });
+}
+
+/* ===== 自动更新 =====
+   安卓 App：先问 GitHub 发布页的 version.json（releases/latest/download 永远指向最新一版），
+   拿不到再问镜像，最后才问设置里填的局域网地址；有新版就下载 APK 并拉起系统安装器。
+   网页版：向线上 index.html 查 APP_VER，有新版提示刷新。
+   任何一步失败都静默跳过，绝不影响听歌。 */
+const UPD_URL_KEY = "duet_update_url_v1";
+const UPD_LOCAL_KEY = "duet_update_local_v1";   // 上次真的连通过的本机服务器（自动记住）
+const UPD_AUTO_KEY = "duet_update_auto_v1";
+const UPD_TS_KEY = "duet_upd_ts_v2";
+const UPD_SRC_KEY = "duet_upd_src_v1";
+const UPD_REPO = "luohuayu-design/duet-listen";
+const UPD_VER_FILE = "version.json";
+const UPD_APK_FILE = "duet-listen.apk";
+const UPD_GH = "https://github.com/" + UPD_REPO + "/releases/latest/download/";
+/* GitHub 直连，其次两个公开反代（只是给 github.com 套一层；断哪个换下一个） */
+const UPD_MIRRORS = ["", "https://ghfast.top/", "https://gh-proxy.com/"];
+/* 本机更新服务器的兜底地址：同一个 WiFi 下会抢先返回，连不上就立刻失败，不拖时间 */
+const UPD_LOCAL_GUESS = ["http://10.198.98.86:8080"];
+
+APP.updBase = "";        // 设置里手填的本机地址
+APP.updLocal = "";       // 自动记住的本机地址（连通过才会写）
+APP.updAuto = true;
+APP.updBusy = false;
+APP.updLastCheck = 0;
+APP.updInfo = null;
+APP.updSource = "";      // 上次是从「本机服务器」还是「GitHub」查到的
+try {
+  APP.updBase = localStorage.getItem(UPD_URL_KEY) || "";
+  APP.updLocal = localStorage.getItem(UPD_LOCAL_KEY) || "";
+  APP.updSource = localStorage.getItem(UPD_SRC_KEY) || "";
+  if (localStorage.getItem(UPD_AUTO_KEY) === "0") APP.updAuto = false;
+  APP.updLastCheck = Number(sessionStorage.getItem(UPD_TS_KEY) || 0) || 0;
+} catch (e) {}
+
+function isNativeApp() {
+  try { return !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform()); }
+  catch (e) { return false; }
+}
+function updPlugin() {
+  try { return (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Update) || null; }
+  catch (e) { return null; }
+}
+function normUpdBase(v) {
+  let s = String(v || "").trim();
+  if (!s) return "";
+  if (!/^https?:\/\//i.test(s)) s = "http://" + s;
+  return s.replace(/\/+$/, "");
+}
+function updLocalBase() { return normUpdBase(UI.updUrl ? UI.updUrl.value : APP.updBase); }
+function saveUpdCfg() {
+  APP.updBase = normUpdBase(UI.updUrl ? UI.updUrl.value : APP.updBase);
+  APP.updAuto = !!(UI.updAuto && UI.updAuto.checked);
+  if (UI.updUrl) UI.updUrl.value = APP.updBase;
+  try {
+    localStorage.setItem(UPD_URL_KEY, APP.updBase);
+    localStorage.setItem(UPD_AUTO_KEY, APP.updAuto ? "1" : "0");
+  } catch (e) {}
+}
+function updStamp() {
+  try { return " · " + new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" }); }
+  catch (e) { return ""; }
+}
+function setUpdStatus(msg, state) {
+  if (UI.updStatusText) UI.updStatusText.textContent = msg;
+  if (UI.updSheetStatus) UI.updSheetStatus.textContent = msg;
+  if (UI.updDot) {
+    UI.updDot.className = "dot" + (state ? " " + state : "");
+    UI.updDot.classList.toggle("blink", state === "warn");
+  }
+}
+function renderUpdSettings() {
+  if (UI.updUrl) UI.updUrl.value = APP.updBase;
+  if (UI.updAuto) UI.updAuto.checked = APP.updAuto;
+  if (UI.updDesc) UI.updDesc.textContent = isNativeApp()
+    ? "本机服务器和 GitHub 同时查，哪边先回用哪边，发现新版提示下载"
+    : "网页版会自动检查新版本，提示后刷新即可";
+  if (UI.updStatusText) {
+    const onOff = "自动检查已" + (APP.updAuto ? "开启" : "关闭");
+    if (!isNativeApp()) {
+      UI.updStatusText.textContent = "当前 v" + APP_VER + "，" + onOff + "（网页版直接用线上版本号对比）";
+    } else {
+      const via = APP.updSource ? " · 上次来源：" + APP.updSource : "";
+      const loc = APP.updLocal ? " · 本机 " + APP.updLocal.replace(/^https?:\/\//, "") : "";
+      UI.updStatusText.textContent = "当前 v" + APP_VER + "，" + onOff + via + loc;
+    }
+  }
+}
+/* 本机服务器的候选基址：设置里填的 → 上次连通记住的 → 校园网老地址 */
+function updBaseCandidates() {
+  const out = [];
+  const push = (v) => { const b = normUpdBase(v); if (b && out.indexOf(b) < 0) out.push(b); };
+  push(UI.updUrl ? UI.updUrl.value : APP.updBase);
+  push(APP.updLocal);
+  UPD_LOCAL_GUESS.forEach(push);
+  return out;
+}
+/* 版本信息候选地址：本机服务器 → GitHub 直连 → 镜像（原生侧是并发抢答，顺序只作兜底） */
+function updVersionUrls() {
+  const out = [];
+  updBaseCandidates().forEach((b) => { out.push(b + "/api/duet-version"); out.push(b + "/duet/version.json"); });
+  UPD_MIRRORS.forEach((p) => out.push(p + UPD_GH + UPD_VER_FILE));
+  return out.filter((u, i) => u && out.indexOf(u) === i);
+}
+/* 安装包候选地址：本机服务器 → 发布页里写的地址 → GitHub 直连 → 镜像
+   本机优先是因为同一个 WiFi 快得多；万一那边放的是旧包，插件会先用 HEAD 比大小跳过。
+   ⚠ version.json 里的 apk 字段是「相对 version.json 所在目录」写的（班级网站是 /duet/xxx.apk），
+   以前这里只拼 base + "/" + apk，少了一层 /duet/，本机那条永远是 404，
+   插件跳过它去试 GitHub 上的旧包，于是每次都提示「这个源不行，大小对不上」。 */
+function updApkUrls(apk, src) {
+  const out = [], bases = updBaseCandidates();
+  const push = (u) => { if (u && out.indexOf(u) < 0) out.push(u); };
+  const name = String(apk || "").replace(/^\/+/, "");
+  /* ① 按 version.json 自己的来源地址解析：…/duet/version.json → …/duet/xxx.apk */
+  try {
+    if (src && /^https?:\/\//i.test(src) && name) push(new URL(name, src).href);
+  } catch (e) {}
+  bases.forEach((b) => {
+    if (name) push(b + "/duet/" + name);   // 班级网站：包在 /duet/ 下
+    push(b + "/" + UPD_APK_FILE);          // 独立更新服务器：包直接在根目录
+    if (name && name !== UPD_APK_FILE) push(b + "/" + name);
+  });
+  if (apk && /^https?:\/\//i.test(apk)) push(apk);
+  UPD_MIRRORS.forEach((p) => push(p + UPD_GH + UPD_APK_FILE));
+  return out;
+}
+/* 这次是从哪儿查到的，直接写在状态里，不用猜 */
+function updSourceLabel(src) {
+  const t = String(src || "");
+  if (!t) return "";
+  return /github\.com|ghfast\.top|gh-proxy\.com/i.test(t) ? "GitHub" : "本机服务器";
+}
+function rememberUpdSource(src) {
+  APP.updSource = updSourceLabel(src);
+  try { localStorage.setItem(UPD_SRC_KEY, APP.updSource); } catch (e) {}
+  if (APP.updSource !== "本机服务器") return;
+  /* 局域网地址走通了就记下来，下次开机直接连它，不用再试探 */
+  try {
+    const u = new URL(src);
+    APP.updLocal = normUpdBase(u.origin);
+    localStorage.setItem(UPD_LOCAL_KEY, APP.updLocal);
+  } catch (e) {}
+}
+function showUpdateSheet(r) {
+  APP.updInfo = r;
+  if (UI.updVer) UI.updVer.textContent = "v" + (r.latestVersion || "?") + "（当前 v" + (r.currentVersion || APP_VER) + "）";
+  if (UI.updNotes) {
+    UI.updNotes.innerHTML = "";
+    const notes = (r.notes && r.notes.length) ? r.notes : ["修复已知问题，建议更新"];
+    notes.forEach((n) => {
+      const li = document.createElement("li");
+      li.textContent = String(n);
+      UI.updNotes.appendChild(li);
+    });
+  }
+  if (UI.updProg) UI.updProg.classList.add("hidden");
+  if (UI.updProgBar) UI.updProgBar.style.width = "0";
+  setUpdStatus("更新包" + (r.size ? " " + (r.size / 1048576).toFixed(1) + "MB" : "") + "，点下面的按钮下载安装");
+  openSheet("update");
+}
+async function checkNativeUpdate(manual) {
+  const plugin = updPlugin();
+  if (!plugin) {
+    if (manual) setUpdStatus("当前不是安卓 App；网页版会自动对比线上版本号", "warn");
+    return false;
+  }
+  if (!manual && !APP.updAuto) return false;
+  if (APP.updBusy) return false;
+  APP.updBusy = true;
+  if (manual) setUpdStatus("正在检查更新…", "warn");
+  try {
+    const r = await plugin.check({ urls: updVersionUrls(), timeout: 5000 });
+    APP.updLastCheck = Date.now();
+    try { sessionStorage.setItem(UPD_TS_KEY, String(APP.updLastCheck)); } catch (e) {}
+    try { localStorage.setItem(UPD_TS_KEY, String(APP.updLastCheck)); } catch (e) {}
+    if (!r || !r.ok) {
+      if (manual) setUpdStatus("检查失败：连不上更新服务器，稍后再试（不影响听歌）" + updStamp(), "err");
+      else setUpdStatus("当前 v" + APP_VER + " · 这次没连上更新服务器" + updStamp(), "warn");
+      return false;
+    }
+    rememberUpdSource(r.source);
+    const via = APP.updSource ? " · 来源：" + APP.updSource : "";
+    if (!r.hasUpdate) {
+      setUpdStatus("已是最新版本 v" + (r.currentVersion || APP_VER) + via + updStamp(), "ok");
+      return false;
+    }
+    APP.updInfo = r;
+    setUpdStatus("发现新版本 v" + r.latestVersion + via + updStamp(), "ok");
+    if (manual || r.force) showUpdateSheet(r);   // 手动检查 / 强制更新才直接弹窗
+    else showUpdateTip("v" + r.latestVersion, true);  // 自动检查只在顶部挂一条提示
+    return true;
+  } catch (e) {
+    setUpdStatus("检查失败：" + ((e && e.message) || e) + updStamp(), "err");
+    return false;
+  } finally {
+    APP.updBusy = false;
+  }
+}
+/* 原生下载线程会把进度直接 eval 进这个页面（第三条通道，不经过 Capacitor 桥）。
+   插件方法调用和插件事件在部分定制 WebView 上会双双失灵，evaluateJavascript 走 WebView 自己的 JS 引擎，
+   只要页面活着就一定收得到。真正的绘制逻辑在 startNativeUpdate 里，下载一结束就把它置空。 */
+let UPD_PAINT = null;
+window.__updProgress = function (loaded, total, pct) {
+  if (!UPD_PAINT) return;
+  try { UPD_PAINT({ loaded: Number(loaded) || 0, total: Number(total) || 0, percent: Number(pct) || 0 }); } catch (e) {}
+};
+
+async function startNativeUpdate() {
+  const plugin = updPlugin(), r = APP.updInfo;
+  if (!plugin || !r || APP.updBusy) return;
+  const urls = updApkUrls(r.apk, r.source);
+  if (!urls.length) { setUpdStatus("没有可用的更新包地址"); return; }
+  APP.updBusy = true;
+  if (UI.updNow) { UI.updNow.disabled = true; UI.updNow.textContent = "下载中…"; }
+  if (UI.updProg) { UI.updProg.classList.remove("hidden"); UI.updProg.classList.remove("indet"); }
+  if (UI.updProgBar) UI.updProgBar.style.width = "0";
+  const host = String(urls[0] || "").replace(/^https?:\/\//i, "").split("/")[0];
+  const startedAt = Date.now();
+  setUpdStatus("正在从 " + host + " 下载更新包 0%");
+  let listener = null, timer = null, lastDraw = 0, gotBytes = 0, warned = false, shownPct = 0, lastTry = 0;
+  /* 进度只有一个出口：事件、轮询、原生直推三条通道都走这里，谁先到用谁。
+     三条通道的到达时间不一样，晚到的旧快照不能把进度条往回拉。 */
+  const paint = (raw) => {
+    const p = (raw && raw.data) || raw;   // 事件偶尔会把数据包一层
+    if (!p) return;
+    const loaded = Number(p.loaded) || 0;
+    const total = Number(p.total) || 0;
+    /* 已经下到有字节了，又冒出一条「0 字节」的旧快照：丢掉，别让进度条回退 */
+    if (loaded === 0 && gotBytes > 0) return;
+    /* 原生给了 percent 就用它；万一只给了字节数，就按总大小自己算，不让它死在 0% */
+    const calc = total > 0 ? Math.floor(loaded * 100 / total) : 0;
+    const rawPct = Math.max(0, Math.min(100, Math.max(Number(p.percent) || 0, calc)));
+    const pct = Math.max(shownPct, rawPct);
+    shownPct = pct;
+    lastDraw = Date.now();
+    gotBytes = Math.max(gotBytes, loaded);
+    if (UI.updProgBar) UI.updProgBar.style.width = pct + "%";
+    if (UI.updProg) UI.updProg.classList.toggle("indet", total <= 0 && pct === 0);   // 拿不到总大小：走不确定进度
+    /* 字节数也取最大值：晚到的旧快照不能让「已下载 4.8MB」这种数字往回跳 */
+    const shownBytes = Math.max(gotBytes, loaded);
+    /* 原生会回报当前正在试哪个地址（换源时这里会跟着变，不再永远显示第一个） */
+    const curHost = String(p.url || "").replace(/^https?:\/\//i, "").split("/")[0] || host;
+    setUpdStatus(total > 0
+      ? "正在从 " + curHost + " 下载更新包 " + pct + "%（" + fmtSize(shownBytes) + " / " + fmtSize(total) + "）"
+      : "正在从 " + curHost + " 下载更新包" + (shownBytes > 0 ? "（已下载 " + fmtSize(shownBytes) + "）" : "…"));
+  };
+  UPD_PAINT = paint;
+  try {
+    /* 通道一：插件事件（能收到事件的机型最省事）。
+       注意绝不能 await：自定义插件在部分 WebView 上 addListener 永远不回调，
+       一旦等它，后面的 download() 就永远发不出去——界面就一直停在 0%。 */
+    try {
+      if (plugin.addListener) {
+        const lp = plugin.addListener("updateProgress", (p) => paint(p));
+        if (lp && typeof lp.then === "function") lp.then((h) => { listener = h; }).catch(() => {});
+        else listener = lp || null;
+      }
+    } catch (e) {}
+    /* 通道二：轮询原生快照；顺便把「卡在 0 字节」这种情况说出来，而不是干等 */
+    try {
+      if (plugin.progress) {
+        timer = setInterval(() => {
+          Promise.resolve(plugin.progress({})).then((s) => {
+            if (!s) return;
+            const el = Date.now() - startedAt;
+            /* 换源了（原生 try 递增）：进度从 0 重新算，否则会拿上一个源的下到一半的数字继续往上画 */
+            if (Number(s.try) > lastTry) { lastTry = Number(s.try) || 0; shownPct = 0; gotBytes = 0; }
+            if (s.running && (Number(s.loaded) || 0) > 0) { paint(s); return; }
+            if (s.running && s.error) {
+              const bad = String(s.url || "").replace(/^https?:\/\//i, "").split("/")[0] || host;
+              paint(s);
+              setUpdStatus("这个源不行（" + bad + "：" + s.error + "），正在换下一个…", "warn");
+              return;
+            }
+            if (s.running) {
+              paint(s);
+              if (!lastDraw && el > 5000 && !warned) setUpdStatus("已连上 " + host + "，正在等第一段数据…", "warn");
+              return;
+            }
+            /* 下载已结束但网页还没收到结果：别继续显示旧进度 */
+            if (!s.running && gotBytes === 0 && el > 15000 && !warned) {
+              warned = true;
+              setUpdStatus("下载一直没有数据过来：可能是网络拦了 " + host + "，换 WiFi 或稍后再点一次", "warn");
+            }
+          }).catch(() => {});
+        }, 250);
+      }
+    } catch (e) {}
+    /* 通道三：原生下载线程直接 eval（上面两条都失灵时唯一还活着的） */
+    const d = await plugin.download({ urls: urls, size: r.size || 0, sha256: r.sha256 || "" });
+    if (d && d.status === "needPermission") setUpdStatus("请允许「安装未知应用」，然后回来再点一次「立即更新」", "warn");
+    else if (d && d.ok) {
+      if (UI.updProgBar) UI.updProgBar.style.width = "100%";
+      if (UI.updProg) UI.updProg.classList.remove("indet");
+      setUpdStatus("下载完成，正在打开系统安装器…", "ok");
+    }
+    else {
+      /* 失败时把不确定动画停掉，别让空进度条一直「跑」得像是还在下 */
+      if (UI.updProg) UI.updProg.classList.remove("indet");
+      setUpdStatus("更新失败：" + ((d && d.message) || "换网络再试一次"), "err");
+    }
+  } catch (e) {
+    setUpdStatus("更新失败：" + ((e && e.message) || e), "err");
+  } finally {
+    if (timer) clearInterval(timer);
+    UPD_PAINT = null;
+    APP.updBusy = false;
+    if (UI.updNow) { UI.updNow.disabled = false; UI.updNow.textContent = "立即更新"; }
+    if (listener) { try { listener.remove(); } catch (e) {} }
+  }
+}
+
+/* ===== 网页版更新提示 =====
+   本地 HTML 的版本号比线上小，说明服务器已经换了新版本，提示用户刷新一次。
+   安卓 App 走上面的发布页检查。 */
+/* 慢网 / 省流量时跳过整页更新检查；空闲时再跑后台任务 */
+function netCostly() {
+  try {
+    const c = navigator.connection || navigator.mozConnection || navigator.webkitConnection;
+    if (!c) return false;
+    if (c.saveData) return true;
+    return c.effectiveType === "slow-2g" || c.effectiveType === "2g";
+  } catch (e) { return false; }
+}
+function whenIdle(fn, timeout) {
+  const run = () => { try { fn(); } catch (e) {} };
+  if (window.requestIdleCallback) requestIdleCallback(run, { timeout: timeout || 3000 });
+  else setTimeout(run, 400);
+}
+function cmpVer(a, b) {
+  const pa = String(a).split(".").map(Number);
+  const pb = String(b).split(".").map(Number);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const x = pa[i] || 0, y = pb[i] || 0;
+    if (x !== y) return x > y ? 1 : -1;
+  }
+  return 0;
+}
+async function checkUpdate(force) {
+  if (!force && netCostly()) return false;
+  const native = isNativeApp();
+  if (native) return checkNativeUpdate(!!force);
+  if (!/^http/.test(location.protocol)) return false;
+  try {
+    const url = (location.pathname || "/index.html") + "?v=" + Date.now();
+    const r = await fetch(url, { cache: "no-store" });
+    APP.updLastCheck = Date.now();
+    try { sessionStorage.setItem(UPD_TS_KEY, String(APP.updLastCheck)); } catch (e) {}
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const html = await r.text();
+    let m = html.match(/const APP_VER = "([0-9.]+)"/);
+    /* v1.29.0 起主脚本拆到 app.js，index.html 里不再有版本号：补一次 app.js 去读。
+       老版本（单文件）仍然能被上面那行直接命中，两种部署方式都兼容。 */
+    if (!m) {
+      try {
+        const r2 = await fetch("app.js?v=" + Date.now(), { cache: "no-store" });
+        if (r2.ok) m = (await r2.text()).match(/const APP_VER = "([0-9.]+)"/);
+      } catch (e) {}
+    }
+    if (!m) return false;
+    if (cmpVer(m[1], APP_VER) > 0) {
+      showUpdateTip(m[1], false);
+      if (force) setUpdStatus("网页版有新版本 v" + m[1] + "，点顶部提示刷新" + updStamp(), "warn");
+      return true;
+    }
+    if (force) setUpdStatus("网页版已是最新版本 v" + APP_VER + updStamp(), "ok");
+    return false;
+  } catch (e) {
+    if (force) setUpdStatus("检查失败：" + ((e && e.message) || e) + updStamp(), "err");
+    return false;
+  }
+}
+function showUpdateTip(ver, native) {
+  if (!UI.upTip) return;
+  const txt = $("#upTipText");
+  if (txt) txt.textContent = "发现新版本 " + ver;
+  UI.upTip.classList.add("on");
+  const b1 = $("#btnUpdate"), b2 = $("#btnUpdateLater");
+  if (b1) b1.textContent = native ? "去更新" : "刷新";
+  if (b1) b1.onclick = () => {
+    UI.upTip.classList.remove("on");
+    if (native) { if (APP.updInfo) showUpdateSheet(APP.updInfo); }
+    else { try { location.reload(); } catch (e) {} }
+  };
+  if (b2) b2.onclick = () => UI.upTip.classList.remove("on");
+}
+
+/* ===== 本机中转地址（同一个 Wi-Fi 直接连这台电脑） ===== */
+function setLanStatus(msg, state) {
+  if (UI.lanHubStatusText) UI.lanHubStatusText.textContent = msg;
+  if (UI.lanHubDot) UI.lanHubDot.className = "dot" + (state ? " " + state : "");
+}
+function renderLanSettings() {
+  if (UI.lanHubUrl) UI.lanHubUrl.value = lanHubManual();   /* 自动模式留空，看状态栏 */
+  const eff = lanHubUrl();
+  if (!eff) { setLanStatus("还没有地址", "err"); return; }
+  setLanStatus("当前：" + eff.replace(/^wss?:\/\//, "") + (lanHubManual() ? "（手填）" : "（自动）"), "");
+}
+function saveLanCfg() {
+  const raw = UI.lanHubUrl ? UI.lanHubUrl.value.trim() : "";
+  if (raw && !normLanHub(raw)) { setLanStatus("地址不对，像 192.168.1.5:8080 这样", "err"); return false; }
+  setLanHubUrl(raw);
+  if (UI.lanHubUrl) UI.lanHubUrl.value = lanHubManual();
+  /* 同一台机器：把「本机更新服务器」也指过去，更新检查与音频兜底复用同一个地址 */
+  const eff = lanHubUrl();
+  if (/^ws:\/\//i.test(eff)) {
+    APP.updLocal = normUpdBase(eff.replace(/^ws:\/\//i, "http://").replace(/\/mqtt$/i, ""));
+    try { localStorage.setItem(UPD_LOCAL_KEY, APP.updLocal); } catch (e) {}
+    if (typeof renderUpdSettings === "function") renderUpdSettings();
+  }
+  renderLanSettings();
+  return true;
+}
+function testLanHub() {
+  const u = normLanHub(UI.lanHubUrl ? UI.lanHubUrl.value : "") || lanHubUrl();
+  if (!u) { setLanStatus("地址不对", "err"); return; }
+  setLanStatus("正在连 " + u.replace(/^wss?:\/\//, "") + " …", "warn");
+  let done = false, ws = null;
+  const t0 = Date.now();
+  const fin = (ok, msg) => {
+    if (done) return;
+    done = true;
+    try { ws && ws.close(); } catch (e) {}
+    setLanStatus(msg, ok ? "ok" : "err");
+    if (ok) { if (UI.lanHubUrl) UI.lanHubUrl.value = u; saveLanCfg(); setLanStatus(msg, "ok"); }
+  };
+  try { ws = new WebSocket(u, ["mqtt"]); } catch (e) { fin(false, "地址不合法"); return; }
+  const timer = setTimeout(() => fin(false, "3 秒没响应（电脑没开或不在同一个 Wi-Fi）"), 3000);
+  ws.onopen = () => { clearTimeout(timer); fin(true, "连上了，" + (Date.now() - t0) + "ms"); };
+  ws.onerror = () => { clearTimeout(timer); fin(false, "连不上（电脑上的服务是不是没在跑）"); };
+}
+
+/* 更新设置与检查时机：启动空闲时查一次、回到前台（1 小时节流）、每 6 小时、设置里手动 */
+renderUpdSettings();
+if (UI.updAuto) UI.updAuto.onchange = () => {
+  saveUpdCfg();
+  renderUpdSettings();
+  if (APP.updAuto) checkUpdate(true);
+};
+if (UI.updUrl) {
+  UI.updUrl.onchange = () => { saveUpdCfg(); renderUpdSettings(); };
+  UI.updUrl.onblur = saveUpdCfg;
+}
+if ($("#btnUpdCheck")) $("#btnUpdCheck").onclick = () => { saveUpdCfg(); checkUpdate(true); };
+/* 本机中转地址：输入即保存（失焦/回车），旁边「测试」直接握手一次看毫秒数 */
+if (UI.lanHubUrl) {
+  UI.lanHubUrl.onchange = () => { saveLanCfg(); };
+  UI.lanHubUrl.onblur = () => { saveLanCfg(); };
+}
+if ($("#btnLanTest")) $("#btnLanTest").onclick = testLanHub;
+renderLanSettings();
+if (UI.updNow) UI.updNow.onclick = startNativeUpdate;
+if (UI.updLater) UI.updLater.onclick = closeSheets;
+
+/* 同一个会话里 1 小时内不重复检查 */
+if (Date.now() - APP.updLastCheck > 60 * 60 * 1000) whenIdle(() => checkUpdate(false), 4500);
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  if (Date.now() - APP.updLastCheck < 60 * 60 * 1000) return;
+  checkUpdate(false);
+});
+setInterval(() => { if (!document.hidden) checkUpdate(false); }, 6 * 60 * 60 * 1000);
+
+/* 首屏检查 */
+if (!window.RTCPeerConnection) {
+  setConn("当前浏览器不支持点对点直连，请用 Chrome 打开", "err");
+}
+setConn("未连接", "");
+
+/* ===================== v1.24.0：播放页三页签 + 底部播放条 ===================== */
+/* 结构与「音乐播放器」对齐：顶部队列/歌曲/歌词三页签、圆形封面、六键小工具行、
+   进度条、五键控制（随机/上一/播放/下一/循环），底部常驻播放条 64dp。 */
+let _stLrcKey = "", _stQKey = "", _bbKey = "";
+
+
+const ICON = {
+  play: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M8 5.2v13.6L19 12z"/></svg>',
+  pause: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="7" y="5" width="3.6" height="14" rx="1"/><rect x="13.4" y="5" width="3.6" height="14" rx="1"/></svg>',
+  prev: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="5.5" y="5" width="2.2" height="14" rx="1"/><path d="M19 5.6v12.8L8.5 12z"/></svg>',
+  next: '<svg viewBox="0 0 24 24" fill="currentColor"><rect x="16.3" y="5" width="2.2" height="14" rx="1"/><path d="M5 5.6v12.8L15.5 12z"/></svg>',
+  shuffle: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M16.5 4.5H20V8"/><path d="M20 4.5l-5.6 5.6"/><path d="M16.5 19.5H20V16"/><path d="M20 19.5l-5.6-5.6"/><path d="M4 6h2.6L14.4 14"/><path d="M4 18h2.6l2.2-2.2"/><path d="M14.4 10l1.4-1.4"/></svg>',
+  repeat: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M17 3.5l3 3-3 3"/><path d="M20 6.5H7.5A4 4 0 0 0 3.5 10.5v.5"/><path d="M7 20.5l-3-3 3-3"/><path d="M4 17.5h12.5a4 4 0 0 0 4-4V13"/></svg>',
+  speed: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4 16.5a8 8 0 1 1 16 0"/><path d="M12 16.5l3.6-4.6"/></svg>',
+  eq: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 10v8"/><path d="M12 5v13"/><path d="M18 12v6"/></svg>',
+  heart: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"><path d="M12 19.5S5 15.2 5 10.6A3.6 3.6 0 0 1 12 8.6a3.6 3.6 0 0 1 7 2c0 4.6-7 8.9-7 8.9z"/></svg>',
+  heartOn: '<svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 19.5S5 15.2 5 10.6A3.6 3.6 0 0 1 12 8.6a3.6 3.6 0 0 1 7 2c0 4.6-7 8.9-7 8.9z"/></svg>',
+  plus: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M12 5.5v13M5.5 12h13"/></svg>',
+  timer: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="12" cy="13.5" r="6.5"/><path d="M12 10.5v3l2 1.2"/><path d="M9.5 3.5h5"/></svg>',
+  volume: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9.5h3L11.5 6v12L7 14.5H4z"/><path d="M15 9.5a4 4 0 0 1 0 5"/><path d="M17.6 7a7.5 7.5 0 0 1 0 10"/></svg>',
+  queue: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M4 6.5h16M4 12h16M4 17.5h9"/></svg>',
+  note: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="7" cy="17.5" r="2.5"/><circle cx="17.5" cy="15.5" r="2.5"/><path d="M9.5 17.5V6.8l10-2v10.7"/></svg>',
+  text: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><path d="M5 6.5h14M5 12h9M5 17.5h12"/></svg>'
+};
+function paintStageIcons() {
+  const map = {
+    stagePrev: "prev", stageNext: "next", stageShuffle: "shuffle", stageRepeat: "repeat",
+    stSpeed: "speed", stSound: "eq", stAdd: "plus", stSleep: "timer", stVol: "volume",
+    btnPrev: "prev", btnNext: "next"
+  };
+  Object.keys(map).forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.innerHTML = ICON[map[id]] || "";
+  });
+  const tIco = { queue: "queue", song: "note", lyric: "text" };
+  const tabs = document.querySelectorAll("#stageTabs .stageTab");
+  for (let i = 0; i < tabs.length; i++) {
+    const ico = tabs[i].querySelector(".stIco");
+    if (ico) ico.innerHTML = ICON[tIco[tabs[i].getAttribute("data-stab")] || "note"];
+  }
+  const bn = document.getElementById("bbNextBtn");
+  if (bn) bn.innerHTML = ICON.next;
+  _playState = null; /* 强制重画一次播放键图标 */
+  paintPlaySvgs();
+}
+let _playState = null;
+function paintPlaySvgs() {
+  const paused = !!audio.paused;
+  if (_playState === paused) return;
+  _playState = paused;
+  const g = ICON[paused ? "play" : "pause"];
+  if (UI.stagePlay) UI.stagePlay.innerHTML = g;
+  const b1 = document.getElementById("bbPlay");
+  if (b1) b1.innerHTML = g;
+  if (UI.btnPlay) UI.btnPlay.innerHTML = g;
+}
+
+function setStageTab(name) {
+  if (["song", "lyric", "queue"].indexOf(name) < 0) name = "song";
+  APP.stab = name;
+  const map = { song: "stagePaneSong", lyric: "stagePaneLyric", queue: "stagePaneQueue" };
+  Object.keys(map).forEach((k) => {
+    const el = document.getElementById(map[k]);
+    if (el) el.classList.toggle("on", k === name);
+  });
+  const tabs = document.querySelectorAll("#stageTabs .stageTab");
+  for (let i = 0; i < tabs.length; i++) {
+    tabs[i].classList.toggle("on", tabs[i].getAttribute("data-stab") === name);
+  }
+  if (name === "lyric") { _stLrcKey = ""; renderStageLyric(); }
+  if (name === "queue") { _stQKey = ""; renderStageQueue(); }
+}
+
+function renderStageLyric() {
+  const box = document.getElementById("stLrcBox");
+  if (!box || (APP.stab || "song") !== "lyric") return;
+  const t = findTrack(APP.curId);
+  if (!t) { box.innerHTML = ""; return; }
+  const lrc = Array.isArray(t.lrc) ? t.lrc : null;
+  if (!lrc || !lrc.length) {
+    if (_stLrcKey !== "none:" + t.id) {
+      _stLrcKey = "none:" + t.id;
+      box.innerHTML = '<div class="stLrcLine">' +
+        (t.lrcText ? "这首歌只有纯文本歌词，回主界面看完整版" : "还没有歌词，回播放页点「找歌词」") + "</div>";
+    }
+    return;
+  }
+  const cur = audio.currentTime - (APP.lrcOff || 0);
+  let idx = -1;
+  for (let i = 0; i < lrc.length; i++) { if (lrc[i].t <= cur + 0.05) idx = i; else break; }
+  const key = t.id + ":" + idx;
+  if (_stLrcKey === key) return;
+  _stLrcKey = key;
+  const from = Math.max(0, idx - 5);
+  const to = Math.min(lrc.length, idx + 9);
+  let html = "";
+  for (let i = from; i < to; i++) {
+    html += '<div class="stLrcLine' + (i === idx ? " on" : "") + '">' +
+      esc(lrc[i].text || "♪") + "</div>";
+  }
+  box.innerHTML = html;
+  const on = box.querySelector(".stLrcLine.on");
+  if (on && on.scrollIntoView) on.scrollIntoView({ block: "center" });
+}
+
+function renderStageQueue() {
+  const box = document.getElementById("stQueueBox");
+  if (!box || (APP.stab || "song") !== "queue") return;
+  const cur = findTrack(APP.curId);
+  let rest = [];
+  try { rest = upcomingList() || []; } catch (e) { rest = []; }
+  const key = (cur ? cur.id : "") + ":" + rest.length;
+  if (_stQKey === key) return;
+  _stQKey = key;
+  let html = "";
+  if (cur) {
+    html += '<div class="stQItem cur" data-id="' + cur.id + '">' +
+      (cur.coverUrl ? '<img src="' + esc(cur.coverUrl) + '" alt="" />' : '<span class="stQPh">♪</span>') +
+      '<div class="stQMain"><div class="stQName">' + esc(cur.name || "") + "</div>" +
+      '<div class="stQMeta">正在播放 · ' + esc(cur.artist || "") + "</div></div></div>";
+  }
+  html += rest.slice(0, 60).map((t) =>
+    '<div class="stQItem" data-id="' + t.id + '">' +
+    (t.coverUrl ? '<img src="' + esc(t.coverUrl) + '" alt="" />' : '<span class="stQPh">♪</span>') +
+    '<div class="stQMain"><div class="stQName">' + esc(t.name || "") + "</div>" +
+    '<div class="stQMeta">' + esc(t.artist || "") + (t.dur ? " · " + fmtTime(t.dur) : "") + "</div></div></div>"
+  ).join("");
+  if (!html) html = '<div class="stLrcLine" style="padding:20px 0">还没开始播放</div>';
+  box.innerHTML = html;
+  const rows = box.querySelectorAll(".stQItem");
+  for (let i = 0; i < rows.length; i++) {
+    rows[i].onclick = () => {
+      const id = rows[i].getAttribute("data-id");
+      if (id) { selectTrack(id, true); setStageTab("song"); }
+    };
+  }
+}
+
+function renderStageExtra() {
+  const st = UI.stage;
+  if (!st || st.classList.contains("hidden")) return;
+  renderStageLyric();
+  renderStageQueue();
+  const sh = document.getElementById("stageShuffle");
+  if (sh) sh.classList.toggle("on", !!APP.shuffle);
+  const rp = document.getElementById("stageRepeat");
+  if (rp) {
+    const m = Number(APP.repeat) || 0;
+    rp.classList.toggle("on", m !== 0);
+    rp.textContent = m === 2 ? "⟳¹" : "⟳";
+  }
+  const fav = document.getElementById("stFav");
+  if (fav) {
+    const t = findTrack(APP.curId);
+    const on = !!(t && t.fav);
+    fav.innerHTML = ICON[on ? "heartOn" : "heart"];
+    fav.classList.toggle("on", on);
+  }
+  paintPlaySvgs();
+  const sv = document.getElementById("stageVol");
+  if (sv && document.activeElement !== sv) sv.value = UI.vol ? Number(UI.vol.value) / 100 : audio.volume;
+  const saved = document.getElementById("stSpeed");
+  if (saved) saved.classList.toggle("on", Math.abs((audio.playbackRate || 1) - 1) > 0.01);
+}
+
+function renderBotBar() {
+  const bar = document.getElementById("botBar");
+  if (!bar) return;
+  const t = findTrack(APP.curId);
+  const stageOpen = !!(UI.stage && !UI.stage.classList.contains("hidden"));
+  const onHome = !!(UI.cardHome && !UI.cardHome.classList.contains("hidden"));
+  /* 播放页自身已有全套控制（封面/进度/三键/工具行），底部条只留给歌词页与歌单页，
+     否则两层播放控件叠在一起，还会盖住页面底部内容 */
+  const _pp = document.getElementById("ptabPlay");
+  const onPlayTab = !!(_pp && !_pp.classList.contains("hidden"));
+  /* 抽屉打开时也别露出来，否则会从抽屉底部透出来压住列表 */
+  const sheetOpen = !!document.querySelector(".sheet.on");
+  const show = !!t && !stageOpen && !onHome && !onPlayTab && !sheetOpen;
+  bar.classList.toggle("hidden", !show);
+  document.body.classList.toggle("hasBot", show);
+  if (!show) return;
+  const img = document.getElementById("bbCover");
+  if (img) {
+    if (t.coverUrl) {
+      if (img.getAttribute("src") !== t.coverUrl) img.src = t.coverUrl;
+    } else if (img.getAttribute("src")) {
+      img.removeAttribute("src");
+    }
+  }
+  const nameEl = document.getElementById("bbName");
+  if (nameEl) nameEl.textContent = biPretty(t.name) || t.name || "—";
+  const arEl = document.getElementById("bbArtist");
+  if (arEl) arEl.textContent = t.coverArtist || t.artist || "";
+  const d = audio.duration || 0;
+  const fill = document.getElementById("bbProgFill");
+  if (fill) fill.style.width = (d > 0 ? Math.min(100, (audio.currentTime / d) * 100) : 0) + "%";
+  paintPlaySvgs();
+  const key = t.id + ":" + (APP.curId === t.id);
+  if (_bbKey !== key) {
+    _bbKey = key;
+    let rest = [];
+    try { rest = upcomingList() || []; } catch (e) { rest = []; }
+    const nx = document.getElementById("bbNext");
+    if (nx) nx.textContent = rest.length && rest[0] ? "下一首 " + (rest[0].name || "") : "";
+    const cnt = document.getElementById("bbCount");
+    if (cnt) {
+      let all = [];
+      try { all = activeTracks() || []; } catch (e) { all = []; }
+      const i = all.findIndex((x) => x.id === APP.curId);
+      cnt.textContent = all.length ? ((i >= 0 ? i + 1 : 1) + "/" + all.length) : "0/0";
+    }
+  }
+}
+
+/* 绑定：三页签 / 更多 / 六键小工具 / 五键控制 / 底部条 */
+(function bindStageUI() {
+  const tabs = document.querySelectorAll("#stageTabs .stageTab");
+  for (let i = 0; i < tabs.length; i++) {
+    tabs[i].onclick = () => setStageTab(tabs[i].getAttribute("data-stab"));
+  }
+  const more = document.getElementById("stageMore");
+  if (more) more.onclick = () => {
+    const row = document.getElementById("stageMoreRow");
+    if (row) row.classList.toggle("on");
+  };
+  const sp = document.getElementById("stSpeed");
+  if (sp) sp.onclick = () => {
+    const a = document.getElementById("stageSpeedRow");
+    const b = document.getElementById("stageSpdCustom");
+    const on = a && a.classList.contains("show");
+    if (a) a.classList.toggle("show", !on);
+    if (b) b.classList.toggle("show", !on);
+    renderStage();
+  };
+  const sd = document.getElementById("stSound");
+  if (sd) sd.onclick = () => openSheet("sound");
+  const fav = document.getElementById("stFav");
+  if (fav) fav.onclick = () => {
+    if (!APP.curId) return;
+    toggleFav(APP.curId);
+    renderStageExtra();
+  };
+  const add = document.getElementById("stAdd");
+  if (add) add.onclick = () => { if (APP.curId) openChoose(APP.curId); };
+  const slp = document.getElementById("stSleep");
+  if (slp) slp.onclick = () => { const b = document.getElementById("btnSleep"); if (b) b.click(); };
+  const vol = document.getElementById("stVol");
+  if (vol) vol.onclick = () => {
+    const w = document.getElementById("stageVolWrap");
+    if (w) w.classList.toggle("hidden");
+    renderStageExtra();
+  };
+  const sVol = document.getElementById("stageVol");
+  if (sVol) sVol.oninput = () => {
+    if (UI.vol) UI.vol.value = String(Math.round(Number(sVol.value) * 100));
+    applyVol();
+  };
+  const shf = document.getElementById("stageShuffle");
+  if (shf) shf.onclick = () => {
+    const b = document.getElementById("btnShuffle");
+    if (b) { b.click(); renderStageExtra(); }
+  };
+  const rpt = document.getElementById("stageRepeat");
+  if (rpt) rpt.onclick = () => {
+    const b = document.getElementById("btnRepeat");
+    if (b) { b.click(); renderStageExtra(); }
+  };
+  const bar = document.getElementById("botBar");
+  if (bar) bar.onclick = (e) => {
+    if (e.target.closest("#bbPlay") || e.target.closest("#bbNextBtn")) return;
+    openStage();
+  };
+  const bp = document.getElementById("bbPlay");
+  if (bp) bp.onclick = (e) => { e.stopPropagation(); const b = document.getElementById("btnPlay"); if (b) b.click(); };
+  const bn = document.getElementById("bbNextBtn");
+  if (bn) bn.onclick = (e) => { e.stopPropagation(); const b = document.getElementById("btnNext"); if (b) b.click(); };
+  try { paintStageIcons(); } catch (e) {}
+  paintPlaySvgs();
+})();
+
+/* ===================== 系统返回键：逐层后退 ===================== */
+/* 安卓返回键 / 浏览器后退：关弹层 → 收全屏播放页 → 退选择模式 → 退房间 → 回首页 → 最后才退出 App。
+   做法是在历史栈里常驻一条「守卫」记录：只要不在首页就保证 canGoBack()=true，
+   返回键先被 popstate 吃掉用来退一层，退到首页时把守卫删掉，这时再按返回系统才会退出。 */
+var _backGuard = false, _selfPop = false, _selfPopTimer = 0, _inSheetOpen = false;
+
+function backMaskOn() { return !!UISTATE.sheet; }
+function backStageOn() { return !!(UI.stage && !UI.stage.classList.contains("hidden")); }
+function backConnOn() { return !!(UI.cardConn && !UI.cardConn.classList.contains("hidden")); }
+function backPlayerOn() { return !!(UI.cardPlayer && !UI.cardPlayer.classList.contains("hidden")); }
+function backHomeOn() { return !!(UI.cardHome && !UI.cardHome.classList.contains("hidden")); }
+function backPlsOn() { const el = document.getElementById("cardPls"); return !!(el && !el.classList.contains("hidden")); }
+function backLobbyOn() {
+  const b = document.getElementById("lobbyBox");
+  return !!(b && !b.classList.contains("hidden"));
+}
+function backAtRoot() {
+  return backHomeOn() && !backConnOn() && !backPlayerOn() && !backStageOn() && !backPlsOn()
+    && !backMaskOn() && !backLobbyOn() && !APP.sel && !APP.reorder;
+}
+/* 退一层：返回 true 表示这一下返回被内部消化掉了 */
+function backStep() {
+  /* 小菜单浮在抽屉/播放页上面：返回第一下先收它 */
+  if (closeMenus()) return true;
+  if (backMaskOn()) { closeSheets(); return true; }
+  if (backStageOn()) { closeStage(); return true; }
+  if (APP.sel) { setSel(false); return true; }
+  if (APP.reorder) { setReorder(false); return true; }
+  if (backLobbyOn()) {
+    try { closeLobbyClient(); } catch (e) { show(UI.lobbyBox, false); }
+    return true;
+  }
+  if (backPlsOn()) { goHome(); return true; }
+  if (backPlayerOn() || backConnOn()) {   // 房间内会先弹「确定退出房间」确认
+    goHome();
+    return true;
+  }
+  return false;
+}
+/* 原生 App 的返回键由 MainActivity 转进来（Capacitor 6 自己不管返回键，
+   不接管就是直接 finish 退回桌面）。返回 true = 这一下已经被界面吞掉，
+   原生那边就什么都不做；返回 false = 已经在首页，交给原生退到桌面。 */
+window.__nativeBack = function () {
+  try {
+    if (!isNativeApp()) return false;
+    /* 小菜单开着的时候，返回先把菜单收起来，别直接退一层界面（backStep 里统一处理） */
+    return !!backStep();
+  } catch (e) { return false; }
+};
+
+/* 回到首页后把守卫记录吃掉，让系统返回键恢复成「退出 App」 */
+function dropBackGuard() {
+  _backGuard = false;
+  _selfPop = true;
+  clearTimeout(_selfPopTimer);
+  _selfPopTimer = setTimeout(() => { _selfPop = false; }, 700);
+  try { history.back(); } catch (e) { _selfPop = false; }
+}
+function syncBackGuard() {
+  /* 原生 App：返回键直接由 MainActivity 转给 __nativeBack()，不再往 history 里塞守卫。
+     以前这套 popstate 守卫在 WebView 里收不到消息（原生根本没调 canGoBack），
+     守卫记录只会白占一条历史。 */
+  if (isNativeApp()) return;
+  if (backAtRoot()) { if (_backGuard) dropBackGuard(); return; }
+  if (_backGuard) return;
+  try { history.pushState({ duetBack: 1 }, ""); _backGuard = true; } catch (e) {}
+}
+window.addEventListener("popstate", () => {
+  if (_selfPop) { _selfPop = false; clearTimeout(_selfPopTimer); return; }   // 自己调 back() 引起的，忽略
+  _backGuard = false;
+  try { backStep(); } catch (e) {}
+  syncBackGuard();
+});

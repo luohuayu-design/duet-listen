@@ -13,5 +13,28 @@
   "icons": [
     { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
     { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" }
+  ],
+  "shortcuts": [
+    {
+      "name": "单机听歌",
+      "short_name": "单机听歌",
+      "description": "直接进入我的音乐",
+      "url": "./index.html?go=solo",
+      "icons": [{ "src": "icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "最近播放",
+      "short_name": "最近",
+      "description": "打开最近听过的歌",
+      "url": "./index.html?go=recent",
+      "icons": [{ "src": "icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    },
+    {
+      "name": "曲库体检",
+      "short_name": "体检",
+      "description": "检查重复、失效、缺歌词和封面",
+      "url": "./index.html?go=check",
+      "icons": [{ "src": "icon-192.png", "sizes": "192x192", "type": "image/png" }]
+    }
   ]
 }
