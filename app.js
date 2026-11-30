@@ -672,7 +672,7 @@ audio.setAttribute("playsinline", "true");
 try { APP.posterTpl = Number(localStorage.getItem("duet_poster_tpl_v1")) || 0; } catch (e) {}
 
 /* 版本号：每次发版都必须改这一行，设置里会显示，也方便确认是否更新成功 */
-const APP_VER = "1.40.0";
+const APP_VER = "1.41.0";
 window.APP_VER = APP_VER;
 
 /* ===== 连接诊断：保留最近 120 条事件，出问题时可以导出给开发者看 ===== */
@@ -4724,8 +4724,15 @@ function b64ToBytes(s) {
   return u;
 }
 
+/* 引用文件整首读取的账本：卡顿取证靠它判断「是不是我们自己抢了 I/O 和主线程」。
+   一次 refRead 会把几十 MB 分块（256KB/块）经 bridge 搬到 JS 再拼成 Blob，
+   期间大量 base64 解码与内存分配——正在播的歌要是这时候断粮，元凶就是我们自己。 */
+const IO = { busy: 0, n: 0, bytes: 0, lastAt: 0 };
+window.IO = IO;
+
 /* 通过原生插件把手机里的文件按块读成 Blob：只在内存里，不写 IDB */
 function refRead(uri) {
+  IO.busy++; IO.n++;
   return new Promise((resolve, reject) => {
     const job = "j" + Date.now() + "_" + Math.random().toString(36).slice(2);
     const parts = [];
@@ -4736,7 +4743,10 @@ function refRead(uri) {
       if (done) return;
       done = true;
       clean();
-      if (blob) resolve(blob); else reject(err || new Error("读取失败"));
+      IO.busy = Math.max(0, IO.busy - 1);
+      IO.lastAt = Date.now();
+      if (blob) { IO.bytes += blob.size || 0; resolve(blob); }
+      else reject(err || new Error("读取失败"));
     };
     Promise.all([
       FREF.addListener("refChunk", (d) => {
@@ -5862,6 +5872,14 @@ function applyPlSync(m) {
 const WARM = { el: null, url: "" };
 function warmTrack(t) {
   if (!t || !t.url || WARM.url === t.url) return;
+  /* 播放中不给「下一首」再建一个媒体元素。
+     Android WebView 里每个 audio 元素都要占一份媒体资源与音频输出通道，
+     正在播的那首会因此偶尔断粮（听感就是「放着放着顿一下」）。
+     本地 blob 切歌时现场 load 只要几十毫秒，不值当冒这个风险。
+     暂停/切歌后再补预热，状态显示照旧。 */
+  let playing = false;
+  try { playing = !!audio && !audio.paused && !!audio.src; } catch (e) {}
+  if (playing) return;
   WARM.url = t.url;
   if (!WARM.el) {
     try {
@@ -5983,7 +6001,11 @@ function ensureBuffer() {
     const plan = soloAhead();
     warmNextTrack();
     const second = plan[1];
-    if (second) {
+    /* 播放中不再预读第二首：那是几十 MB 的读盘 + base64 搬运，正好和播放抢资源。
+       暂停 / 切歌空窗时 ensureBuffer 会再被调一次，那时再备。 */
+    let playing = false;
+    try { playing = !!audio && !audio.paused; } catch (e) {}
+    if (second && !playing) {
       /* 等下一首就绪后再备第二首：不并发读文件，避免 I/O 抢道 */
       prepareTrack(plan[0]).then(() => {
         if (APP.curId === second.id) return;
@@ -10776,6 +10798,29 @@ document.addEventListener("visibilitychange", () => { if (document.hidden) saveP
 
 /* 播放失败时把原因显示出来，而不是静默 */
 function playSafe() {
+  /* 刚换源就 play：这时解码器常常还没吐出数据，播放一开始就断粮，
+     听感就是「切歌后先响一下、顿一下、再正常」。等 canplaythrough 或 1.2 秒再放，
+     本地 blob 通常几十毫秒就绪，几乎不影响切歌速度。 */
+  if (APP._pcWait) return;      /* 已在等这一首，别用第二次调用把它绕过去 */
+  if (Date.now() - (APP._loadTs || 0) < 3000 && audio.readyState < 4) {
+    APP._pcWait = 1;
+    let fired = false;
+    const go = () => {
+      if (fired) return;
+      fired = true;
+      APP._pcWait = 0;
+      if (APP.wantPlaying === false || !audio.paused) return;
+      playSafeNow();
+    };
+    try { audio.addEventListener("canplaythrough", go, { once: true }); } catch (e) {}
+    setTimeout(go, 1200);
+    armPlayWatchdog();
+    return;
+  }
+  playSafeNow();
+}
+function playSafeNow() {
+  if (APP.wantPlaying === false) return;
   const p = audio.play();
   armPlayWatchdog();
   if (!p || !p.catch) return;
@@ -11541,32 +11586,58 @@ function holdSpeed2x(on) {
   renderSpeed();
 }
 
-/* ===================== 卡顿取证（1.40.0） =====================
-   用户听到的「偶尔卡一下」，有一半不在我们的代码里：解码器起播、蓝牙耳机切采样率、
-   省电降频、存储读盘、系统音频线程被抢——这些优化不掉，只能先分清是谁。
-   以前只有一个「卡顿 N 次」的计数，什么都不知道。这里把每一次「时间轴明显停住」
-   连同当时的全部上下文记下来，诊断页直接看，不用用户做任何操作。
+/* ===================== 卡顿取证（1.41.0 改为「回看卡前状态」） =====================
+   1.40.0 的归因有个方法论错误：它在 timeupdate 迟到**之后**才采样，这时媒体元素
+   早就因为卡住而重新进入 LOADING（networkState=2），于是无论真因是什么，
+   都会被写成「数据还没读到」。用户看到的「音频数据没跟上」很可能就是这么来的。
 
-   判断口径：timeupdate 正常每 250ms 一拍；两拍之间多出来的时间就是被卡住的时间。
-   只统计「本来就该在播」的时段，暂停、切歌、seek 引起的不算。 */
+   现在改成滚动记录每一拍的正常状态（pre），卡顿时回看**最后一次正常 timeupdate**
+   时的缓冲余量：
+     · 卡前还有 3 秒以上缓冲 → 数据是够的，卡在解码/音频输出线程（系统级，网页层改不了）
+     · 卡前缓冲已经见底 → 真的是数据断粮
+   两者是完全不同的责任方，只有分清了才知道该修什么。 */
 const JANK = {
   list: [], n: 0, total: 0, max: 0, lastAt: 0,
-  tuLast: 0, ltMax: 0, ltN: 0,
+  tuLast: 0, ltMax: 0, ltN: 0, pre: null,
 };
 window.JANK = JANK;
 const JANK_GAP = 620;        // 间隔超过这个值才算一次可感知停顿
-function jankSnap(lost) {
-  const t = APP.curId ? findTrack(APP.curId) : null;
-  let buf = -1;
+function jankBuf() {
   try {
     const b = audio.buffered;
-    if (b && b.length) buf = Math.round((b.end(b.length - 1) - (audio.currentTime || 0)) * 10) / 10;
+    if (b && b.length) return Math.round((b.end(b.length - 1) - (audio.currentTime || 0)) * 10) / 10;
   } catch (e) {}
+  return -1;
+}
+/* 每一拍都记一份轻量状态：卡顿发生时它就是「卡前」的现场 */
+function jankSample() {
   return {
-    ms: lost,
-    at: Math.round(audio.currentTime || 0),
     rs: audio.readyState || 0,
     ns: audio.networkState || 0,
+    buf: jankBuf(),
+    ct: Math.round(audio.currentTime || 0),
+    at: Date.now(),
+  };
+}
+/* 我们自己在不在搬数据（引用文件整首读、封面抓取）。这是唯一「自己制造断粮」的嫌疑。 */
+function jankOurs() {
+  const io = window.IO;
+  if (!io) return 0;
+  const now = Date.now();
+  if (io.busy > 0) return 1;
+  return (io.lastAt && now - io.lastAt < 3000) ? 1 : 0;
+}
+function jankSnap(lost) {
+  const t = APP.curId ? findTrack(APP.curId) : null;
+  const now = jankSample();
+  return {
+    ms: lost,
+    at: now.ct,
+    rs: now.rs,
+    ns: now.ns,
+    buf: now.buf,                  // 卡顿「期间」的缓冲（多为 -1 或 0，参考价值低）
+    pre: JANK.pre || null,         // 卡顿「之前」的缓冲：真正的判据
+    io: jankOurs(),
     hid: document.hidden ? 1 : 0,
     /* 距上次换源 / seek / 自愈 多少秒：<5 秒说明是切歌或起播带来的，不算「放着放着卡」 */
     load: Math.round((Date.now() - (APP._loadTs || 0)) / 1000),
@@ -11575,7 +11646,6 @@ function jankSnap(lost) {
     web: (typeof NORM === "object" && NORM.ctx) ? 1 : 0,
     duck: APP.duck ? 1 : 0,
     rate: Math.round((audio.playbackRate || 1) * 100) / 100,
-    buf: buf,
     lt: Math.max(JANK.ltMax, MON.max),
     main: (MON.bigAt && Date.now() - MON.bigAt < 2500) ? MON.bigGap : 0,
     kind: t ? (t.blob ? "本地副本" : (t.ref ? "引用文件" : "链接")) : "—",
@@ -11584,11 +11654,20 @@ function jankSnap(lost) {
 /* 归因：把「这一下卡在哪」翻成人话，诊断格直接显示 */
 function jankWhy(o) {
   if (!o) return "";
+  const pre = o.pre || {};
   if (o.main > 120) return "界面主线程被占住 " + o.main + "ms：我们的渲染或别的任务在抢 CPU";
-  if (o.lt > 120) return "主线程被占住 " + o.lt + "ms：界面/其它任务在抢 CPU";
-  if (o.ns === 2) return "数据还没读到：存储或解码跟不上（不是界面问题）";
+  if (o.io) return "卡之前我们自己正在读文件：I/O 和内存分配把播放挤住了（可以改）";
+  /* 走 Web Audio（均衡/夜间）时，音频要多过一层实时图：Android WebView 上这一层
+     最容易在熄屏/省电时断供，而且用户自己能关掉验证。所以排在数据判断前面。 */
+  if (o.web) return "开着均衡/夜间：音频多过一层实时处理，卡在那一层（关掉试一次）";
+  if (pre.buf >= 3) {
+    return o.hid
+      ? "卡前还有 " + pre.buf + " 秒缓冲、当时在后台：系统压低了 WebView 的媒体线程"
+      : "卡前还有 " + pre.buf + " 秒缓冲却没出声：数据是够的，卡在解码/音频输出（系统级）";
+  }
+  if (pre.buf >= 0 && pre.buf < 0.6) return "卡前缓冲已见底（" + pre.buf + "s）：读盘或解码没跟上";
   if (o.rs < 3) return "解码器还没吐出数据：起播或切换音轨较慢";
-  if (o.web) return "音频走了系统处理层：关掉均衡/夜间后重开一次 App 可回直连";
+  if (o.ns === 2) return "卡的时候正在取数据（网络/存储慢）";
   if (o.rate !== 1) return "非原速播放（" + o.rate + "×）：额外跑了时间拉伸";
   if (o.load >= 0 && o.load < 6) return "刚换歌 " + o.load + " 秒，起播阶段本来就慢";
   if (o.hid) return "当时在后台：系统给 WebView 降了优先级";
@@ -11596,17 +11675,20 @@ function jankWhy(o) {
 }
 /* 暂停 / 换源 / seek 之后第一拍一定间隔很大，那不是卡顿，重置基准 */
 ["pause", "seeking", "loadstart", "emptied"].forEach((n) => {
-  audio.addEventListener(n, () => { JANK.tuLast = 0; });
+  audio.addEventListener(n, () => { JANK.tuLast = 0; JANK.pre = null; });
 });
 audio.addEventListener("timeupdate", () => {
   const now = performance.now();
   const gap = JANK.tuLast ? now - JANK.tuLast : 0;
   JANK.tuLast = now;
-  if (!gap || gap < JANK_GAP) return;
-  if (audio.paused || audio.ended || !audio.src || APP.wantPlaying === false) return;
+  if (audio.paused || audio.ended || !audio.src || APP.wantPlaying === false) {
+    JANK.pre = null;
+    return;
+  }
+  if (!gap || gap < JANK_GAP) { JANK.pre = jankSample(); return; }
   /* 正常一拍 250ms，多出来的才是卡住的时间 */
   const lost = Math.round(gap - 250);
-  if (lost < 350) return;
+  if (lost < 350) { JANK.pre = jankSample(); return; }
   JANK.n++;
   JANK.total += lost;
   if (lost > JANK.max) JANK.max = lost;
@@ -11615,8 +11697,11 @@ audio.addEventListener("timeupdate", () => {
   JANK.list.push(o);
   if (JANK.list.length > 12) JANK.list.shift();
   DIAG.push("卡顿", lost + "ms @" + o.at + "s · " + jankWhy(o) +
-    "（ready=" + o.rs + " 网络=" + o.ns + " 缓冲=" + o.buf + "s 换源=" + o.load + "s前）");
+    "（卡前缓冲=" + (o.pre ? o.pre.buf : -1) + "s ready=" + o.rs + " 网络=" + o.ns +
+    " 换源=" + o.load + "s前 自己读文件=" + (o.io ? "是" : "否") + "）");
+  JANK.pre = jankSample();
 });
+
 /* ===== 主线程有没有被占住 =====
    longtask 这条 API 在部分 WebView（以及 headless Chrome）里根本不派发——实测阻塞主线程
    900ms，观察器一条都收不到，拿它当判据会得出「主线程没问题」的错误结论。
@@ -15777,8 +15862,12 @@ function renderAudioDiag() {
       const J = window.JANK;
       if (!J || !J.n) return "听歌时真卡了一下就会记一条，带当时的解码/缓冲/主线程状态";
       const last = J.list[J.list.length - 1];
+      const why = jankWhy(last);
+      /* 归因里已经说了缓冲余量就不再重复；没说时补上，方便判断责任方 */
+      const preBuf = (last.pre && last.pre.buf >= 0 && why.indexOf("缓冲") < 0)
+        ? "（卡前缓冲 " + last.pre.buf + "s）" : "";
       return "上次 " + Math.round((Date.now() - J.lastAt) / 1000) + " 秒前停了 " +
-        (last.ms / 1000).toFixed(1) + " 秒 · " + jankWhy(last);
+        (last.ms / 1000).toFixed(1) + " 秒 · " + why + preBuf;
     })()) +
     netCell("倍速", speedText(effectiveSpeed()), Math.abs(effectiveSpeed() - 1) > 0.01 ? "warn" : "ok",
       Math.abs(effectiveSpeed() - 1) > 0.01 ? "非原速要多跑一层时间拉伸，低端机更吃力；听不出差别的话调回 1.0×" : "原速播放") +
