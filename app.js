@@ -672,7 +672,7 @@ audio.setAttribute("playsinline", "true");
 try { APP.posterTpl = Number(localStorage.getItem("duet_poster_tpl_v1")) || 0; } catch (e) {}
 
 /* 版本号：每次发版都必须改这一行，设置里会显示，也方便确认是否更新成功 */
-const APP_VER = "1.44.0";
+const APP_VER = "1.45.0";
 window.APP_VER = APP_VER;
 
 /* ===== 连接诊断：保留最近 120 条事件，出问题时可以导出给开发者看 ===== */
@@ -8893,52 +8893,88 @@ function lyricCandidates(name, artistHint) {
     });
   };
   const artists = brs.filter((s) => s && s.length <= 20 && !isVerWord(s));
-  if (artists.length) push(base, artists[0]);
-  const parts = lrcSplitParts(base);
-  if (parts) {
-    const put2 = (a, b) => {
-      /* 「歌名」通常比「歌手」长：让长的那个先当歌名，减少一次反向搜索 */
-      if (a.length >= b.length) { push(a, b); push(b, a); }
-      else { push(b, a); push(a, b); }
-    };
-    if (parts.length === 2) {
-      put2(parts[0], parts[1]);
-    } else {
-      push(parts[1], parts[0]);
-      push(parts[2], parts[1]);
-      push(parts[0], parts[1]);
-      push(parts[1], parts[2]);
-    }
-  }
-  push(noFeat || base, "");
-  push(base, "");
-  /* 歌曲自带的歌手是最可信的一条线索：把「歌名 + 它」插到最前面先搜 */
   const hint = String(artistHint || "").trim();
-  if (hint && hint.length <= 24 && !isVerWord(hint) && /[\u4e00-\u9fa5A-Za-z0-9]/.test(hint)) {
-    const head = [];
-    const seen2 = Object.create(null);
-    const put = (title) => {
-      const tt = String(title || "").trim();
-      if (!tt || tt.length > 80) return;
-      [false, true].forEach((simp) => {
-        const t2 = simp ? toSimp(tt) : tt, a2 = simp ? toSimp(hint) : hint;
-        const key = (t2 + "|" + a2).toLowerCase();
-        if (key in seen2) return;
-        seen2[key] = 1;
-        head.push({ title: t2, artist: a2 });
-      });
-    };
-    put(noFeat || base);
-    if (base !== (noFeat || base)) put(base);
-    out.forEach((c) => {
-      const k = (c.title + "|" + c.artist).toLowerCase();
-      if (k in seen2) return;
-      seen2[k] = 1;
-      head.push(c);
+  const hintOk = !!hint && hint.length <= 24 && !isVerWord(hint) && /[\u4e00-\u9fa5A-Za-z0-9]/.test(hint);
+
+  /* 先按「可信度」攒段对，再排一次序。以前是边算边 push，顺序被「谁更长」决定，
+     所以「歌名 - 歌手」这种反过来写的文件名，正确的那一对经常排在后面被搜完名额挤掉。 */
+  const pairs = [];
+  const addPair = (title, artist, w) => {
+    const tt = String(title || "").trim(), aa = String(artist || "").trim();
+    if (!tt || tt.length > 80) return;
+    for (let i = 0; i < pairs.length; i++) {
+      if (pairs[i].title.toLowerCase() === tt.toLowerCase() &&
+        pairs[i].artist.toLowerCase() === aa.toLowerCase()) {
+        if (w > pairs[i].w) pairs[i].w = w;
+        return;
+      }
+    }
+    pairs.push({ title: tt, artist: aa, w: w });
+  };
+
+  const parts = lrcSplitParts(base);
+  /* 用歌手线索认领段位：跟自带歌手最像的那一段就是歌手。
+     认领到了方向就确定了，不再靠长度猜——「歌名 - 歌手」就是靠这一步不再搜空。 */
+  let who = -1;
+  if (hintOk && parts && parts.length) {
+    let bv = 0;
+    parts.forEach((s, i) => {
+      const v = lrcArtistSim(s, hint);
+      if (v > bv) { bv = v; who = i; }
     });
-    return head.slice(0, 12);
+    if (bv < 0.5) who = -1;
   }
-  return out.slice(0, 10);
+  if (parts && parts.length === 2) {
+    const other = who >= 0 ? 1 - who : (parts[0].length >= parts[1].length ? 0 : 1);
+    if (who >= 0) {
+      addPair(parts[other], parts[who], 10);      /* 认领成功：方向确定 */
+    } else {
+      addPair(parts[other], parts[1 - other], 8); /* 猜的：长的先当歌名 */
+      addPair(parts[1 - other], parts[other], 7); /* 反过来也一定要试 */
+    }
+    /* 自带歌手比文件名里那段更可信：切出来的歌名 + 自带歌手，最优先 */
+    if (hintOk) addPair(parts[other], hint, 12);
+  } else if (parts) {
+    /* 三段（「歌手 - 专辑 - 歌名」居多）：中段当专辑，两头各配一次 */
+    addPair(parts[1], parts[0], 7);
+    addPair(parts[2], parts[1], 6);
+    addPair(parts[0], parts[1], 5);
+    addPair(parts[2], parts[0], 5);
+    addPair(parts[1], parts[2], 4);
+    if (hintOk) addPair(parts[2], hint, 9);
+  }
+  /* 有些曲库不用破折号，直接拿空格隔（「周杰伦 十年」）。有歌手线索时把那段剥掉，
+     剩下的当歌名——只有跟自带歌手对得上才动手，免得把「Love Story」这种歌名切坏 */
+  if (!parts && hintOk) {
+    const toks = base.split(/\s+/).filter(Boolean);
+    let cut = null;
+    for (let len = Math.min(3, toks.length - 1); len >= 1 && !cut; len--) {
+      for (let i = 0; i + len <= toks.length; i++) {
+        const seg = toks.slice(i, i + len).join(" ");
+        if (lrcArtistSim(seg, hint) >= 0.7) {
+          const rest = toks.slice(0, i).concat(toks.slice(i + len)).join(" ").trim();
+          if (rest && rest.length >= 1) cut = rest;
+          break;
+        }
+      }
+    }
+    if (cut) addPair(cut, hint, 13);
+  }
+  /* 【歌手】歌名 / 歌名【歌手】 */
+  if (artists.length) {
+    addPair(base, artists[0], 6);
+    addPair((parts && parts[parts.length - 1]) || base, artists[0], 7);
+  }
+  /* 只有歌名、没有歌手 */
+  if (hintOk) addPair(noFeat || base, hint, 8);
+  addPair(noFeat || base, "", 4);
+  /* 整串当歌名：只有「歌名本来就带破折号」才用得上，放最后 */
+  if (base !== (noFeat || base)) addPair(base, hintOk ? hint : "", 3);
+  else addPair(base, "", 2);
+
+  pairs.sort((x, y) => y.w - x.w);
+  pairs.forEach((p) => push(p.title, p.artist));
+  return out.slice(0, 14);
 }
 
 function fetchJsonRes(url, ms) {
@@ -9010,15 +9046,17 @@ function lrcScoreOf(item, cand, dur) {
   let as = cand.artist ? lrcArtistSim(item.artistName, cand.artist) : 0.5;
   /* 文件名顺序猜错时（歌名-歌手 / 歌手-歌名 都试过），把歌名和歌手交换再算一次，
      否则明明搜到的是同一首歌，也会因为角色对调被判 0 分 */
+  let flipped = false;
   if (cand.artist) {
     const ts2 = lrcSim(item.trackName, cand.artist);
     const as2 = lrcArtistSim(item.artistName, cand.title);
-    if (ts2 * 0.65 + as2 * 0.35 > ts * 0.65 + as * 0.35) { ts = ts2; as = as2; }
+    if (ts2 * 0.65 + as2 * 0.35 > ts * 0.65 + as * 0.35) { ts = ts2; as = as2; flipped = true; }
   }
   if (ts < 0.62) return 0;
   /* 候选里有歌手、结果里也有歌手，但明显不是同一个人 → 直接 0
-     （「歌词配到别人版本」的主因：同名不同歌手、群星翻唱、纯伴奏） */
-  if (cand.artist && lrcArtistCheck(item, cand.artist) < 0) return 0;
+     （「歌词配到别人版本」的主因：同名不同歌手、群星翻唱、纯伴奏）
+     注意用「对齐后」的 as：角色对调过时，cand.artist 其实是歌名，再拿它比歌手必然判错 */
+  if (cand.artist && (flipped ? as < 0.3 : lrcArtistCheck(item, cand.artist) < 0)) return 0;
   let ds = 0.5;
   const d0 = Number(dur) || 0, d1 = Number(item.duration) || 0;
   if (d0 > 0 && d1 > 0) {
@@ -9067,12 +9105,28 @@ function lrcNormItem(source, title, artist, dur, syncedText, plainText) {
   };
 }
 
-/* 搜歌词框里「歌手 - 歌名」写法也能拆开 */
-function lrcParseQuery(q) {
+/* 把搜索框里的一整串拆成「歌名 + 歌手」。坑在顺序：曲库里既有「歌手 - 歌名」也有
+   「歌名 - 歌手」，靠长度猜谁是谁必然有一半猜反，猜反的那一半会整页搜空。
+   所以这里不猜死——有歌手线索（歌曲自带歌手 / 歌手框）就按「哪段更像这个歌手」定方向，
+   没有线索就把两种顺序都返回，让上层两个都搜一遍。 */
+function lrcQueryPairs(q, hint) {
   const s = String(q || "").trim();
-  const m = s.match(/^(.{1,40}?)\s+[-–—]\s+(.+)$/);
-  if (m) return { artist: m[1].trim(), title: m[2].trim() };
-  return { artist: "", title: s };
+  const h = String(hint || "").trim();
+  const m = s.match(/^(.{1,40}?)\s+[-–—－]\s+(.+)$/) || s.match(/^(.{1,40}?)[-–—－](.+)$/);
+  if (!m) return [{ title: s, artist: h }];
+  const a = m[1].trim(), b = m[2].trim();
+  if (!a || !b) return [{ title: s, artist: h }];
+  if (h) {
+    const va = lrcArtistSim(a, h), vb = lrcArtistSim(b, h);
+    /* 有一段明显更像歌手：它就是歌手，另一段是歌名；两种都留着，像的那条排前面 */
+    const p1 = vb > va ? { title: a, artist: b } : { title: b, artist: a };
+    const p2 = vb > va ? { title: b, artist: a } : { title: a, artist: b };
+    return [p1, p2];
+  }
+  /* 没有歌手线索：两种顺序都搜（歌名通常更长，长的排前面只为了快点命中） */
+  return a.length >= b.length
+    ? [{ title: a, artist: b }, { title: b, artist: a }]
+    : [{ title: b, artist: a }, { title: a, artist: b }];
 }
 
 async function lrcSrcLrclib(title, artist) {
@@ -9091,10 +9145,15 @@ async function lrcSrcLrclib(title, artist) {
   const u1 = "https://lrclib.net/api/search?track_name=" + encodeURIComponent(title) +
     (artist ? "&artist_name=" + encodeURIComponent(artist) : "");
   add(await lrcSearchOnce(u1));
-  if (!out.length) {
+  /* 两个字段是「各自模糊匹配」，歌名歌手写反了照样能返回一堆不相干的。
+     所以不能只看「有没有结果」，要看「有没有像这首歌的」；不像就补全文搜索。
+     以前这一步只在 0 条时才走，反序时返回一堆无关结果 → 直接卡死，一条也搜不到。 */
+  const like = () => out.some((x) => lrcSim(x.trackName, title) >= 0.62);
+  if (!like()) {
     const q = (title + " " + artist).trim();
     add(await lrcSearchOnce("https://lrclib.net/api/search?q=" + encodeURIComponent(q)));
   }
+  if (!like()) add(await lrcSearchOnce("https://lrclib.net/api/search?q=" + encodeURIComponent(title)));
   return out;
 }
 
@@ -9190,13 +9249,25 @@ async function matchLyricForTrack(t) {
   const consider = (arr, cand) => {
     (arr || []).forEach((item) => take(item, cand));
   };
-  /* 1) LRCLIB：按候选逐个搜（最多 6 个，兼顾速度） */
+  /* 1) LRCLIB：按候选逐个搜。繁简两种写法在 normTxt 下 key 相同，合并成一条，
+     否则「繁 + 简」两份候选会把搜索名额吃掉一半，真正该搜的排在后面被挤掉 */
   let tried = 0;
+  const doneKey = Object.create(null);
   for (const c of cands) {
-    if (tried >= 6) break;
+    const ck = normTxt(c.title) + "|" + normTxt(c.artist);
+    if (doneKey[ck]) continue;
+    doneKey[ck] = 1;
+    if (tried >= 9) break;
     tried++;
-    consider(await lrcSrcLrclib(c.title, c.artist), c);
+    const arr = await lrcSrcLrclib(c.title, c.artist);
+    consider(arr, c);
     if (bs >= 0.9) break;
+    /* 繁体查询没命中就换简体再搜一次（同一条候选，不额外占名额） */
+    const st = toSimp(c.title), sa = toSimp(c.artist);
+    if ((st !== c.title || sa !== c.artist) && !arr.some((x) => lrcSim(x.trackName, c.title) >= 0.62)) {
+      consider(await lrcSrcLrclib(st, sa), { title: st, artist: sa });
+      if (bs >= 0.9) break;
+    }
   }
   /* 2) LRCLIB 没找到高分版本时，再问 lyrics.ovh / Lyrist 两个纯文本源（试前 2 个带歌手的候选） */
   if (!best || bs < 0.9) {
@@ -9301,27 +9372,48 @@ async function runLrcSearch() {
   APP.lrcArtist = filter;
   /* 注意：这里不写 localStorage —— 填进来的可能是「这首歌的歌手」，
      存成全局偏好会把下一首（歌手不同）搜空。只有用户自己敲字才持久化。 */
-  const pq = lrcParseQuery(rawQ);
-  const title = pq.title || rawQ;
-  const artist = filter || pq.artist || (t ? String(t.artist || "").trim() : "");
+  /* 歌手线索：歌手框 > 歌曲自带歌手。用它认领「哪段是歌手」，反着写的文件名才不会搜空 */
+  const hint = filter || (t ? String(t.artist || "").trim() : "");
+  const pairs = lrcQueryPairs(rawQ, hint);
+  const title = pairs[0].title || rawQ;
   const seq = ++_lrcSearchSeq;
   renderLrcResults([], "正在多源搜索「" + title + "」…", "warn");
   const wrap = $("#lrcSearchProg"), bar = $("#lrcSearchProgBar");
   if (wrap) wrap.classList.remove("hidden");
   if (bar) bar.style.width = "35%";
+  /* 两种顺序都搜一遍再合并去重：文件名叫「歌手-歌名」还是「歌名-歌手」都能命中 */
   let list = [];
-  try { list = await lrcSearchAllSources(title, artist); } catch (e) {}
+  try {
+    const res = await Promise.all(pairs.map((p) => lrcSearchAllSources(p.title, p.artist).catch(() => [])));
+    const seen = Object.create(null);
+    res.forEach((arr) => (arr || []).forEach((x) => {
+      const text = String(x.syncedLyrics || x.plainLyrics || "").trim();
+      if (!text) return;
+      const k = (normTxt(x.trackName) + "|" + normTxt(x.artistName) + "|" + normTxt(text).slice(0, 60)).toLowerCase();
+      if (seen[k]) return;
+      seen[k] = 1;
+      list.push(x);
+    }));
+  } catch (e) {}
   if (seq !== _lrcSearchSeq) return;
   if (bar) bar.style.width = "100%";
   setTimeout(() => { if (wrap && seq === _lrcSearchSeq) wrap.classList.add("hidden"); }, 500);
   const dur = t ? (Number(t.dur) || 0) : 0;
   const scored = [];
   (list || []).forEach((x) => {
-    if (artist && lrcArtistSim(x.artistName || "", artist) < 0.42) return;
-    let s = lrcScoreOf(x, { title, artist }, dur);
-    if (!s) s = lrcSim(x.trackName, title) * 0.8;
+    /* 每条结果按每一种顺序各打一次分，取最高——顺序猜错也只是低分，不会整页消失 */
+    let s = 0;
+    pairs.forEach((p) => {
+      let v = lrcScoreOf(x, { title: p.title, artist: p.artist }, dur);
+      if (!v) v = lrcSim(x.trackName, p.title) * 0.8;
+      if (!v) return;
+      if (x.syncedLyrics) v = Math.min(1, v + 0.05);
+      if (v > s) s = v;
+    });
     if (!s) return;
-    if (x.syncedLyrics) s = Math.min(1, s + 0.05);
+    /* 歌手对不上只降权，不再直接丢掉：以前这里是硬 return，
+       歌手框里填的是「歌名」时（顺序反了）会把整页结果全过滤成空白 */
+    if (filter && x.artistName && lrcArtistSim(x.artistName, filter) < 0.42) s *= 0.55;
     scored.push({ x, score: s });
   });
   scored.sort((a, b) => b.score - a.score ||
