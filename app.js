@@ -672,7 +672,7 @@ audio.setAttribute("playsinline", "true");
 try { APP.posterTpl = Number(localStorage.getItem("duet_poster_tpl_v1")) || 0; } catch (e) {}
 
 /* 版本号：每次发版都必须改这一行，设置里会显示，也方便确认是否更新成功 */
-const APP_VER = "1.43.0";
+const APP_VER = "1.44.0";
 window.APP_VER = APP_VER;
 
 /* ===== 连接诊断：保留最近 120 条事件，出问题时可以导出给开发者看 ===== */
@@ -8863,8 +8863,10 @@ function lrcSplitParts(s) {
   return parts.length === 2 || parts.length === 3 ? parts : null;
 }
 
-/* 从文件名生成多个「歌名+歌手」候选：01.、艺人-歌名、歌名-艺人、【歌手】、括号版本词、feat.、繁简体 */
-function lyricCandidates(name) {
+/* 从文件名生成多个「歌名+歌手」候选：01.、艺人-歌名、歌名-艺人、【歌手】、括号版本词、feat.、繁简体
+   artistHint：歌曲自带的歌手（媒体库扫描 / 文件标签 / 手填）。有它的时候，「歌名+这个歌手」
+   会被排到最前面——文件名里没有歌手时，只按歌名搜就会撞到同名不同人的版本。 */
+function lyricCandidates(name, artistHint) {
   const raw = String(name || "").replace(/\.(mp3|m4a|aac|flac|wav|ogg|oga|opus|wma|ape|mka|amr|mp4)$/i, "").trim();
   const brs = [];
   const base = raw
@@ -8910,6 +8912,32 @@ function lyricCandidates(name) {
   }
   push(noFeat || base, "");
   push(base, "");
+  /* 歌曲自带的歌手是最可信的一条线索：把「歌名 + 它」插到最前面先搜 */
+  const hint = String(artistHint || "").trim();
+  if (hint && hint.length <= 24 && !isVerWord(hint) && /[\u4e00-\u9fa5A-Za-z0-9]/.test(hint)) {
+    const head = [];
+    const seen2 = Object.create(null);
+    const put = (title) => {
+      const tt = String(title || "").trim();
+      if (!tt || tt.length > 80) return;
+      [false, true].forEach((simp) => {
+        const t2 = simp ? toSimp(tt) : tt, a2 = simp ? toSimp(hint) : hint;
+        const key = (t2 + "|" + a2).toLowerCase();
+        if (key in seen2) return;
+        seen2[key] = 1;
+        head.push({ title: t2, artist: a2 });
+      });
+    };
+    put(noFeat || base);
+    if (base !== (noFeat || base)) put(base);
+    out.forEach((c) => {
+      const k = (c.title + "|" + c.artist).toLowerCase();
+      if (k in seen2) return;
+      seen2[k] = 1;
+      head.push(c);
+    });
+    return head.slice(0, 12);
+  }
   return out.slice(0, 10);
 }
 
@@ -8944,25 +8972,63 @@ function lrcSim(a, b) {
   return simRatio(x, y);
 }
 
+/* 拼音比对：只认「完全相同」或「一方包含另一方」，不做部分相似——
+   拼音的字符级重合没有意义（wangxinling 和 guangliang 会撞一堆字母） */
+function lrcPySim(a, b) {
+  try {
+    if (typeof PY_DICT === "undefined" || !PY_DICT || typeof pyOf !== "function") return 0;
+    const x = pyOf(a).full.replace(/\s+/g, ""), y = pyOf(b).full.replace(/\s+/g, "");
+    if (!x || !y) return 0;
+    if (x === y) return 1;
+    if (x.length >= 4 && y.length >= 4 && (x.indexOf(y) >= 0 || y.indexOf(x) >= 0)) return 0.85;
+    return 0;
+  } catch (e) { return 0; }
+}
+
+/* 歌手相似度：先按字面，字面对不上再看拼音（光良 / Guang Liang） */
+function lrcArtistSim(a, b) {
+  const s = lrcSim(a, b);
+  if (s >= 0.55) return s;
+  return Math.max(s, lrcPySim(a, b));
+}
+
+/* 歌手是否对得上：1 相符 / 0 说不清（两边缺一边）/ -1 明显是别人
+   同名不同人的版本（原唱/翻唱/群星/伴奏）就是靠这一条挡掉的 */
+function lrcArtistCheck(item, artist) {
+  const a = String(artist || "").trim();
+  const ia = String((item && item.artistName) || "").trim();
+  if (!a || !ia) return 0;
+  const s = lrcArtistSim(ia, a);
+  if (s >= 0.55) return 1;
+  if (s < 0.3) return -1;
+  return 0;
+}
+
 /* 歌名像不像（0~1，低于 0.62 直接不算）+ 歌手 + 时长接近程度，综合打分 */
 function lrcScoreOf(item, cand, dur) {
   let ts = lrcSim(item.trackName, cand.title);
-  let as = cand.artist ? lrcSim(item.artistName, cand.artist) : 0.5;
+  let as = cand.artist ? lrcArtistSim(item.artistName, cand.artist) : 0.5;
   /* 文件名顺序猜错时（歌名-歌手 / 歌手-歌名 都试过），把歌名和歌手交换再算一次，
      否则明明搜到的是同一首歌，也会因为角色对调被判 0 分 */
   if (cand.artist) {
     const ts2 = lrcSim(item.trackName, cand.artist);
-    const as2 = lrcSim(item.artistName, cand.title);
+    const as2 = lrcArtistSim(item.artistName, cand.title);
     if (ts2 * 0.65 + as2 * 0.35 > ts * 0.65 + as * 0.35) { ts = ts2; as = as2; }
   }
   if (ts < 0.62) return 0;
+  /* 候选里有歌手、结果里也有歌手，但明显不是同一个人 → 直接 0
+     （「歌词配到别人版本」的主因：同名不同歌手、群星翻唱、纯伴奏） */
+  if (cand.artist && lrcArtistCheck(item, cand.artist) < 0) return 0;
   let ds = 0.5;
   const d0 = Number(dur) || 0, d1 = Number(item.duration) || 0;
   if (d0 > 0 && d1 > 0) {
     const diff = Math.abs(d1 - d0);
     ds = diff <= 2 ? 1 : diff <= 8 ? 0.75 : diff <= 20 ? 0.4 : 0;
   }
-  let s = ts * 0.5 + as * 0.3 + ds * 0.2;
+  /* 有歌手：歌名 45% + 歌手 35% + 时长 20%；没歌手：歌手这 35% 分不给，靠歌名和时长 */
+  let s = cand.artist
+    ? (ts * 0.45 + as * 0.35 + ds * 0.2)
+    : (ts * 0.55 + ds * 0.25 + 0.1);
   if (item.syncedLyrics) s += 0.06;
   if (item.instrumental) s -= 0.4;
   if (!item.syncedLyrics && !item.plainLyrics) s = 0;
@@ -9050,7 +9116,7 @@ async function lrcSrcOvh(title, artist) {
     const key = (p.title + "|" + p.artist).toLowerCase();
     if (seen[key]) continue;
     seen[key] = 1;
-    if (artist && lrcSim(p.artist, artist) < 0.42) continue;
+    if (artist && lrcArtistSim(p.artist, artist) < 0.42) continue;
     const r = await fetchJsonRes("https://api.lyrics.ovh/v1/" +
       encodeURIComponent(p.artist) + "/" + encodeURIComponent(p.title), 8000);
     if (!r.ok || !r.data || !r.data.lyrics) continue;
@@ -9093,21 +9159,38 @@ async function lrcSearchAllSources(title, artist) {
   return out;
 }
 
-/* 为一首歌找最合适的歌词：逐个候选搜，按歌名/歌手/时长综合挑，最后关键词兜底 */
+/* 为一首歌找最合适的歌词：候选逐个搜，按歌名 / 歌手 / 时长综合挑，最后关键词兜底。
+   歌手优先用歌曲自带的（媒体库扫描 / 文件标签 / 手填），文件名里没写歌手也能对上人；
+   歌手对不上的版本一律不收，实在一个都收不到才退一步按「歌名 + 时长」硬凑。 */
 async function matchLyricForTrack(t) {
   if (!t) return null;
-  const cands = lyricCandidates(t.name);
+  const hint = String(t.artist || "").trim();
+  const cands = lyricCandidates(t.name, hint);
   if (!cands.length) return null;
+  /* 拼音词典是懒加载的：这里顺手催一下，后面的歌（批量补歌词）就能用上拼音比对 */
+  try { if (!PY_DICT && typeof loadPyDict === "function") loadPyDict(); } catch (e) {}
   const dur = Number(t.dur) || (t.id === APP.curId ? Number(audio.duration) || 0 : 0) || 0;
-  let best = null, bs = 0;
-  const consider = (arr, cand) => {
-    (arr || []).forEach((item) => {
-      if (!item || !item.trackName) return;
-      const s = lrcScoreOf(item, cand, dur);
-      if (s > bs) { bs = s; best = item; }
-    });
+  let best = null, bs = 0;      /* 歌手对得上（或判断不了）的最佳 */
+  let loose = null, ls = 0;     /* 歌手对不上、但歌名和时长特别硬的最佳 */
+  const take = (item, cand) => {
+    if (!item || !item.trackName) return;
+    const s = lrcScoreOf(item, cand, dur);
+    if (!s) return;
+    if (hint) {
+      const v = lrcArtistCheck(item, hint);
+      if (v < 0) {
+        /* 歌手明确对不上：不进正选，只留个兜底候选 */
+        if (s > ls) { ls = s; loose = item; }
+        return;
+      }
+      if (v > 0) { const s2 = Math.min(1, s + 0.06); if (s2 > bs) { bs = s2; best = item; } return; }
+    }
+    if (s > bs) { bs = s; best = item; }
   };
-  /* 1) LRCLIB：按文件名生成的候选逐个搜（最多 6 个，兼顾速度） */
+  const consider = (arr, cand) => {
+    (arr || []).forEach((item) => take(item, cand));
+  };
+  /* 1) LRCLIB：按候选逐个搜（最多 6 个，兼顾速度） */
   let tried = 0;
   for (const c of cands) {
     if (tried >= 6) break;
@@ -9148,10 +9231,13 @@ async function matchLyricForTrack(t) {
       if (bs >= 0.9) break;
     }
   }
-  if (!best || bs < LRC_MIN_SCORE) return null;
-  const text = String(best.syncedLyrics || best.plainLyrics || "").trim();
+  let pick = null, score = 0, isLoose = false;
+  if (best && bs >= LRC_MIN_SCORE) { pick = best; score = bs; }
+  else if (loose && ls >= 0.8) { pick = loose; score = ls; isLoose = true; }
+  if (!pick) return null;
+  const text = String(pick.syncedLyrics || pick.plainLyrics || "").trim();
   if (!text) return null;
-  return { text, synced: !!best.syncedLyrics, item: best, score: bs };
+  return { text, synced: !!pick.syncedLyrics, item: pick, score, loose: isLoose };
 }
 
 /* ---------- 歌词搜索抽屉：多源结果 + 歌手过滤 ---------- */
@@ -9191,7 +9277,9 @@ function openLrcSheet() {
   const q = $("#lrcQ");
   if (q) q.value = t ? biPretty(t.name) : "";
   const a = $("#lrcArtist");
-  if (a) a.value = APP.lrcArtist || "";
+  /* 默认填当前这首歌自己的歌手（媒体库/标签/手填），搜索就能带上歌手；
+     这首歌没有歌手信息时才用上次手动填的过滤词 */
+  if (a) a.value = (t && String(t.artist || "").trim()) || APP.lrcArtist || "";
   const nm = $("#lrcCurName");
   if (nm) nm.textContent = t ? "当前歌曲：" + biPretty(t.name) : "先点一首歌，再搜歌词";
   const tag = $("#lrcCurTag");
@@ -9211,10 +9299,11 @@ async function runLrcSearch() {
   if (!rawQ) { setLrcSearchStatus("先输入歌名再搜索", "warn"); return; }
   const filter = String((aEl && aEl.value) || "").trim();
   APP.lrcArtist = filter;
-  try { localStorage.setItem(LRC_ARTIST_KEY, filter); } catch (e) {}
+  /* 注意：这里不写 localStorage —— 填进来的可能是「这首歌的歌手」，
+     存成全局偏好会把下一首（歌手不同）搜空。只有用户自己敲字才持久化。 */
   const pq = lrcParseQuery(rawQ);
   const title = pq.title || rawQ;
-  const artist = filter || pq.artist || "";
+  const artist = filter || pq.artist || (t ? String(t.artist || "").trim() : "");
   const seq = ++_lrcSearchSeq;
   renderLrcResults([], "正在多源搜索「" + title + "」…", "warn");
   const wrap = $("#lrcSearchProg"), bar = $("#lrcSearchProgBar");
@@ -9228,7 +9317,7 @@ async function runLrcSearch() {
   const dur = t ? (Number(t.dur) || 0) : 0;
   const scored = [];
   (list || []).forEach((x) => {
-    if (artist && lrcSim(x.artistName || "", artist) < 0.42) return;
+    if (artist && lrcArtistSim(x.artistName || "", artist) < 0.42) return;
     let s = lrcScoreOf(x, { title, artist }, dur);
     if (!s) s = lrcSim(x.trackName, title) * 0.8;
     if (!s) return;
@@ -9279,7 +9368,8 @@ async function runLrcBest() {
   if (!hit) { setLrcSearchStatus("没找到合适的歌词；换歌名或选手动 .lrc", "err"); return; }
   if (applyLrcHit(t, hit.text, hit.synced, false)) {
     setLrcSearchStatus("已用「" + (hit.item.trackName || t.name) + "」的" +
-      (hit.synced ? "滚动" : "纯文本") + "歌词（对方也会看到）", "ok");
+      (hit.synced ? "滚动" : "纯文本") + "歌词（对方也会看到）" +
+      (hit.loose ? "｜歌手没对上，是按歌名 + 时长挑的，核对一下" : ""), hit.loose ? "warn" : "ok");
     renderLrcResults(_lrcHits, "已套用最佳结果，也可以继续从下面挑别的", "ok");
     closeSheets();
   }
@@ -10288,50 +10378,10 @@ const COVER_Q = [];
 const _coverQueued = Object.create(null);
 let _coverBusy = 0;
 
-/* 台区/美区曲库常混用繁体，做一份常用「繁 → 简」映射，只用于匹配歌名 */
-const T2S_PAIRS = ("來来 見见 記记 這这 說说 愛爱 時时 後后 聽听 裡里 裏里 麼么 無无 與与 為为 夢梦 長长 門门 "
-  + "問问 間间 車车 東东 樂乐 聲声 歲岁 開开 關关 會会 動动 風风 雲云 電电 話话 語语 誰谁 認认 讓让 請请 "
-  + "過过 還还 進进 遠远 邊边 變变 沒没 現现 實实 點点 熱热 燈灯 獨独 貓猫 頭头 覺觉 親亲 書书 畫画 處处 "
-  + "別别 對对 應应 總总 結结 給给 經经 紅红 綠绿 藍蓝 黃黄 銀银 鐵铁 鐘钟 錢钱 錯错 難难 頁页 飛飞 飯饭 "
-  + "飲饮 馬马 鳥鸟 魚鱼 龍龙 龜龟 兩两 買买 賣卖 貴贵 貝贝 閃闪 閉闭 陽阳 陰阴 隊队 階阶 際际 陸陆 險险 "
-  + "隨随 雖虽 雙双 髮发 發发 臺台 係系 繫系 隻只 乾干 幹干 鬆松 麵面 鬥斗 倫伦 們们 嗎吗 從从 樣样 種种 "
-  + "帶带 張张 亞亚 業业 產产 傳传 傷伤 價价 億亿 優优 兒儿 內内 軍军 農农 決决 況况 淨净 減减 幾几 鳳凤 "
-  + "劉刘 則则 剛刚 創创 刪删 凱凯 劍剑 劇剧 勝胜 勞劳 勢势 勵励 勸劝 區区 協协 單单 卻却 厲厉 壓压 參参 "
-  + "葉叶 號号 嘆叹 啟启 吳吴 員员 嗚呜 響响 啞哑 喚唤 團团 園园 圍围 國国 圖图 圓圆 場场 壞坏 塊块 堅坚 "
-  + "壇坛 墊垫 墳坟 墜坠 壘垒 墾垦 殼壳 媽妈 嬌娇 嬰婴 孫孙 學学 寧宁 寶宝 寫写 寬宽 審审 寵宠 將将 專专 "
-  + "尋寻 導导 屆届 層层 屬属 岡冈 島岛 嶺岭 峽峡 嶼屿 幣币 帥帅 師师 帳帐 幫帮 廣广 莊庄 慶庆 廬庐 彎弯 "
-  + "彈弹 強强 歸归 當当 錄录 彌弥 徑径 復复 徵征 憂忧 懷怀 態态 憐怜 憑凭 懶懒 戲戏 擠挤 擬拟 擴扩 擺摆 "
-  + "擾扰 攏拢 攔拦 攜携 攝摄 斂敛 斷断 舊旧 曠旷 疊叠 艙舱 藝艺 節节 範范 築筑 簡简 籃篮 籠笼 糾纠 紀纪 "
-  + "約约 級级 純纯 紗纱 紙纸 紛纷 終终 組组 細细 織织 繪绘 繼继 續续 罷罢 羨羡 習习 聯联 聰聪 肅肃 腸肠 "
-  + "膚肤 膽胆 臨临 艱艰 藥药 蟲虫 衝冲 補补 裝装 褲裤 觀观 觸触 計计 訂订 討讨 訓训 訊讯 託托 訪访 設设 "
-  + "許许 訴诉 診诊 註注 詞词 試试 詩诗 詳详 誇夸 誠诚 誕诞 誘诱 誤误 課课 調调 談谈 諾诺 謀谋 謊谎 謝谢 "
-  + "證证 識识 譜谱 讚赞 負负 財财 貢贡 貧贫 貨货 販贩 貪贪 責责 貸贷 費费 賀贺 資资 賈贾 賓宾 賜赐 賞赏 "
-  + "賠赔 賢贤 賤贱 賦赋 質质 賴赖 購购 賽赛 贏赢 趙赵 趕赶 趨趋 躍跃 軌轨 軒轩 軟软 載载 輔辅 輕轻 輛辆 "
-  + "輝辉 輸输 轉转 辦办 辭辞 迴回 週周 遊游 運运 達达 違违 遙遥 適适 選选 遺遗 遼辽 邁迈 邏逻 郵邮 鄉乡 "
-  + "鄧邓 鄭郑 鄰邻 釋释 針针 鈔钞 銅铜 鋼钢 錶表 鍵键 鎖锁 鎮镇 鏡镜 閱阅 闆板 陣阵 陳陈 隱隐 雞鸡 離离 "
-  + "霧雾 靈灵 靜静 頂顶 項项 順顺 須须 頑顽 頓顿 頻频 顆颗 題题 顏颜 願愿 類类 顧顾 顯显 飄飘 飾饰 養养 "
-  + "餓饿 餘余 館馆 駕驾 騎骑 驚惊 體体 鳴鸣 鴻鸿 鵬鹏 鶴鹤 麗丽 麥麦 黨党 齊齐 齒齿 "
-  + "氣气 誌志 於于 爾尔 妳你 牠它 蹟迹 佔占 麼么 佈布 喫吃 裏里 燦灿 灑洒 儘尽 嚮向 昇升 妝妆 "
-  + "準准 揹背 傢家 們们 齣出 剋克 捨舍 掛挂 採采 捲卷 掙挣 揀拣 揹背 撐撑 撈捞 撿捡 擡抬 "
-  + "燙烫 燭烛 燦灿 爍烁 犧牺 猶犹 獄狱 狹狭 獅狮 獎奖 瑣琐 瑤瑶 璽玺 甕瓮 暢畅 疊叠 禪禅 "
-  + "穀谷 窯窑 竄窜 竅窍 筍笋 篩筛 簾帘 籤签 粵粤 糰团 紮扎 絲丝 絨绒 綁绑 綿绵 緞缎 縛缚 "
-  + "繃绷 繩绳 繡绣 繳缴 罈坛 翹翘 耬耧 聳耸 膾脍 臘腊 艦舰 芻刍 萊莱 萵莴 蕭萧 薑姜 薦荐 "
-  + "薩萨 藍蓝 蘿萝 處处 號号 蟲虫 蠟蜡 衊蔑 襪袜 覓觅 覷觑 詛诅 詭诡 誣诬 諧谐 諒谅 諮咨 "
-  + "諱讳 譏讥 譚谭 讒谗 譯译 豈岂 豎竖 豬猪 貓猫 賜赐 賓宾 軀躯 軋轧 軸轴 較较 載载 輯辑 "
-  + "轄辖 醜丑 釀酿 鈍钝 鈴铃 鉤钩 銜衔 銳锐 鋪铺 錄录 錐锥 錘锤 鍛锻 鍋锅 鍍镀 鍾钟 隱隐 "
-  + "霽霁 韌韧 韻韵 頒颁 頌颂 頗颇 頰颊 頸颈 顆颗 颱台 颳刮 餚肴 餵喂 驅驱 驟骤 鬍胡 鰓鳃 "
-  + "鱗鳞 鴿鸽 鵝鹅 鷹鹰 鹽盐 麵面 黴霉 齣出 龐庞 慘惨 慚惭 懼惧 攔拦 敘叙 淨净 涼凉 淩凌 "
-  + "滷卤 濫滥 瀟潇 灘滩 燄焰 犢犊 猻狲 瑯琅 痠酸 癡痴 礙碍 祕秘 稅税 穌稣 窪洼 篤笃 糉粽 "
-  + "緝缉 纔才 罌罂 羨羡 翺翱 聶聂 脅胁 腎肾 膠胶 蔥葱 藹蔼 蘆芦 蝕蚀 蠅蝇 蠶蚕 衚胡 覬觊 "
-  + "諭谕 謀谋 謎谜 譁哗 讚赞 豔艳 貍狸 賸剩 蹌跄 軀躯 轎轿 迺乃 邨村 醃腌 釐厘 鈕钮 鉅巨 "
-  + "鎗枪 鏟铲 鐮镰 鑰钥 閒闲 雋隽 靦腆 鞦秋 韁缰 頹颓 餵喂 馥郁 驛驿 髒脏 鬚须 鯉鲤 鴛鸳 "
-  + "鵲鹊 鶯莺 鷗鸥 鸚鹦 鹵卤 麼么 黷黩 鼴鼹").split(" ");
-const T2S = Object.create(null);
-T2S_PAIRS.forEach((p) => { if (p.length === 2) T2S[p[0]] = p[1]; });
-const T2S_RE = new RegExp("[" + T2S_PAIRS.map((p) => p[0]).join("") + "]", "g");
-
+/* 繁简归一：直接用 14a 里的完整词表（4056 个单字 + 词组纠偏），比手写常用字全得多。
+   只用于「像不像」的比较，不改任何已存的原文字。 */
 function toSimp(s) {
-  return String(s || "").replace(T2S_RE, (c) => T2S[c] || c);
+  return t2sText(String(s || ""));
 }
 
 function normTxt(s) {
@@ -13763,6 +13813,11 @@ if ($("#btnLrcBest")) $("#btnLrcBest").onclick = runLrcBest;
   el.addEventListener("keydown", (e) => {
     if (e.key === "Enter") { e.preventDefault(); runLrcSearch(); }
   });
+});
+/* 只有用户自己在歌手框里打字才记成全局偏好；程序填进去的（当前歌曲的歌手）不记 */
+if ($("#lrcArtist")) $("#lrcArtist").addEventListener("input", (e) => {
+  APP.lrcArtist = String(e.target.value || "").trim();
+  try { localStorage.setItem("duet_lrcArtist_v1", APP.lrcArtist); } catch (err) {}
 });
 if ($("#lrcResults")) {
   $("#lrcResults").onclick = (e) => {
