@@ -672,7 +672,7 @@ audio.setAttribute("playsinline", "true");
 try { APP.posterTpl = Number(localStorage.getItem("duet_poster_tpl_v1")) || 0; } catch (e) {}
 
 /* 版本号：每次发版都必须改这一行，设置里会显示，也方便确认是否更新成功 */
-const APP_VER = "1.45.0";
+const APP_VER = "1.46.0";
 window.APP_VER = APP_VER;
 
 /* ===== 连接诊断：保留最近 120 条事件，出问题时可以导出给开发者看 ===== */
@@ -4170,6 +4170,8 @@ function waitDcDrain(dc, low) {
    直连打不通的原因很杂：校园网 AP 隔离、一方在流量、免费 TURN 排队超时。
    这时发送方把歌传到班级网站，接收方直接从服务器流式播放——同一个局域网，稳且快。 */
 const RELAY = { up: {}, bad: 0 };
+/* 传歌实测账本：诊断里那格「传歌速度」就靠它，比以前只能凭感觉说「慢」强 */
+const XFER = { n: 0, ok: 0, fail: 0, mbps: 0, ms: 0, size: 0, via: "" };
 function duetSrvBase() {
   try {
     const list = [APP.updLocal, APP.updBase];
@@ -4187,7 +4189,7 @@ async function trackBlobOf(t) {
   if (t.blob) return t.blob;
   if (t.ref && FREF) {
     try {
-      const b = await refRead(t.ref.uri);
+      const b = await refRead(t.ref.uri, t.size || 0);
       if (b && b.size > 1024) { t.blob = b; if (!t.size) t.size = b.size; return b; }
     } catch (e) {}
   }
@@ -4245,8 +4247,9 @@ async function relayUpload(t, why) {
     const blob = await trackBlobOf(t);
     if (!blob) throw new Error("本机没有这首歌的音频");
     const d = await relayPost(base, blob, t.name, (pct) => {
+      /* 上传进度一秒能来十几条，整表重绘会把界面拖住；只改这一行 */
       t.pct = pct;
-      renderPlaylist();
+      paintTrackPct(t);
     });
     t.relayUrl = /^https?:/i.test(d.url) ? d.url : base + d.url;
     t.size = Number(d.size) || t.size || blob.size;
@@ -4293,12 +4296,19 @@ function sendTrackToPeer(t, p) {
   const total = t.blob.size;
   let sent = 0;
   let finished = false;
+  const t0 = Date.now();
 
   const finish = (ok) => {
     if (finished) return;
     finished = true;
     t.sending = false;
     if (ok || sent >= total) {
+      const ms = Math.max(1, Date.now() - t0);
+      XFER.n++; XFER.ok++;
+      XFER.ms = ms;
+      XFER.size = total;
+      XFER.mbps = (total / 1048576) * 1000 / ms;
+      XFER.via = (typeof REF_FAST === "object" && REF_FAST && REF_FAST.via) || "";
       t.state = "local";
       t.pct = 0;
       t.retry = 0;
@@ -4307,6 +4317,7 @@ function sendTrackToPeer(t, p) {
       t.sentTo[p.id] = true;
     } else {
       /* 传了一半断掉：只补这一首（最多 5 回），不重传整个歌单 */
+      XFER.n++; XFER.fail++;
       t.state = "waiting";
       t.pct = 0;
       t.fail = true;
@@ -4367,19 +4378,35 @@ function sendTrackToPeer(t, p) {
       t.pct = Math.round((sent / total) * 100);
       renderPlaylist();
     }
-    /* 分块 240KB（SCTP 单条消息上限 256KB 之内）、缓冲水位 1MB + 事件驱动：
-       同样一首歌，消息数比 128KB 少一半，接收端（尤其低端机）少一半的跨线程唤醒 */
-    const CH = 240 * 1024;
-    const HI = 1024 * 1024, LO = 256 * 1024;
+    /* 分块：单条消息不能超过 SCTP 协商出来的上限（Chrome 一般 256KB），按本机实际值取，
+       别写死——写死 240KB 在只给 64KB 的链路上会直接抛错，整首歌传不动。 */
+    const MAXMSG = (p.pc && p.pc.sctp && p.pc.sctp.maxMessageSize) || 0;
+    const CH = MAXMSG ? Math.min(240 * 1024, Math.max(16 * 1024, MAXMSG - 4096)) : 240 * 1024;
+    /* 缓冲水位：以前高水位只有 1MB、回落到 256KB 才补发，发送循环大半时间在等
+       bufferedamountlow，通道经常是「半空」的。抬到 3MB / 回落 1MB，管道一直是满的；
+       代价只是 2MB 内存，换来的吞吐差一截（尤其 5MB 以上的无损）。 */
+    const HI = 3 * 1024 * 1024, LO = 1024 * 1024;
     let lastPct = -1, lastDraw = 0;
     let spAt = Date.now(), spSent = sent;
-    /* 停滞保护：对方卡死、或通道「看着开着其实不通」时 bufferedAmount 永远降不下来，
-       以前这里会一路 continue 无限等，一首歌卡住就把整个发送队列堵死（后面的歌全排在它后面）。
-       20 秒一个字节都没推进就判这次传输失败，交给失败分支去重试；
-       连续两次都这样（约 40 秒）就判定直连废了，转服务器中转。 */
+    /* 停顿保护：对方卡死、或通道「看着开着其实不通」时 bufferedAmount 永远降不下来，
+       20 秒一个字节都没推进就判这次失败，交给失败分支去重试。 */
     const STALL_MS = 20000;
     let stallAt = Date.now();
+    /* 预取流水线：读盘和发送并行。
+       以前是「读 240KB（await）→ send → 再读」，磁盘 I/O 和网络严格串行，
+       一次读取几百微秒到几毫秒，一首 10MB 的歌光等读盘就白扔一两成时间。
+       现在先排好后面 3 块，发完一块立刻补一块，读下一块的时间被发送吞掉。 */
+    const AHEAD = 3;
+    let readNext = sent;
+    const reads = [];
+    const startRead = () => {
+      if (readNext >= total) return;
+      const from = readNext, to = Math.min(total, from + CH);
+      readNext = to;
+      reads.push(t.blob.slice(from, to).arrayBuffer().then((buf) => ({ from: from, buf: buf })));
+    };
     try {
+      while (reads.length < AHEAD) startRead();
       while (sent < total) {
         /* 手动暂停：停在这里等，通道保持开着，继续时从已发位置接上。
            暂停的这段时间不算停滞（不然暂停久一点回来就被判失败）。 */
@@ -4396,10 +4423,12 @@ function sendTrackToPeer(t, p) {
           await waitDcDrain(dc, LO);
           continue;
         }
-        const buf = await t.blob.slice(sent, sent + CH).arrayBuffer();
+        const cur = await reads.shift();
+        if (!cur) break;
+        startRead();                        // 先补一块，读盘立刻在后台跑起来，与这次 send 重叠
         if (dc.readyState !== "open") { finish(false); return; }
-        dc.send(buf);
-        sent += buf.byteLength;
+        dc.send(cur.buf);
+        sent = cur.from + cur.buf.byteLength;
         stallAt = Date.now();
         const pct = Math.round((sent / total) * 100);
         const now = Date.now();
@@ -4729,14 +4758,68 @@ function b64ToBytes(s) {
   return u;
 }
 
+/* ===== 取文件：优先让内核直接把文件流给 Blob，别再走 bridge 搬 base64 =====
+   老路是原生按 256KB 切块、每块 Base64 编码后一条事件甩给 JS，JS 再 atob + 逐字节循环 + 拼 Blob。
+   40MB 的 FLAC 要过 160 条事件、53MB base64 字符串、4200 万次循环 —— 一首歌光「准备」就几秒，
+   而且这些活全砸在主线程上，正在播的歌跟着卡。
+   现在先用 Capacitor 的本地服务地址 fetch：内核流式读文件直接产出 Blob，零 base64、零主线程拷贝。
+   拿到的 Blob 会核对字节数，不对（比如拿到的是个 404 页）就静默退回老路，功能不会因此坏掉。 */
+const REF_FAST = { n: 0, ok: 0, ms: 0, bytes: 0, via: "" };
+function refFastUrls(uri) {
+  const out = [];
+  const C = window.Capacitor;
+  if (C && typeof C.convertFileSrc === "function") {
+    try { const u = C.convertFileSrc(uri); if (u) out.push(u); } catch (e) {}
+  }
+  /* content:// 走 Capacitor 自己的 content 通道；convertFileSrc 对 content:// 会拼错路径，
+     所以这里按 authority + path 自己拼一份，两个都试，谁先给出正确字节数就用谁 */
+  const m = /^content:\/\/([^/]+)(\/.*)$/.exec(String(uri || ""));
+  if (m) out.push("http://localhost/_capacitor_content_/" + m[1] + m[2]);
+  return out;
+}
+async function refReadFast(uri, expect) {
+  const urls = refFastUrls(uri);
+  if (!urls.length) return null;
+  const t0 = Date.now();
+  for (const u of urls) {
+    let ctl = null;
+    try { ctl = new AbortController(); } catch (e) {}
+    const timer = ctl ? setTimeout(() => { try { ctl.abort(); } catch (e) {} }, 20000) : 0;
+    try {
+      const r = await fetch(u, { cache: "no-store", signal: ctl ? ctl.signal : undefined });
+      if (r && r.ok) {
+        const b = await r.blob();
+        const okSize = b && b.size > 1024 && (!expect || Math.abs(b.size - expect) === 0);
+        if (okSize) {
+          REF_FAST.n++; REF_FAST.ok++;
+          REF_FAST.ms = Date.now() - t0;
+          REF_FAST.bytes = b.size;
+          REF_FAST.via = "内核直读";
+          return b;
+        }
+      }
+    } catch (e) {
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+  REF_FAST.n++;
+  REF_FAST.via = "bridge 分块";
+  return null;
+}
+
 /* 引用文件整首读取的账本：卡顿取证靠它判断「是不是我们自己抢了 I/O 和主线程」。
    一次 refRead 会把几十 MB 分块（256KB/块）经 bridge 搬到 JS 再拼成 Blob，
    期间大量 base64 解码与内存分配——正在播的歌要是这时候断粮，元凶就是我们自己。 */
 const IO = { busy: 0, n: 0, bytes: 0, lastAt: 0 };
 window.IO = IO;
 
-/* 通过原生插件把手机里的文件按块读成 Blob：只在内存里，不写 IDB */
-function refRead(uri) {
+/* 通过原生插件把手机里的文件按块读成 Blob：只在内存里，不写 IDB。
+   expect 是歌单里记的字节数，给了就用来核对「读到的确实是这首歌」；没给也不会出错。 */
+async function refRead(uri, expect) {
+  const fast = await refReadFast(uri, expect || 0);
+  if (fast) return fast;
+  if (!FREF || !FREF.addListener) return Promise.reject(new Error("这个环境没有原生读文件能力"));
   IO.busy++; IO.n++;
   return new Promise((resolve, reject) => {
     const job = "j" + Date.now() + "_" + Math.random().toString(36).slice(2);
@@ -4777,7 +4860,7 @@ async function ensureUrl(t) {
   if (t.blob) { t.url = URL.createObjectURL(t.blob); return t.url; }
   if (t.ref && FREF) {
     try {
-      const blob = await refRead(t.ref.uri);
+      const blob = await refRead(t.ref.uri, t.size || 0);
       if (blob && blob.size > 1024) {
         t.blob = blob;
         if (!t.size) t.size = blob.size;
@@ -9096,7 +9179,185 @@ async function lrcSearchOnce(url) {
 }
 
 /* ---------- 多源歌词搜索：LRCLIB（同步）+ lyrics.ovh / Lyrist（纯文本兜底） ---------- */
-const LRC_SRC = { lrclib: "LRCLIB", ovh: "lyrics.ovh", lyrist: "Lyrist" };
+const LRC_SRC = { lrclib: "LRCLIB", ovh: "lyrics.ovh", lyrist: "Lyrist", kugou: "酷狗", netease: "网易云", lib: "共享库" };
+
+/* ---------- 取外链的两条通道：原生插件优先，班级站代理兜底 ---------- */
+/* 酷狗、网易云都不给 CORS 头，WebView 里直连必被浏览器拦。按能力降级：
+   APK 里有 LyricHttp 原生插件就直接取（单机、熄屏都行）；
+   没有就请班级站代取（网页版、旧版 APK 走这条）；
+   两条都没有就返回 null —— 调用方跳过那个源，不影响 LRCLIB 这些能直连的。 */
+const LRC_HTTP = { hubDown: 0, ok: 0, fail: 0, via: "" };
+function lrcHubBase() {
+  try {
+    const m = String(lanHubUrl() || "").match(/^(wss?):\/\/([^/?#]+)/);
+    if (!m) return "";
+    return (m[1] === "wss" ? "https://" : "http://") + m[2];
+  } catch (e) { return ""; }
+}
+function lrcNativeHttp() {
+  try {
+    const C = window.Capacitor;
+    const P = C && C.Plugins && C.Plugins.LyricHttp;
+    return P && typeof P.get === "function" ? P : null;
+  } catch (e) { return null; }
+}
+async function lrcHttpGet(url, referer) {
+  const P = lrcNativeHttp();
+  if (P) {
+    try {
+      const r = await P.get({ url: url, referer: referer || "" });
+      if (r && r.status >= 200 && r.status < 300 && typeof r.body === "string" && r.body) {
+        LRC_HTTP.ok++; LRC_HTTP.via = "原生";
+        return r.body;
+      }
+    } catch (e) {}
+  }
+  const base = lrcHubBase();
+  if (base && Date.now() - LRC_HTTP.hubDown > 60000) {
+    try {
+      const u = base + "/api/lyrics/proxy?u=" + encodeURIComponent(url) +
+        (referer ? "&r=" + encodeURIComponent(referer) : "");
+      const res = await fetchJsonRes(withToken(u), 9000);
+      if (res && res.ok && res.data && typeof res.data.t === "string") {
+        LRC_HTTP.ok++; LRC_HTTP.via = "中转";
+        return res.data.t;
+      }
+    } catch (e) {}
+    /* 失败一次冷却一分钟，否则每首歌都要白等 9 秒超时 */
+    LRC_HTTP.hubDown = Date.now();
+    LRC_HTTP.fail++;
+  }
+  return null;
+}
+
+function b64ToText(b64) {
+  try {
+    const bin = atob(String(b64 || "").replace(/\s+/g, ""));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder("utf-8").decode(bytes);
+  } catch (e) { return ""; }
+}
+
+/* 酷狗：中文歌覆盖最全、带逐行时间轴。搜索给候选，再按 id+accesskey 换 LRC。
+   它的搜索框只认「歌名-歌手」这种破折号写法，空格拼一起会返回 0 条（实测），
+   所以按「歌名-歌手 → 歌名」两轮试，哪轮有候选就用哪轮。 */
+async function lrcSrcKugou(title, artist) {
+  const out = [];
+  const ti = String(title || "").trim(), ar = String(artist || "").trim();
+  const kws = [];
+  if (ti && ar) kws.push(ti + "-" + ar, ti);
+  else if (ti) kws.push(ti);
+  if (!kws.length) return out;
+  let cands = [];
+  for (const kw of kws) {
+    const raw = await lrcHttpGet(
+      "https://krcs.kugou.com/search?ver=1&man=yes&client=mobi&keyword=" +
+      encodeURIComponent(kw) + "&duration=&hash=", "https://www.kugou.com/");
+    if (!raw) continue;
+    let j = null;
+    try { j = JSON.parse(raw); } catch (e) { continue; }
+    const list = (j && (j.candidates || j.ugccandidates)) || [];
+    if (list.length) { cands = list; break; }
+  }
+  for (const c of cands.slice(0, 3)) {
+    if (!c || !c.id || !c.accesskey) continue;
+    const draw = await lrcHttpGet(
+      "https://lyrics.kugou.com/download?ver=1&client=pc&id=" + encodeURIComponent(c.id) +
+      "&accesskey=" + encodeURIComponent(c.accesskey) + "&fmt=lrc&charset=utf8",
+      "https://www.kugou.com/");
+    if (!draw) continue;
+    let dj = null;
+    try { dj = JSON.parse(draw); } catch (e) { continue; }
+    const text = b64ToText(dj && dj.content).trim();
+    if (!text) continue;
+    const synced = /\[\d{1,2}:\d{1,2}/.test(text.slice(0, 400));
+    out.push(lrcNormItem("kugou", c.song || title, c.singer || artist,
+      Number(c.duration) || 0, synced ? text : "", synced ? "" : text));
+  }
+  return out;
+}
+
+/* 网易云：曲库最全，但接口非官方、字段随时可能变 —— 抓不到就当这个源没有。
+   它的搜索吃空格写法，但也留一轮纯歌名兜底。 */
+async function lrcSrcNetease(title, artist) {
+  const out = [];
+  const ti = String(title || "").trim(), ar = String(artist || "").trim();
+  const qs = [];
+  if (ti && ar) qs.push(ti + " " + ar, ti);
+  else if (ti) qs.push(ti);
+  if (!qs.length) return out;
+  let songs = [];
+  for (const q of qs) {
+    const raw = await lrcHttpGet(
+      "https://music.163.com/api/search/get/web?s=" + encodeURIComponent(q) + "&type=1&limit=10",
+      "https://music.163.com/");
+    if (!raw) continue;
+    let j = null;
+    try { j = JSON.parse(raw); } catch (e) { continue; }
+    const list = (j && j.result && j.result.songs) || [];
+    if (list.length) { songs = list; break; }
+  }
+  for (const s of songs.slice(0, 4)) {
+    if (!s || !s.id) continue;
+    const draw = await lrcHttpGet(
+      "https://music.163.com/api/song/lyric?id=" + encodeURIComponent(s.id) + "&lv=1&kv=1&tv=-1",
+      "https://music.163.com/");
+    if (!draw) continue;
+    let dj = null;
+    try { dj = JSON.parse(draw); } catch (e) { continue; }
+    const text = String((dj && dj.lrc && dj.lrc.lyric) || "").trim();
+    if (!text || text.length < 8) continue;
+    const names = (s.artists || s.ar || []).map((x) => x && x.name).filter(Boolean).join("/");
+    const synced = /\[\d{1,2}:\d{1,2}/.test(text.slice(0, 400));
+    out.push(lrcNormItem("netease", s.name || title, names || artist,
+      Math.round((Number(s.duration) || 0) / 1000), synced ? text : "", synced ? "" : text));
+  }
+  return out;
+}
+
+/* ---------- 共享歌词库：存在班级站上，两个人共用 ---------- */
+/* 谁搜到的歌词都写一份进去，另一台设备直接命中：不用再求外网、也不怕第三方接口关停。 */
+const LRC_LIB = { n: 0, hit: 0, miss: 0, put: 0, down: 0 };
+function lrcLibKey(t) {
+  if (!t) return "";
+  const nm = normTxt(t.name);
+  if (!nm) return "";
+  return (nm + "|" + normTxt(t.artist || "")).slice(0, 160);
+}
+async function lrcLibGet(t) {
+  const k = lrcLibKey(t);
+  const base = lrcHubBase();
+  if (!k || !base || Date.now() - LRC_LIB.down < 30000) return null;
+  try {
+    const res = await fetchJsonRes(withToken(base + "/api/duet/lrc?k=" + encodeURIComponent(k)), 6000);
+    if (!res || !res.ok || !res.data) { LRC_LIB.down = Date.now(); return null; }
+    LRC_LIB.n = Number(res.data.n) || LRC_LIB.n;
+    if (!res.data.hit || !res.data.text) { LRC_LIB.miss++; return null; }
+    LRC_LIB.hit++;
+    return { text: String(res.data.text), synced: !!res.data.synced, from: String(res.data.from || "库") };
+  } catch (e) { LRC_LIB.down = Date.now(); return null; }
+}
+function lrcLibPut(t, text, synced, from) {
+  const k = lrcLibKey(t);
+  const base = lrcHubBase();
+  if (!k || !base || !text) return;
+  const body = JSON.stringify({
+    k: k, text: String(text).slice(0, 400000), synced: !!synced,
+    name: String(t.name || "").slice(0, 120), artist: String(t.artist || "").slice(0, 120),
+    dur: Number(t.dur) || 0, from: String(from || ""),
+  });
+  try {
+    fetch(withToken(base + "/api/duet/lrc"), {
+      method: "POST",
+      headers: Object.assign({ "Content-Type": "application/json" },
+        (typeof DUET_TOKEN === "string" && DUET_TOKEN) ? { "X-Duet-Token": DUET_TOKEN } : {}),
+      body: body,
+    }).then((r) => r.json()).then((d) => {
+      if (d && d.ok) { LRC_LIB.put++; LRC_LIB.n = Number(d.n) || LRC_LIB.n; }
+    }).catch(() => {});
+  } catch (e) {}
+}
 
 function lrcNormItem(source, title, artist, dur, syncedText, plainText) {
   return {
@@ -9199,10 +9460,14 @@ async function lrcSrcLyrist(title, artist) {
 
 /* 三源并发搜索，按歌词内容去重 */
 async function lrcSearchAllSources(title, artist) {
+  /* 五个源同时问。酷狗、网易云在浏览器里直连不了，走 lrcHttpGet 的通道；
+     通道不可用时它们立刻返回空数组，不会拖慢 LRCLIB 这些能直连的。 */
   const lists = await Promise.all([
     lrcSrcLrclib(title, artist).catch(() => []),
     lrcSrcOvh(title, artist).catch(() => []),
     lrcSrcLyrist(title, artist).catch(() => []),
+    lrcSrcKugou(title, artist).catch(() => []),
+    lrcSrcNetease(title, artist).catch(() => []),
   ]);
   const seen = Object.create(null);
   const out = [];
@@ -9223,6 +9488,24 @@ async function lrcSearchAllSources(title, artist) {
    歌手对不上的版本一律不收，实在一个都收不到才退一步按「歌名 + 时长」硬凑。 */
 async function matchLyricForTrack(t) {
   if (!t) return null;
+  /* 0) 先查共享库：这首歌以前搜到过就直接用。滚动歌词直接返回，
+     只有纯文本的先记着当兜底——能搜到滚动的就用滚动的。 */
+  let libPlain = null;
+  try {
+    const lib = await lrcLibGet(t);
+    if (lib && lib.text) {
+      if (lib.synced) {
+        return {
+          text: lib.text, synced: true, score: 1, loose: false, from: "lib",
+          item: {
+            trackName: t.name || "", artistName: t.artist || "", source: "lib",
+            syncedLyrics: lib.text, plainLyrics: "",
+          },
+        };
+      }
+      libPlain = lib;
+    }
+  } catch (e) {}
   const hint = String(t.artist || "").trim();
   const cands = lyricCandidates(t.name, hint);
   if (!cands.length) return null;
@@ -16487,6 +16770,25 @@ function renderAudioDiag() {
         return "上次：" + (B.lastFrom || "?") + " → " + (B.lastTo || "?") +
           "（" + v + "）" + (B.lastMs > 3000 ? "；超过 3 秒说明下一首准备慢了" : "；接得很快") +
           " · 后台心跳 " + (B.native || 0) + " 次";
+      })()) +
+    netCell("传歌速度", (function () {
+      const X = (typeof XFER === "object" && XFER) ? XFER : null;
+      if (!X || !X.n) return "还没传过整首";
+      if (!X.mbps) return "上次没传完（失败 " + X.fail + " 次）";
+      return X.mbps.toFixed(1) + " MB/s";
+    })(), (function () {
+      const X = (typeof XFER === "object" && XFER) ? XFER : null;
+      if (!X || !X.mbps) return "ok";
+      return X.mbps < 1 ? "warn" : "ok";
+    })(),
+      (function () {
+        const X = (typeof XFER === "object" && XFER) ? XFER : null;
+        const R = (typeof REF_FAST === "object" && REF_FAST) ? REF_FAST : null;
+        if (!X || !X.n) return "从点到传完一首的实测速度，低于 1MB/s 会标黄（正常 Wi-Fi 应有 3~8MB/s）";
+        const sz = (Math.round(X.size / 1048576 * 10) / 10) + "MB";
+        const sec = Math.round(X.ms / 100) / 10;
+        const via = R && R.ok ? "取文件走" + (R.via || "内核直读") + "（" + R.ms + "ms）" : "取文件走老路（bridge 分块）";
+        return "上次 " + sz + " 用了 " + sec + " 秒，成功 " + X.ok + " 次 / 失败 " + X.fail + " 次；" + via;
       })()) +
     netCell("歌词简繁", (function () {
       const n = APP.t2sN || 0;
