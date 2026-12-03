@@ -673,7 +673,7 @@ audio.setAttribute("playsinline", "true");
 try { APP.posterTpl = Number(localStorage.getItem("duet_poster_tpl_v1")) || 0; } catch (e) {}
 
 /* 版本号：每次发版都必须改这一行，设置里会显示，也方便确认是否更新成功 */
-const APP_VER = "1.47.0";
+const APP_VER = "1.48.0";
 window.APP_VER = APP_VER;
 
 /* ===== 连接诊断：保留最近 120 条事件，出问题时可以导出给开发者看 ===== */
@@ -713,6 +713,7 @@ window.DIAG = DIAG;
    设置里的「播放诊断」直接能看到，不用再凭现象猜。 */
 const AUD_STAT = {
   wait: 0, stall: 0, err: 0, heal: 0,   // 欠载 / 停顿 / 解码失败 / 自愈重载
+  afDuck: 0,                             // 真正压低过几次（短提示不算，见 1.48.0）
   lastWait: 0, lastErr: "",
   tickN: 0, tickHit: 0, tickMax: 0, tickLast: 0,  // 主线程：统计打点与实际间隔的偏差
 };
@@ -15930,14 +15931,30 @@ const AFS = {
   ev: 0, last: 0, lastTs: 0,        // 收到的焦点事件数 / 最近一次
   inCall: false,                     // 通话中不自动续播
   duckTimer: 0, duckAt: 0,           // 压低的兜底计时
+  duckSince: 0,                      // 这一轮压低的起点
+  duckWait: 0,                       // 短提示的观察窗口（还没压）
   resetTimer: 0,                     // 「重挂输出」计时
   resumeAt: 0, resumeN: 0, resumeWin: 0,  // 被动暂停后的自动续播（节流）
   lastResumeAt: 0,                   // 上次决定接回的时刻（12 秒内不再接，防抖动）
   kicks: 0,                          // 抢回焦点 / 重挂输出的次数
+  stealAt: 0, stealN: 0, stealWin: 0, // 抢回节流（1.5 秒一次、30 秒最多 8 次，和原生同规格）
+  log: [],                           // 焦点时间线（最近 10 条，诊断用）
 };
 const DUCK_MUL = 0.55;               // 压低时的倍数（以前 0.3，再叠加 WebView 的 0.2 就几乎听不见了）
 APP.duckMul = DUCK_MUL;
 const DUCK_MAX_MS = 4000;            // 压低最多持续这么久
+/* 短提示观察窗口（1.48.0）：别的 App 放一声通知音/按键音也会发「可压低」，
+   以前一律立刻乘 0.55，再叠加 WebView 自己的 0.2 —— 用户听到的就是「叮一下，歌突然变小」。
+   现在先等 1.2 秒：短提示在窗口内就结束了，全程一个音量都没改过；超过窗口还在响
+   （语音消息、视频）才真的让路。 */
+const DUCK_HOLD_MS = 1200;
+
+/* 焦点时间线：哪一类事件、什么时候、我们做了什么。诊断面板直接显示最近几条，
+   以后「到底是系统的 GAIN 没送到、还是我们压了没恢复」不用再猜。 */
+function afLog(kind, f, note) {
+  AFS.log.push({ t: Date.now(), kind: kind, f: Number(f) || 0, note: note || "" });
+  if (AFS.log.length > 10) AFS.log.shift();
+}
 
 function afRequest() {
   if (!AF || !SND.on) return;
@@ -15957,21 +15974,68 @@ function afSetHold() {
 }
 function afReassert() {
   if (!AF || !SND.on) return;
+  /* 节流：对方连着响（短视频、连续消息）时不能每秒抢一次，
+     否则两边来回打断，听感就是「一下响一下小」。
+     600ms 一次、30 秒最多 12 次：足够跟上「对方每 0.7 秒要一次」的节奏，又不会打成乒乓球。 */
+  const now = Date.now();
+  if (now - AFS.stealAt < 600) return;
+  if (now - AFS.stealWin > 30000) { AFS.stealWin = now; AFS.stealN = 0; }
+  if (AFS.stealN >= 12) return;
+  AFS.stealN++;
+  AFS.stealAt = now;
   AFS.kicks++;                     /* 诊断里的「抢回 N 次」从这里来（armOutputReset 已停用） */
   try { const r = AF.reassert(); if (r && r.catch) r.catch(() => {}); } catch (e) {}
+  afLog("抢回", -3, "第 " + AFS.kicks + " 次");
+  /* 抢回到底有没有生效，以前完全看不见：WebView 也在抢焦点，系统的 GAIN 经常只发一边。
+     800ms 后还没收到 GAIN 就记一笔，下次「一概不打断还是变小」能直接从时间线看出来。 */
+  const ts = Date.now();
+  setTimeout(() => {
+    if (AFS.lastTs > ts && AFS.last === 1) afLog("抢回成功", 1, "GAIN 已回");
+    else if (AFS.last !== 1) afLog("抢回未生效", AFS.last, "对方仍持有焦点");
+  }, 800);
 }
 
 function focusUnduck() {
-  if (AFS.duckTimer) { clearTimeout(AFS.duckTimer); AFS.duckTimer = 0; }
-  if (APP.duck) { APP.duck = false; applyVol(); }
+  if (AFS.duckTimer) { clearInterval(AFS.duckTimer); AFS.duckTimer = 0; }
+  if (AFS.duckWait) { clearTimeout(AFS.duckWait); AFS.duckWait = 0; }
+  if (APP.duck) {
+    APP.duck = false;
+    applyVol();
+    afLog("恢复", 1, "压了 " + Math.max(0, Date.now() - AFS.duckSince) + "ms");
+  }
+  AFS.duckSince = 0;
 }
-/* 压低音量：一律带兜底，绝不让它一直压着 */
+/* 真的压低：只在「对方已经响了一会儿」之后才调（见 DUCK_HOLD_MS） */
 function focusDuck() {
+  if (AFS.duckWait) { clearTimeout(AFS.duckWait); AFS.duckWait = 0; }
   APP.duck = true;
   applyVol();
+  AUD_STAT.afDuck = (AUD_STAT.afDuck || 0) + 1;
   AFS.duckAt = Date.now();
-  if (AFS.duckTimer) clearTimeout(AFS.duckTimer);
-  AFS.duckTimer = setTimeout(() => { AFS.duckTimer = 0; focusUnduck(); }, DUCK_MAX_MS);
+  AFS.duckSince = Date.now();
+  if (AFS.duckTimer) clearInterval(AFS.duckTimer);
+  /* 兜底必须用原生定时器：页面 setTimeout 熄屏后被系统节流，
+     以前出现过「压下去之后一直不恢复」，就是这条兜底没跑。 */
+  AFS.duckTimer = setIntervalNative(() => {
+    if (!APP.duck) { clearInterval(AFS.duckTimer); AFS.duckTimer = 0; return; }
+    if (Date.now() - AFS.duckSince >= DUCK_MAX_MS) {
+      clearInterval(AFS.duckTimer);
+      AFS.duckTimer = 0;
+      focusUnduck();
+    }
+  }, 500);
+  afLog("压低", -3, "已持续超过 " + DUCK_HOLD_MS + "ms");
+}
+/* 短提示先不压：等一个观察窗口，对方结束了就一辈子不压 */
+function focusDuckSoon() {
+  if (APP.duck || AFS.duckWait) return;
+  AFS.duckSince = Date.now();
+  AFS.duckWait = setTimeout(() => {
+    AFS.duckWait = 0;
+    if (!APP.wantPlaying || audio.paused) return;   // 期间已经停了，没必要再压
+    focusDuck();
+  }, DUCK_HOLD_MS);
+  afLog("短提示", -3, "先不压，观察 " + DUCK_HOLD_MS + "ms");
 }
 
 /* 「重挂输出」（1.39.0 停用）
@@ -15991,6 +16055,10 @@ function focusPause(allowResume, isCall) {
   APP.focusWasPlaying = !audio.paused || !!APP.wantPlaying;
   APP.focusResume = !!allowResume;
   if (!APP.focusWasPlaying) return;
+  /* 暂停/失去焦点：把「观察窗口」和已压低的音量一起撤掉。
+     不撤的话 1.2 秒后还会补一次压低，续播时就一直是小声的。 */
+  if (AFS.duckWait) { clearTimeout(AFS.duckWait); AFS.duckWait = 0; }
+  if (APP.duck) focusUnduck();
   APP.wantPlaying = false;
   try { audio.pause(); } catch (e) {}
   hint(isCall ? "来电了，已暂停；挂掉后自动接着播" : "别的应用占了声音，已暂停", 4000);
@@ -16020,6 +16088,10 @@ function onAudioFocus(a) {
   AUD_STAT.afEv = AFS.ev;
   AUD_STAT.afLast = f;
   const pol = isCall ? SND.call : SND.notice;
+  const FNAME = { 1: "GAIN", "-1": "LOSS", "-2": "LOSS_TRANSIENT", "-3": "CAN_DUCK" };
+  if (AFS.log.length === 0 || AFS.log[AFS.log.length - 1].f !== f) {
+    afLog("收到", f, (FNAME[f] || f) + (isCall ? " · 通话" : "") + " · " + pol);
+  }
   if (f === 1) {                                                      // 焦点回来了
     focusUnduck();
     focusResumeBack();
@@ -16029,7 +16101,9 @@ function onAudioFocus(a) {
     /* 独占：只让原生把焦点抢回来，绝不碰 audio（碰一下就是一次可听见的停顿） */
     if (pol === "hold") { afReassert(); return; }
     if (pol === "ignore") return;                                      // 不处理：什么都不做
-    if (!isCall && pol === "duck") { focusDuck(); return; }
+    /* 压低：先等 1.2 秒。别家放一声通知音/按键音也走这条路，
+       以前立刻压 → 用户听到「叮一下歌就变小」；短提示在窗口内就结束了，一个音量都不用改。 */
+    if (!isCall && pol === "duck") { focusDuckSoon(); return; }
     focusPause(pol === "resume" || pol === "pause", isCall);
     return;
   }
@@ -16998,10 +17072,16 @@ function renderAudioDiag() {
         const ev = (AFS && AFS.ev) || 0;
         if (!AF) return "在网页/浏览器里系统会自己压别的 App，装 App 才能接管";
         const gv = (au && au.afGiveUp) || 0;
+        /* 时间线：哪一类事件、我们做了什么。以后「短提示到底压没压」直接看这里 */
+        const lg = (AFS && AFS.log) ? AFS.log.slice(-3) : [];
+        const tl = lg.length
+          ? "；最近：" + lg.map((x) => x.kind + "(" + (x.f === 1 ? "GAIN" : x.f) + ")" + (x.note ? " " + x.note : "")).join(" → ")
+          : "";
         if (pa && !ev) return "被别的 App 停过 " + pa + " 次，但没收到焦点事件：说明 WebView 自己在管焦点";
-        if (pa) return "被外部暂停 " + pa + " 次，自动接回 " + re + " 次" + (gv ? "，为避免抖动放手 " + gv + " 次" : "");
+        if (pa) return "被外部暂停 " + pa + " 次，自动接回 " + re + " 次" + (gv ? "，为避免抖动放手 " + gv + " 次" : "") + tl;
         if (!ev) return "还没遇到过别的 App 出声；有来电/通知时这里会涨";
-        return "最近一次焦点码 " + (AFS ? AFS.last : 0) + "，抢回 " + ((AFS && AFS.kicks) || 0) + " 次";
+        return "最近一次焦点码 " + (AFS ? AFS.last : 0) + "，抢回 " + ((AFS && AFS.kicks) || 0) + " 次" +
+          "；短提示 " + DUCK_HOLD_MS + "ms 内不压" + tl;
       })());
 }
 if ($("#btnAudioDiag")) $("#btnAudioDiag").onclick = () => renderAudioDiag();
