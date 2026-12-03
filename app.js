@@ -633,9 +633,10 @@ const APP = {
   played: {},            // 听过历史：trackKey → 最近播放时间戳（localStorage）
   stat: { total: 0, plays: {}, days: {} },  // 听歌统计（本机）：总次数 / 每首次数 / 每日次数
   reorder: false,        // 歌单排序模式（拖动 / 上下移动）
-  sendQueue: [],         // 传歌排队 [{t, pid}]（一次只传一首，不并发）
+  sendQueue: [],         // 传歌排队 [{t, pid}]（一次只传一首，不并发；按播放顺序排）
   sending: false,        // 当前是否正在传某一首
   sendPaused: false,     // 手动暂停传歌（当前这首歌停在中途，继续时接着传）
+  sendDrop: "",          // 正在传的歌 id：播放顺序变了，到了块边界就让路（断点续传）
   curSend: null,         // 当前正在传的 {t, pid}，用于歌单里的传输进度条
   xferOpen: false,       // 传歌队列是否展开
   shareCard: "",         // 最近生成的歌单分享卡片（dataURL）
@@ -672,7 +673,7 @@ audio.setAttribute("playsinline", "true");
 try { APP.posterTpl = Number(localStorage.getItem("duet_poster_tpl_v1")) || 0; } catch (e) {}
 
 /* 版本号：每次发版都必须改这一行，设置里会显示，也方便确认是否更新成功 */
-const APP_VER = "1.46.0";
+const APP_VER = "1.47.0";
 window.APP_VER = APP_VER;
 
 /* ===== 连接诊断：保留最近 120 条事件，出问题时可以导出给开发者看 ===== */
@@ -3546,6 +3547,8 @@ function onMqttMessage(topic, payload) {
         renderShuffleBtn();
         renderRepeatBtn();
         try { renderQueue(); } catch (e) {}
+        /* 对方改了播放模式：这边排队要传/要收的歌立刻按新顺序重排 */
+        try { onPlayOrderChanged(); } catch (e) {}
         toast(modeText());
       }
       break;
@@ -3557,6 +3560,7 @@ function onMqttMessage(topic, payload) {
         resetShuffleRound();
         renderShuffleBtn();
         try { renderQueue(); } catch (e) {}
+        try { onPlayOrderChanged(); } catch (e) {}
         toast(m.on ? "有人开启了随机播放" : "有人切回顺序播放");
       }
       break;
@@ -4094,6 +4098,53 @@ function syncQueueToPeer() {
   });
 }
 
+/* ===== 传歌顺序：跟着播放顺序走（1.47.0） =====
+   以前传歌是「谁先入队谁先传」：加歌单那一刻按列表原顺序把自己所有歌全推过去。
+   随机播放时用户第一首听到的可能是列表第 87 首，它排在几十首后面；轮到他听的时候
+   这首还在排队，前面几十首全是他这一轮根本不会听的 —— 随机开了等于没开。
+   现在统一按 playPlan（实际会播的顺序）排：
+     · 当前歌还没到本机 → 最急，排第 0 位
+     · 之后是「下一首、下下首…」，顺序/随机/列表循环都和真切歌一致
+     · 不在播放计划里的（用户加进来但这一轮听不到的）按原相对顺序排在最后，仍会传
+   模式、当前歌、队列一变就重排；正在传的那首如果被挤出前两位，会在块边界主动让路
+   ——接收端有断点续传（partials 留 10 分钟），下次从断点接，不白传。 */
+const SEND_KEEP_LIVE = 2;
+
+function sendRankMap() {
+  const rank = new Map();
+  const cur = findTrack(APP.curId);
+  if (cur && !cur.url) rank.set(cur.id, 0);        // 当前这首还没到，最急
+  playPlan(0).forEach((t, i) => { if (!rank.has(t.id)) rank.set(t.id, i + 1); });
+  return rank;
+}
+
+/* 按当前播放顺序重排待传队列；返回是否真的换了序（0/1） */
+function resortSendQueue() {
+  const q = APP.sendQueue;
+  if (!q) return 0;
+  const rank = sendRankMap();
+  const BIG = 1e9;
+  let moved = 0;
+  if (q.length > 1) {
+    const arr = q.map((j, i) => ({ j: j, i: i, r: rank.has(j.t.id) ? rank.get(j.t.id) : BIG }));
+    arr.sort((a, b) => (a.r - b.r) || (a.i - b.i));
+    for (let i = 0; i < arr.length; i++) if (q[i] !== arr[i].j) { moved = 1; break; }
+    if (moved) {
+      for (let i = 0; i < arr.length; i++) q[i] = arr[i].j;
+    }
+  }
+  /* 正在传的那首被挤出前两位：让它到块边界停下，把通道让给真正要听的那首。
+     一首只让一次路——队列里剩下的歌都不在播放计划里时（比如顺序播放到最后一首、
+     后面全是不听的），不能让它在「开始传 → 又被让路」之间来回打转。 */
+  const live = APP.curSend && APP.curSend.t;
+  if (live && !APP.sendPaused && !live._yielded) {
+    const r = rank.has(live.id) ? rank.get(live.id) : BIG;
+    if (r > SEND_KEEP_LIVE) { APP.sendDrop = live.id; live._yielded = 1; }
+  }
+  if (moved) { try { renderXferBar(); } catch (e) {} }
+  return moved;
+}
+
 /* 传歌排队：一次只传一首，不并发，保证速度；别人没连上就先跳过，等重连再补 */
 function queueTrackSend(t, pid) {
   if (!t || !pid) return;
@@ -4109,12 +4160,22 @@ function queueTrackSend(t, pid) {
   if (APP.sendQueue.some((j) => j.t === t && j.pid === pid)) return;
   APP.sendQueue.push({ t: t, pid: pid });
   t.fail = false;
-  pumpSendQueue();
-  renderXferBar();
+  /* 加歌单时会连续入队几百首：合并成一次重排再开始传。
+     每次入队都洗一遍全表（几百首 × 洗牌 O(n log n)）会明显卡，
+     而且第一首往往还没等后面的歌进来就开传了 —— 那正是「传的还是原顺序」的来源。 */
+  if (!APP._sendResortT) {
+    APP._sendResortT = setTimeout(() => {
+      APP._sendResortT = 0;
+      try { resortSendQueue(); } catch (e) {}
+      pumpSendQueue();
+      renderXferBar();
+    }, 30);
+  }
 }
 
 function pumpSendQueue() {
   if (APP.sending || APP.sendPaused) return;
+  resortSendQueue();                 // 每次取任务前再对一遍顺序，防止漏排
   while (APP.sendQueue.length) {
     const job = APP.sendQueue[0];
     const p = APP.peers[job.pid];
@@ -4298,7 +4359,7 @@ function sendTrackToPeer(t, p) {
   let finished = false;
   const t0 = Date.now();
 
-  const finish = (ok) => {
+  const finish = (ok, why) => {
     if (finished) return;
     finished = true;
     t.sending = false;
@@ -4313,8 +4374,18 @@ function sendTrackToPeer(t, p) {
       t.pct = 0;
       t.retry = 0;
       t.fail = false;
+      t._yielded = 0;                      // 传完了：下次重新开始算让路机会
       if (!t.sentTo) t.sentTo = {};
       t.sentTo[p.id] = true;
+    } else if (why === "yield") {
+      /* 主动让路：用户切了随机 / 这首已经不在前两位。
+         不算失败、不计重试、不走中转——放回队列让 resort 按新顺序归位，
+         接收端 partials 还在，下次从断点接着传，已经发出去的字节不白费。 */
+      t.state = "waiting";
+      t.pct = 0;
+      if (sent > 0) t.resume = true;
+      APP.sendQueue.push({ t: t, pid: p.id });
+      resortSendQueue();
     } else {
       /* 传了一半断掉：只补这一首（最多 5 回），不重传整个歌单 */
       XFER.n++; XFER.fail++;
@@ -4417,6 +4488,9 @@ function sendTrackToPeer(t, p) {
           await sleep(300);
         }
         if (pausedAt) { stallAt += Date.now() - pausedAt; pausedAt = 0; }
+        /* 让路：播放顺序变了，这首不再靠前（resortSendQueue 打的标记）。
+           只在块边界停，已经发出去的按断点续传接着用。 */
+        if (APP.sendDrop === t.id) { APP.sendDrop = ""; finish(false, "yield"); return; }
         if (Date.now() - stallAt > STALL_MS) { finish(false); return; }
         if (dc.readyState !== "open") { finish(false); return; }
         if (dc.bufferedAmount > HI) {
@@ -6049,19 +6123,13 @@ function prefetchHttp(t) {
 const PREF_ONE_MAX = 15 * 1024 * 1024;   // 单首超过 15MB 不再多备，避免内存抖动
 const PREF_TOTAL_MAX = 60 * 1024 * 1024; // 提前备两首时的总大小上限
 
-/* 按真实播放顺序往后取 n 首（不含当前），随机/循环都算上 */
+/* 按真实播放顺序往后取 n 首（不含当前）。顺序/随机/循环都走 playPlan，
+   随机时就是随机那一套顺序，不再偷偷退回歌单原顺序。 */
 function aheadTracks(n) {
-  const out = [], seen = new Set();
-  const add = (t) => {
-    if (!t || !t.id || t.id === APP.curId || seen.has(t.id)) return;
-    seen.add(t.id);
-    out.push(t);
-  };
-  add(peekNext());
-  if (out.length < n) {
-    for (const t of upcomingList()) { if (out.length >= n) break; add(t); }
-  }
-  return out.slice(0, n);
+  const out = [];
+  const plan = playPlan(0);
+  for (let i = 0; i < plan.length && out.length < n; i++) out.push(plan[i]);
+  return out;
 }
 
 function soloAhead() {
@@ -6122,18 +6190,51 @@ function ensureBuffer() {
     }
   }
   if (idx < 0) idx = 0;
-  const need = [list[idx]];
-  /* 下一首按当前模式算（随机时是随机那首，单曲循环就是自己），一并提前拉下来 */
-  const nx = peekNext();
-  if (nx && nx.id !== need[0].id) need.push(nx);
+  /* 缓冲跟着播放顺序走：当前 + 往后 2 首（随机时就是随机那套顺序）。
+     以前只备「当前 + 下一首」，第三首得等第一首放完才去要；
+     随机播放时下一首落在列表哪个位置完全随机，经常是「要了才发现排在一百首后面」。 */
+  const need = [];
+  const cur = list[idx];
+  if (cur) need.push(cur);
+  if (!APP.curId) {
+    /* 刚进房间、还没开始放（curId 空）：按歌单里待播那首往后数，
+       别用 playPlan（它按 curId 算，此时会让去拉列表最前面那两首） */
+    for (let k = idx + 1; k < list.length && need.length < 3; k++) need.push(list[k]);
+  } else {
+    playPlan(2).forEach((t) => {
+      if (t && need.length < 3 && !need.some((x) => x.id === t.id)) need.push(t);
+    });
+  }
   need.forEach((t) => {
     if (!t || t.url) return;
     /* 自己列表里有同一个文件就接过来，然后统一走 prepareTrack */
     if (adoptLocal(t) && t.url) { warmTrack(t); return; }
     prepareTrack(t);
   });
+  /* 顺序一变（切随机 / 切回顺序 / 切歌 / 改队列）：把已经发出去、现在不再靠前的
+     「要歌」请求收回来，别让对方继续为它排队占带宽 */
+  try { refreshAheadOrder(); } catch (e) {}
   warmNextTrack();
   renderNextUp();
+}
+
+/* 播放顺序变化后的收尾：撤回不靠前的要歌请求，并让传歌队列按新顺序重排 */
+function refreshAheadOrder() {
+  const keep = new Set();
+  if (APP.curId) keep.add(localId(APP.curId));
+  playPlan(3).forEach((t) => keep.add(localId(t.id)));
+  Object.keys(APP.needTimers || {}).forEach((k) => {
+    if (!keep.has(k.split("|")[0])) { clearTimeout(APP.needTimers[k]); delete APP.needTimers[k]; }
+  });
+  try { resortSendQueue(); } catch (e) {}
+}
+
+/* 播放顺序一变（切随机 / 切回顺序 / 单曲循环 / 切歌 / 队列增删改序）就调这里：
+   缓冲顺序和传歌顺序一起重算，正在传的那首如果不再靠前会在块边界让路。
+   以前顺序只在「加歌单那一刻」定死，用户中途切随机完全不影响传输，随机就成了摆设。 */
+function onPlayOrderChanged() {
+  try { refreshAheadOrder(); } catch (e) {}
+  try { ensureBuffer(); } catch (e) {}
 }
 
 /* 下一首的封面、歌词、音频缓冲都先备好，切过去直接出声 */
@@ -7117,6 +7218,8 @@ function queueMove(id, dir) {
     moveTrack(id, dir);
   }
   renderQueue();
+  /* 手动调了先后：缓冲/传输跟着换序 */
+  try { onPlayOrderChanged(); } catch (e) {}
 }
 function queueRemove(id) {
   if (APP.mode === "solo") {
@@ -7126,6 +7229,7 @@ function queueRemove(id) {
     ids.splice(j, 1);
     renderPlaylist();
     renderQueue();
+    try { onPlayOrderChanged(); } catch (e) {}
     toast("已从队列移除");
     return;
   }
@@ -7142,6 +7246,7 @@ function queueRemove(id) {
     setTimeout(() => publish(msg), 400);
   }
   renderQueue();
+  try { onPlayOrderChanged(); } catch (e) {}
   toast("已从队列移除");
 }
 /* 危险按钮两段式确认：点一次变「确认…」，3 秒内再点才执行；超时自动复位 */
@@ -11978,6 +12083,54 @@ function shuffleNeighbor(dir, list) {
   return null;
 }
 
+/* ===== 实际会播的顺序：预取与传歌的唯一依据（1.47.0） =====
+   以前传歌排的是「歌单第 1、2、3 首」，随机播放时用户第一首听的可能是第 87 首，
+   它排在几十首后面 —— 随机开了也没用，照样等。缓冲同理，只备「当前+下一首」，
+   而下一首在随机列表里可能是任意位置，等于没提前。
+   这里把「接下来到底放什么」算成一条确定的序列，顺序 / 随机 / 单曲循环 / 列表循环全算上，
+   而且和真切歌（shuffleNeighbor 跳过本轮听过的）保持完全一致，不另立一套规则。
+   limit>0 只算前 limit 首（预取用）；limit=0 算全部（传歌排位用）。 */
+function playPlan(limit) {
+  const list = activeTracks();
+  const out = [];
+  if (!list.length) return out;
+  if (APP.repeat === 2) return out;          // 单曲循环：下一首还是这一首，没别的要备
+  const want = Number(limit) > 0 ? Number(limit) : 0;
+  const seen = new Set(APP.curId ? [APP.curId] : []);
+  const push = (t) => {
+    if (!t || !t.id || seen.has(t.id)) return false;
+    seen.add(t.id);
+    out.push(t);
+    return want > 0 && out.length >= want;
+  };
+  if (APP.shuffle) {
+    const perm = shuffleOrder(list);
+    const cur = list.find((t) => t.id === APP.curId);
+    const start = cur ? perm.indexOf(trackKey(cur)) : -1;
+    const byKey = new Map();
+    list.forEach((t) => { const k = trackKey(t); if (!byKey.has(k)) byKey.set(k, t); });
+    const played = APP.shufflePlayed || new Set();
+    /* 第一圈跳过本轮听过的 —— 和 shuffleNeighbor 真切的顺序一致 */
+    for (let n = 1; n <= perm.length; n++) {
+      const k = perm[(start + n) % perm.length];
+      if (played.has(k)) continue;
+      if (push(byKey.get(k))) return out;
+    }
+    /* 一圈听完 shuffleNeighbor 会重开一轮，这里照样再排一遍（只算，不动状态） */
+    for (let n = 1; n <= perm.length; n++) {
+      if (push(byKey.get(perm[(start + n) % perm.length]))) return out;
+    }
+    return out;
+  }
+  const i = list.findIndex((t) => t.id === APP.curId);
+  const from = i >= 0 ? i + 1 : 0;
+  for (let k = from; k < list.length; k++) if (push(list[k])) return out;
+  if (APP.repeat === 1) {                    // 列表循环：后面没了就从头接
+    for (let k = 0; k < from && k < list.length; k++) if (push(list[k])) return out;
+  }
+  return out;
+}
+
 function shuffleRoundText() {
   const total = activeTracks().length;
   const n = Math.min(APP.shufflePlayed ? APP.shufflePlayed.size : 0, total);
@@ -12097,6 +12250,8 @@ function toggleShuffle() {
   renderShuffleBtn();
   saveMode();
   try { renderQueue(); } catch (e) {}
+  /* 切到随机 = 传歌顺序整个换一套：排队的任务和正在传的那首都按新顺序重排 */
+  try { onPlayOrderChanged(); } catch (e) {}
   publishMode();
   toast(modeText());
 }
@@ -12106,6 +12261,7 @@ function toggleRepeat() {
   APP.shuffleVer++;
   renderRepeatBtn();
   saveMode();
+  try { onPlayOrderChanged(); } catch (e) {}
   publishMode();
   toast(modeText());
 }
@@ -13062,7 +13218,13 @@ function renderXferBar() {
   if (APP.sending && APP.curSend && APP.curSend.t) {
     const t = APP.curSend.t;
     text = (APP.sendPaused ? "已暂停 · " : "正在传 · ") + t.name + " " + (t.pct || 0) + "%";
-    if (APP.sendQueue.length) text += " · 后面还有 " + APP.sendQueue.length + " 首";
+    if (APP.sendQueue.length) {
+      /* 把「接着传哪首」写出来：随机播放时它应该是随机那套里的下一首，
+         用户一眼能看出顺序到底按没按播放来 */
+      const nxt = APP.sendQueue[0] && APP.sendQueue[0].t;
+      text += " · 后面还有 " + APP.sendQueue.length + " 首" +
+        (nxt ? "（接着：" + biPretty(nxt.name).slice(0, 12) + "）" : "");
+    }
   } else if (APP.sendPaused && APP.sendQueue.length) {
     text = "已暂停 · 排队中 " + APP.sendQueue.length + " 首";
   } else if (APP.sendQueue.length) {
@@ -16789,6 +16951,26 @@ function renderAudioDiag() {
         const sec = Math.round(X.ms / 100) / 10;
         const via = R && R.ok ? "取文件走" + (R.via || "内核直读") + "（" + R.ms + "ms）" : "取文件走老路（bridge 分块）";
         return "上次 " + sz + " 用了 " + sec + " 秒，成功 " + X.ok + " 次 / 失败 " + X.fail + " 次；" + via;
+      })()) +
+    netCell("传歌顺序", (function () {
+      const q = APP.sendQueue || [];
+      const plan = (typeof playPlan === "function") ? playPlan(3) : [];
+      const names = plan.slice(0, 3).map((t) => biPretty(t.name).slice(0, 12));
+      if (!q.length && !names.length) return "没有待传";
+      const md = APP.shuffle ? "随机" : APP.repeat === 2 ? "单曲" : APP.repeat === 1 ? "列表" : "顺序";
+      return md + " → " + (names.length ? names.join(" › ") : "没有下一首") +
+        (q.length ? " · 队列 " + q.length + " 首" : "");
+    })(), "ok",
+      (function () {
+        const q = APP.sendQueue || [];
+        const live = APP.curSend && APP.curSend.t;
+        if (live) {
+          return "正在传「" + esc(biPretty(live.name)) + "」" +
+            (APP.sendDrop === live.id ? "（已不在前面，到块边界就让路）" : "") +
+            (q.length ? "，后面排 " + q.length + " 首" : "");
+        }
+        if (q.length) return "排队 " + q.length + " 首，按「马上要听的」顺序传，切随机/切歌会立刻重排";
+        return "待传队列空：要么都传完了，要么对方还没要歌";
       })()) +
     netCell("歌词简繁", (function () {
       const n = APP.t2sN || 0;
