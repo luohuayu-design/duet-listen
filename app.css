@@ -366,9 +366,11 @@
   .sheet{position:fixed;left:50%;bottom:0;z-index:51;width:100%;max-width:520px;max-height:80vh;
          display:flex;flex-direction:column;
          background:var(--card);border-top:1px solid var(--line);border-radius:20px 20px 0 0;
-         box-shadow:0 -12px 40px rgba(0,0,0,.55);padding:8px 14px calc(14px + env(safe-area-inset-bottom));
-         transform:translate(-50%,100%);transition:transform .25s ease}
-  .sheet.on{transform:translate(-50%,0)}
+         padding:8px 14px calc(14px + env(safe-area-inset-bottom));
+         visibility:hidden;
+         transform:translate(-50%,100%);
+         transition:transform .25s ease, visibility 0s linear .25s}
+  .sheet.on{transform:translate(-50%,0);visibility:visible;transition:transform .25s ease, visibility 0s}
   .sheetHandle{width:40px;height:4px;border-radius:4px;background:#3a3d50;margin:2px auto 10px;flex:none}
   .sheetHead{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;flex:none}
   .sheetTitle{font-size:15px;font-weight:700;display:flex;align-items:center;gap:8px}
@@ -682,7 +684,7 @@
   body.light .switch i,body.light .sheetHandle{background:#c3c9d8}
   body.light .toast{background:rgba(255,255,255,.98);box-shadow:0 8px 24px rgba(0,0,0,.18)}
   body.light .mask{background:rgba(10,12,20,.35)}
-  body.light .sheet{box-shadow:0 -12px 40px rgba(0,0,0,.22)}
+  body.light .sheet.on{box-shadow:0 -12px 40px rgba(0,0,0,.22)}
   body.light .chip.on,body.light .lyrLine.active{color:#1b1d26}
   body.light .modeIcon{background:rgba(var(--accentRgb),.12)}
 
@@ -695,7 +697,7 @@
   body.oled .mask{background:rgba(0,0,0,.68)}
   body.oled .plCover,body.oled .avatar,body.oled .chatAva,body.oled .coverBox,
   body.oled .progress,body.oled input[type=range]::-webkit-slider-runnable-track{background:#151519}
-  body.oled .sheet{box-shadow:0 -12px 40px rgba(0,0,0,.5)}
+  body.oled .sheet.on{box-shadow:0 -12px 40px rgba(0,0,0,.5)}
   /* ===== 歌曲信息 ===== */
   .infoHead{display:flex;align-items:center;gap:12px;margin-bottom:12px}
   .infoCover{width:64px;height:64px;border-radius:14px;background:var(--card2);overflow:hidden;flex:none;
@@ -1001,8 +1003,12 @@
   :focus-visible{outline:2px solid rgba(var(--accentRgb),.85);outline-offset:2px}
 
   /* ---- 抽屉 / 遮罩 / 轻提示 ---- */
-  .sheet{border-radius:24px 24px 0 0;box-shadow:0 -18px 48px rgba(0,0,0,.52);
+  /* 阴影只在展开时画：收起状态下盒子被 translate 到屏幕外，但 box-shadow 依然会
+     向上溢出到视口底部，24 个抽屉叠起来就是一条「渐变黑」，把页面底部压暗。
+     收起时 visibility:hidden，阴影不参与绘制；延迟 .25s 是为了让收起动画放完。 */
+  .sheet{border-radius:24px 24px 0 0;box-shadow:none;
     background:linear-gradient(180deg,#252746 0%,#1b1c33 100%);border-top:1px solid rgba(255,255,255,.14)}
+  .sheet.on{box-shadow:0 -18px 48px rgba(0,0,0,.52)}
   .sheetHandle{width:44px;height:5px;background:rgba(255,255,255,.16)}
   body.light .sheetHandle{background:#cbd2e2}
   .mask{-webkit-backdrop-filter:blur(3px);backdrop-filter:blur(3px)}
