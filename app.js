@@ -195,12 +195,15 @@ class MqttWS {
         resolve();
       };
 
+      /* 总时限要盖住「公共站故意晚一点才开始握手」那条路径：
+         现在公共站延后 1.2 秒起步、单站自己还有 20 秒超时，
+         24 秒的总线会把这条还差一口气的连接直接判死（表现是异地永远慢半拍）。 */
       const deadline = setTimeout(() => {
         if (done) return;
         done = true;
         socks.forEach((s) => { try { s.close(); } catch (e) {} });
         reject(new Error("连不上中转服务器"));
-      }, 24000);
+      }, 32000);
 
       this.brokers.forEach((url) => {
         let ws;
@@ -307,12 +310,13 @@ class MqttWS {
     /* 假死看门狗：换 WiFi/4G 后旧连接常常「看着是开的、其实早断了」，
        浏览器不会马上报 close。以前 PING 30 秒一次、判死 55 秒，
        切网之后要干等将近一分钟才开始重连；现在 20 秒一次 PING、
-       38 秒没有任何字节（正常时每 20 秒一次 PINGRESP，再加上房间里的 ping/state）
-       就主动掐掉重连。房间里有 6 秒一次的 ping，正常永远不会触到这条线。 */
+       30 秒没有任何字节（房间里有 6 秒一次的 ping，正常时每 6 秒就有一包）
+       就主动掐掉重连。原来的 38 秒对「公共站偶尔限流」是够宽的，
+       但异地时它意味着断网后要傻等半分钟，体感就是「一断就很久回不来」。 */
     clearInterval(this._wd);
     this._wd = setIntervalNative(() => {
       if (!this.connected) return;
-      if (Date.now() - (this.lastRx || 0) > 38000) {
+      if (Date.now() - (this.lastRx || 0) > 30000) {
         try { this.ws.close(); } catch (e) {}
         return;
       }
@@ -323,10 +327,10 @@ class MqttWS {
     if (this.onOnline) { try { this.onOnline(); } catch (e) {} }
   }
 
-  /* 这条中转现在「真的活着」：已连接、socket 开着、最近 38 秒内收到过数据 */
+  /* 这条中转现在「真的活着」：已连接、socket 开着、最近 30 秒内收到过数据 */
   alive() {
     return !!(this.connected && this.ws && this.ws.readyState === 1 &&
-      Date.now() - (this.lastRx || 0) < 38000);
+      Date.now() - (this.lastRx || 0) < 30000);
   }
 
   _doSubscribe() {
@@ -365,10 +369,12 @@ class MqttWS {
     if (this._closed) return;              // 已退房：不再安排了
     clearTimeout(this._retryTimer);
     this.idx = 0;
-    /* 退避重连：1.5s → 2.7s → 4.9s → 8.8s → 15.8s，最多 20 秒一次，加一点随机抖动，
-       避免多台设备同一秒同时重连把免费中转挤爆；连上后计数清零 */
-    this._retryN = Math.min((this._retryN || 0) + 1, 5);
-    const wait = Math.min(20000, 1500 * Math.pow(1.8, this._retryN - 1)) + Math.random() * 700;
+    /* 退避重连：1.0s → 1.6s → 2.6s → 4.1s → 6.6s → 8s 封顶，加一点随机抖动，
+       避免多台设备同一秒同时重连把免费中转挤爆；连上后计数清零。
+       原来最多要等 20 秒才再试一次，公共站抽一下就要空等小半分钟，
+       异地用户感知就是「莫名其妙断了、半天连不回来」。 */
+    this._retryN = Math.min((this._retryN || 0) + 1, 6);
+    const wait = Math.min(8000, 1000 * Math.pow(1.6, this._retryN - 1)) + Math.random() * 500;
     this._retryTimer = setTimeout(() => {
       if (this._closed) return;
       this.connect().catch(() => this._scheduleRetry());
@@ -676,7 +682,7 @@ audio.setAttribute("playsinline", "true");
 try { APP.posterTpl = Number(localStorage.getItem("duet_poster_tpl_v1")) || 0; } catch (e) {}
 
 /* 版本号：每次发版都必须改这一行，设置里会显示，也方便确认是否更新成功 */
-const APP_VER = "1.51.0";
+const APP_VER = "1.53.0";
 window.APP_VER = APP_VER;
 
 /* ===== 连接诊断：保留最近 120 条事件，出问题时可以导出给开发者看 ===== */
@@ -2023,6 +2029,9 @@ function renamePlaylist(pid) {
   if (intro !== null) p.intro = String(intro).trim().slice(0, 40);
   savePls();
   renderPlaylist();
+  /* 首页与选歌抽屉也显示歌单名：改完一起刷新，否则那边还是旧名字 */
+  try { renderPlsHome(); } catch (e) {}
+  try { if (APP.chooseMode) renderChooseList(); } catch (e) {}
   toast("已保存");
 }
 function deletePlaylist(pid) {
@@ -2207,8 +2216,8 @@ function renderPlsHome() {
     tip.textContent = q
       ? "匹配 " + rows.length + " 个歌单（共 " + APP.pls.length + " 个），点歌单进去看全部歌"
       : (inRoom
-        ? "你在房间里：点 🎧 把整单导入一起听；点歌单名字进去还能单独挑歌加。"
-        : "点歌单进去可以继续加歌、改名；行尾 ▶ 单机播放，🎧 整单导入一起听。");
+        ? "你在房间里：点 🎧 把整单导入一起听；长按歌单可以改名。"
+        : "点歌单进去可以继续加歌；长按可以改名；行尾 ▶ 单机播放，🎧 整单导入一起听。");
   }
 }
 
@@ -3220,14 +3229,16 @@ async function joinRoomChannel(room, joinSeq) {
       mq.connect().catch(() => {});
     };
     APP.mqs.push(mq);
-    /* 自己的 hub 立刻连；公共站晚 5 秒再连。
-       几路同时握手会互相抢带宽，TLS 慢的那条经常在这时候被判超时直接弃掉，
-       结果一端连了局域网、另一端只剩公共站，两边根本不在同一个服务器上。
-       晚 5 秒不影响体验：自建站正常时 1 秒内就连上了，公共站根本用不着。 */
+    /* 自己的 hub 立刻连；公共站晚 1.2 秒再连。
+       错开一点点是为了避免几路同时握手互相抢带宽（TLS 慢的那条容易被判超时弃掉，
+       结果一端连了局域网、另一端只剩公共站，两边不在同一个服务器上）。
+       但以前这个延后是 5 秒 —— 那是按「局域网 1 秒内必连上」估的，
+       异地时自建站根本连不上，这 5 秒就是纯白等：进房间先慢 5 秒才开始找公共站。
+       1.2 秒足够错开握手，异地也能在 3 秒内进房。 */
     if (url.indexOf("emqx.io") >= 0) {
       setTimeout(() => {
         if (APP.room === room && joinSeq === APP.roomSeq && !mq.connected) mq.connect().catch(() => {});
-      }, 5000);
+      }, 1200);
     } else {
       mq.connect().catch(() => {});
     }
@@ -8101,7 +8112,7 @@ function renderPlaylistIndex(box) {
       (APP.mode === "duet" ? '<button class="miniBtn" data-pact="toroom" title="整单导入一起听">🎧</button>' : "") +
       '<button class="miniBtn" data-pact="rename" title="改名 / 简介">✎</button>' +
       '<button class="miniBtn del" data-pact="del" title="删除歌单">✕</button></div>';
-  }).join("") + '<p class="plsTip">点歌单进入；点左边的方块可以给它换一张封面。' +
+  }).join("") + '<p class="plsTip">点歌单进入；长按歌单行可以直接改名；点左边的方块可以给它换一张封面。' +
     (q ? "上面的搜索框还能搜歌单里的歌，命中会标出「含《…》」。"
       : (APP.mode === "duet"
         ? "加歌可以进歌单点「📁 导入文件夹」整夹导，或去「我的歌曲」点行尾的 ＋ 一首首加；歌单里的歌在房间里点一下就能加到一起听。"
@@ -8859,6 +8870,68 @@ function opSort() {
   setTimeout(() => publish(msg), 400);
 }
 
+
+/* ===================== 长按歌单行 → 重命名（v1.52.0） =====================
+   歌单一多，改名要先点进歌单再找 ✎（首页那排甚至没有 ✎）。
+   现在按住任意歌单行 0.55 秒直接弹改名框；松手后那一下 click 会被吃掉，
+   不会顺手把歌单打开。按在按钮（删除 / 播放 / ＋）或封面上不算，那是它们自己的操作。 */
+let _lp = null;          // { pid, row, x, y, timer }
+let _lpEat = false;      // 刚长按过：吃掉紧随其后的那次 click
+
+function lpStop() {
+  if (_lp && _lp.timer) { clearTimeout(_lp.timer); }
+  if (_lp && _lp.row) _lp.row.classList.remove("lp-hi");
+  _lp = null;
+}
+function lpFire() {
+  if (!_lp) return;
+  const job = _lp;
+  _lp = null;
+  _lpEat = true;                       // 这次手势的手抬起来不要再触发点击
+  try { haptic("longPress"); } catch (e) {}
+  if (job.row) {
+    job.row.classList.add("lp-hi");
+    setTimeout(() => { if (job.row) job.row.classList.remove("lp-hi"); }, 420);
+  }
+  renamePlaylist(job.pid);
+}
+function lpBind(box) {
+  if (!box || box._lpBound) return;
+  box._lpBound = true;
+  box.addEventListener("pointerdown", (e) => {
+    if (e.button && e.button !== 0) return;                        // 只认左键 / 手指
+    const row = e.target.closest(".plsItem");
+    if (!row) return;
+    const pid = row.getAttribute("data-pid") || row.getAttribute("data-cpid");
+    if (!pid) return;
+    if (e.target.closest("button") || e.target.closest(".plsCover")) return;
+    lpStop();
+    _lp = {
+      pid: pid, row: row, x: e.clientX, y: e.clientY,
+      timer: setTimeout(lpFire, 550),
+    };
+  });
+  /* 安卓长按会弹「复制 / 全选」系统菜单，正好盖住改名框 */
+  box.addEventListener("contextmenu", (e) => {
+    if (e.target.closest(".plsItem")) e.preventDefault();
+  });
+}
+lpBind(UI.playlist);
+lpBind($("#plsHomeList"));
+document.addEventListener("pointermove", (e) => {
+  if (!_lp) return;
+  if (Math.abs(e.clientX - _lp.x) > 10 || Math.abs(e.clientY - _lp.y) > 10) lpStop();  // 在滚动，不是长按
+}, { passive: true });
+document.addEventListener("pointerup", lpStop, { passive: true });
+document.addEventListener("pointercancel", lpStop, { passive: true });
+/* 每一次新的按下都是新手势：先把「吃掉 click」的标志复位，免得误吃下一次点击 */
+document.addEventListener("pointerdown", () => { _lpEat = false; }, true);
+document.addEventListener("click", (e) => {
+  if (!_lpEat) return;
+  _lpEat = false;
+  e.stopPropagation();
+  e.preventDefault();
+}, true);
 /* ===================== 歌词（.lrc） ===================== */
 /* 解析成 [{t: 秒, text: 歌词}]，同一句有多个时间标签也能处理 */
 function parseLrc(text) {
@@ -17351,6 +17424,32 @@ function renderNetPanel() {
 
   UI.netGrid.innerHTML =
     netCell("连接方式", how, howCls, howHint, true) +
+    netCell("信令中转", (function () {
+      /* 直连（P2P）通了以后，声音和同步其实已经不走服务器了；
+         但「谁能找到谁、断线后能不能回来」全靠这里。
+         异地时这一格通常是 emqx.io（境外公共站），延迟高、有速率限制，
+         所以「能一起听」和「连接稳」是两件事，这一格就是用来分开看的。 */
+      const ms = APP.mqs || [];
+      if (!APP.room) return "未进房间";
+      if (!ms.length) return "没有连接";
+      const nice = (u) => String(u || "").replace(/^wss?:\/\//, "").replace(/\/mqtt.*$/, "").replace(/:808[34]$/, "");
+      const on = ms.filter((m) => m.alive());
+      if (on.length) {
+        const names = [];
+        on.forEach((m) => {
+          const n = nice(m.brokers && m.brokers[0]);
+          if (n && names.indexOf(n) < 0) names.push(n);
+        });
+        const oldest = Math.max.apply(null, on.map((m) => Date.now() - (m.lastRx || 0)));
+        return names.join(" + ") + " · " + Math.max(0, Math.round(oldest / 1000)) + " 秒前有包";
+      }
+      const open = ms.filter((m) => m.connected);
+      if (open.length) {
+        return "看着连着，已 " + Math.max(0, Math.round((Date.now() - (open[0].lastRx || 0)) / 1000)) + " 秒没回包";
+      }
+      return "全部断开，正在重连";
+    })(), (APP.mqs || []).some((m) => m.alive()) ? "ok" : "warn",
+      "同一 Wi-Fi 走自建站（局域网，几毫秒）；异地只能走公共站（境外，200ms 起且有限流）") +
     netCell("延迟", rtt == null ? "—" : rtt + "ms", rttCls,
       rtt == null ? "还没有测到对方" : rtt < 80 ? "很流畅" : rtt < 200 ? "略有延迟" : "延迟偏高，建议换网络") +
     netCell("丢包", loss == null ? "采样中" : loss + "%", lossCls,

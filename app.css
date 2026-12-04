@@ -580,8 +580,11 @@
   .plChips{display:flex;align-items:center;gap:8px;margin-top:8px;overflow-x:auto;padding-bottom:2px}
   .plChips .chip{white-space:nowrap}
   .plsItem{display:flex;align-items:center;gap:8px;background:var(--card2);border:1px solid var(--line);
-    border-radius:12px;padding:10px;cursor:pointer}
+    border-radius:12px;padding:10px;cursor:pointer;
+    -webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
   .plsItem:active{transform:scale(.99)}
+  /* 长按改名：按住满 0.55 秒给一下高亮，松手弹改名框 */
+  .plsItem.lp-hi{border-color:var(--accent);background:rgba(var(--accentRgb),.16);transform:scale(.98)}
   .plsItem.cur{border-color:var(--accent);background:rgba(var(--accentRgb),.12)}
   .plsHead{display:flex;align-items:center;gap:6px;margin-bottom:8px}
   .plsHead .plName{flex:1;min-width:0;display:flex;flex-direction:column;line-height:1.3}
