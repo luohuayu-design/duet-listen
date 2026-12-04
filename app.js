@@ -429,6 +429,20 @@ let _hubDirAt = 0, _hubDirP = null;
 function hubDirectory() { return HUB_DIRECTORY; }
 
 /* force：忽略 45 秒节流。隧道换了域名、所有连接都连不上时用这个。 */
+/* 地址簿有三条来源，谁先回有效内容就用谁：
+   ① GitHub Pages（固定地址，国内时通时不通）
+   ② api.github.com 同仓库的文件内容（实测 github.com:443 被墙时它仍然通，且不走 CDN 缓存）
+   ③ jsDelivr 镜像（海外节点，拿得到但不及时，只当最后一道）
+   只有一条来源的话，Pages 一被墙 App 就永远拿不到新域名 —— 异地等于彻底断掉。 */
+function hubDirSources() {
+  const list = [];
+  const base = hubDirectory();
+  if (base) list.push({ url: base, json: false });
+  list.push({ url: "https://api.github.com/repos/luohuayu-design/duet-listen/contents/hub.json", json: true });
+  list.push({ url: "https://cdn.jsdelivr.net/gh/luohuayu-design/duet-listen@main/hub.json", json: false });
+  return list;
+}
+
 function tunnelHubDir(force) {
   const now = Date.now();
   if (!force && now - _hubDirAt < 45000) return Promise.resolve("");
@@ -436,23 +450,33 @@ function tunnelHubDir(force) {
   _hubDirAt = now;
   _hubDirP = new Promise((resolve) => {
     let done = false;
+    const srcs = hubDirSources();
+    let left = srcs.length;
     const fin = (v) => { if (!done) { done = true; resolve(v); } };
-    const timer = setTimeout(() => fin(""), 6000);
-    try {
-      fetch(hubDirectory() + "?t=" + now, { cache: "no-store" })
-        .then((r) => (r && r.ok ? r.json() : null))
+    const timer = setTimeout(() => fin(""), 7000);
+    srcs.forEach((s) => {
+      const opt = { cache: "no-store" };
+      /* GitHub 内容接口要 raw 才能直接拿到文件正文，否则是 base64 的 JSON 外壳 */
+      if (s.json) opt.headers = { Accept: "application/vnd.github.raw" };
+      const url = s.url + (s.url.indexOf("?") >= 0 ? "&" : "?") + "t=" + now;
+      let p;
+      try { p = fetch(url, opt); } catch (e) { p = Promise.reject(e); }
+      p.then((r) => (r && r.ok ? r.json() : null))
         .then((j) => {
-          clearTimeout(timer);
           const u = j && String(j.url || "").trim();
           const ts = Number(j && j.ts) || 0;
-          if (!/^wss?:\/\/\S+$/i.test(u)) return fin("");
-          if (ts && now - ts * 1000 > HUB_DIR_FRESH_MS) return fin("");
+          if (!/^wss?:\/\/\S+$/i.test(u)) return;
+          if (ts && now - ts * 1000 > HUB_DIR_FRESH_MS) return;
           try { localStorage.setItem(HUB_AUTO_KEY, u); } catch (e) {}
           try { if (window.DIAG) DIAG.push("中转", "地址簿 → " + u.replace(/^wss?:\/\//, "").split("/")[0]); } catch (e) {}
+          clearTimeout(timer);
           fin(u);
         })
-        .catch(() => { clearTimeout(timer); fin(""); });
-    } catch (e) { clearTimeout(timer); fin(""); }
+        .catch(() => {})
+        .then(() => {
+          if (--left <= 0) { clearTimeout(timer); fin(""); }
+        });
+    });
   });
   _hubDirP.then(() => { _hubDirP = null; }, () => { _hubDirP = null; });
   return _hubDirP;
@@ -732,7 +756,7 @@ audio.setAttribute("playsinline", "true");
 try { APP.posterTpl = Number(localStorage.getItem("duet_poster_tpl_v1")) || 0; } catch (e) {}
 
 /* 版本号：每次发版都必须改这一行，设置里会显示，也方便确认是否更新成功 */
-const APP_VER = "1.54.0";
+const APP_VER = "1.55.0";
 window.APP_VER = APP_VER;
 
 /* ===== 连接诊断：保留最近 120 条事件，出问题时可以导出给开发者看 ===== */
@@ -4364,8 +4388,27 @@ function pumpSendQueue() {
   while (APP.sendQueue.length) {
     const job = APP.sendQueue[0];
     const p = APP.peers[job.pid];
-    if (!p || !p.pc || p.pc.connectionState !== "connected") { APP.sendQueue.shift(); continue; }
+    if (!p) { APP.sendQueue.shift(); continue; }
     if (!job.t.blob && !job.t.ref) { APP.sendQueue.shift(); continue; }
+    if (!p.pc || p.pc.connectionState !== "connected") {
+      /* 直连没通（异地 / 对称 NAT / 一方在流量）：任务绝不能丢。
+         以前这里直接 shift，任务静默消失，对方只能反复"缺歌"，异地等于永远传不过去。
+         现在等 8 秒，还没打通就自动改走服务器中转（分片上传 + songUrl 广播）。 */
+      if (!job.waitAt) job.waitAt = Date.now();
+      if (Date.now() - job.waitAt >= 8000) {
+        APP.sendQueue.shift();
+        const t0 = job.t;
+        if (t0 && !t0.relayUrl) {
+          if (window.DIAG) DIAG.push("中转", "「" + t0.name + "」直连 8 秒没通，改走服务器");
+          relayUpload(t0, "nop2p");
+        }
+        continue;
+      }
+      if (!APP._pumpT) {
+        APP._pumpT = setTimeout(() => { APP._pumpT = 0; pumpSendQueue(); }, 1500);
+      }
+      return;
+    }
     /* 引用模式：传歌前现场把音频读出来，读完再发 */
     if (!job.t.blob) {
       APP.sending = true;
@@ -4415,7 +4458,9 @@ function waitDcDrain(dc, low) {
 /* ===== 音频兜底中转（走班级网站这台服务器） =====
    直连打不通的原因很杂：校园网 AP 隔离、一方在流量、免费 TURN 排队超时。
    这时发送方把歌传到班级网站，接收方直接从服务器流式播放——同一个局域网，稳且快。 */
-const RELAY = { up: {}, bad: 0 };
+const RELAY = { up: {}, bad: 0, tried: {}, chain: Promise.resolve(), pending: 0, baseDead: 0 };
+const RELAY_CHUNK = 4 * 1024 * 1024;      // 4MB 一片：撞不到 Cloudflare 的 100MB 请求体上限
+const RELAY_MAX = 250 * 1024 * 1024;      // 和服务器落盘上限对齐，超了不上传直接提示
 /* 传歌实测账本：诊断里那格「传歌速度」就靠它，比以前只能凭感觉说「慢」强 */
 const XFER = { n: 0, ok: 0, fail: 0, mbps: 0, ms: 0, size: 0, via: "" };
 function duetSrvBase() {
@@ -4427,6 +4472,29 @@ function duetSrvBase() {
       if (b) return b;
     }
   } catch (e) {}
+  return "";
+}
+/* 中转地址：优先用「当前信令地址」的 http 源。
+   以前取的是 updLocal（只有手动填过本机地址才有，且往往是 192.168.x.x），
+   现在异地走隧道时信令就是 https://xxx.trycloudflare.com —— 用它，对方才够得着。
+   如果信令是公共站（broker.emqx.io 之类），后面第一次上传会 404，靠 RELAY.baseDead 停手。 */
+function relayBase() {
+  const cands = [];
+  try { if (typeof hubUrl === "function") cands.push(hubUrl()); } catch (e) {}
+  try { if (typeof lanHubUrl === "function") cands.push(lanHubUrl()); } catch (e) {}
+  try { cands.push(duetSrvBase()); } catch (e) {}
+  for (let i = 0; i < cands.length; i++) {
+    let s = String(cands[i] || "").trim();
+    if (!s) continue;
+    s = s.replace(/^ws(s?):\/\//i, "http$1://").replace(/\/mqtt\/?$/i, "");
+    try {
+      const u = new URL(s);
+      if (!u.hostname) continue;
+      /* 公共 broker 上没有我们的站，别拿它当中转（省一次必然失败的请求） */
+      if (/emqx|mosquitto|hivemq|shiftr|cloudamqp|bevywise/i.test(u.hostname)) continue;
+      return u.origin;
+    } catch (e) {}
+  }
   return "";
 }
 /* 引用模式的歌没有 blob，得现场从手机读一次 */
@@ -4441,62 +4509,100 @@ async function trackBlobOf(t) {
   }
   return null;
 }
-function relayPost(base, blob, name, onPct) {
-  return new Promise((res, rej) => {
+/* 分片上传：4MB 一片、一片一个请求。
+   为什么要分片：Cloudflare 免费套餐对单个请求体卡 100MB，一首无损就顶到线；
+   而且异地弱网下整首 POST 一断就得从头来，分片只补丢的那片。 */
+async function relayPostChunk(base, blob, name, onPct) {
+  const total = Math.max(1, Math.ceil(blob.size / RELAY_CHUNK));
+  const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  const hdr = () => {
+    const h = {
+      "Content-Type": "application/octet-stream",
+      "X-Chunk-Id": id,
+      "X-Chunk-Total": String(total),
+      "X-Chunk-Size": String(RELAY_CHUNK),
+      "X-File-Name": encodeURIComponent(name || "audio"),
+    };
+    if (typeof DUET_TOKEN === "string" && DUET_TOKEN) h["X-Duet-Token"] = DUET_TOKEN;
+    return h;
+  };
+  const sendOne = (i) => new Promise((res, rej) => {
     const xhr = new XMLHttpRequest();
-    xhr.open("POST", base + "/api/duet/audio");
-    /* 服务端配了令牌就必须带，否则 403（令牌为空时服务端不校验，老站照样能用） */
-    try { if (typeof DUET_TOKEN === "string" && DUET_TOKEN) xhr.setRequestHeader("X-Duet-Token", DUET_TOKEN); } catch (e) {}
-    xhr.timeout = 180000;
-    if (xhr.upload) {
-      xhr.upload.onprogress = (e) => { if (e.lengthComputable && onPct) onPct(Math.round(e.loaded * 100 / e.total)); };
-    }
+    xhr.open("POST", base + "/api/duet/audio/chunk");
+    const h = hdr();
+    Object.keys(h).forEach((k) => { try { xhr.setRequestHeader(k, h[k]); } catch (e) {} });
+    try { xhr.setRequestHeader("X-Chunk-Idx", String(i)); } catch (e) {}
+    xhr.timeout = 90000;
     xhr.onload = () => {
       let d = null;
       try { d = JSON.parse(xhr.responseText); } catch (e) {}
-      if (d && d.ok && d.url) res(d);
-      else rej(new Error((d && d.message) || ("服务器返回 " + xhr.status)));
+      /* 409 = 服务器发现中间缺片，告诉我从第几片重来（大文件断流后靠它续上） */
+      if (xhr.status === 409 && d && typeof d.resume === "number") return res({ rewind: d.resume });
+      if (d && d.ok) return res(d);
+      rej(new Error((d && d.message) || ("服务器返回 " + xhr.status)));
     };
     xhr.onerror = () => rej(new Error("连不上中转服务器"));
-    xhr.ontimeout = () => rej(new Error("上传超时"));
-    try {
-      const fd = new FormData();
-      fd.append("f", blob, name || "audio");
-      xhr.send(fd);
-    } catch (e) { rej(e); }
+    xhr.ontimeout = () => rej(new Error("分片上传超时"));
+    try { xhr.send(blob.slice(i * RELAY_CHUNK, Math.min(blob.size, (i + 1) * RELAY_CHUNK))); } catch (e) { rej(e); }
   });
+
+  let i = 0;
+  while (i < total) {
+    let tries = 0, done = null;
+    for (;;) {
+      try { done = await sendOne(i); break; }
+      catch (e) {
+        if (++tries >= 3) throw e;
+        await new Promise((r) => setTimeout(r, 700 * tries));
+      }
+    }
+    if (done && typeof done.rewind === "number") {
+      i = Math.max(0, Math.min(total - 1, done.rewind));
+      continue;
+    }
+    if (done && done.url) { if (onPct) onPct(100); return done; }
+    i++;
+    if (onPct) onPct(Math.round(i * 100 / total));
+  }
+  throw new Error("分片没有收尾");
 }
-/* 把一首歌传到服务器并告诉房间里的人：失败不抛错，只当没这条兜底 */
+/* 把一首歌传到服务器并告诉房间里的人：失败不抛错，只当没这条兜底。
+   v1.55.0：异地（公网/隧道）也走这条路 —— 两台手机直连打不通时它是唯一稳的兜底。
+   以前这里判断「公网就跳过」，结果异地一断直连就彻底没声音，等于把兜底关掉了。 */
 async function relayUpload(t, why) {
   if (!t || !t.id) return "";
   if (t.relayUrl) return t.relayUrl;
   if (RELAY.up[t.id]) return "";
-  /* 走公网隧道时不整首上传：ngrok 免费额度 1GB/月，一首无损就吃掉四分之一。
-     公网下只做信令，音频交给 P2P；打不通就如实告诉用户，别悄悄耗光流量。 */
-  if (typeof hubIsPublic === "function" && hubIsPublic()) {
-    if (!RELAY.pubWarned) {
-      RELAY.pubWarned = true;
-      hint("当前走公网中转，为了不耗流量不做整首上传；直连不通时请连同一个 Wi-Fi", 5200);
-      if (window.DIAG) DIAG.push("中转", "公网模式下跳过整首上传");
-    }
-    return "";
-  }
-  const base = duetSrvBase();
-  if (!base) return "";
   if (typeof wifiBlocked === "function" && wifiBlocked()) return "";   // 「只在 Wi-Fi 下传歌」也管着中转
+  /* 同一首最多试两回：再多就是在拿对方流量和你的出口带宽做无用功 */
+  RELAY.tried[t.id] = (RELAY.tried[t.id] || 0) + 1;
+  if (RELAY.tried[t.id] > 2) return "";
+  const base = relayBase();
+  if (!base) return "";
+  if (RELAY.baseDead && Date.now() - RELAY.baseDead < 120000) return "";
+
   RELAY.up[t.id] = true;
+  RELAY.pending++;
   const prevState = t.state;
   t.state = "relay";
   t.pct = 0;
   renderPlaylist();
   try {
+    /* 一次只传一首：几条并发分片会把出口带宽和 CF 连接池挤死，反而更慢 */
+    await RELAY.chain;
     const blob = await trackBlobOf(t);
     if (!blob) throw new Error("本机没有这首歌的音频");
-    const d = await relayPost(base, blob, t.name, (pct) => {
+    if (blob.size > RELAY_MAX) {
+      hint("「" + t.name + "」有 " + Math.round(blob.size / 1048576) + "MB，超过中转上限，请连同一个 Wi-Fi", 5200);
+      throw new Error("文件超过中转上限");
+    }
+    const task = relayPostChunk(base, blob, t.name, (pct) => {
       /* 上传进度一秒能来十几条，整表重绘会把界面拖住；只改这一行 */
       t.pct = pct;
       paintTrackPct(t);
     });
+    RELAY.chain = task.catch(() => {});
+    const d = await task;
     t.relayUrl = /^https?:/i.test(d.url) ? d.url : base + d.url;
     t.size = Number(d.size) || t.size || blob.size;
     t.state = "local";
@@ -4504,16 +4610,20 @@ async function relayUpload(t, why) {
     t.fail = false;
     t.retry = 0;
     publish({ k: "songUrl", from: APP.me, id: t.id, url: t.relayUrl, size: t.size, name: t.name });
-    if (window.DIAG) DIAG.push("中转", "「" + t.name + "」已上传，对方可直接取");
+    if (window.DIAG) DIAG.push("中转", "「" + t.name + "」已上传，对方可直接取（" + Math.round(t.size / 1048576) + "MB）");
     hint("直连不通，「" + t.name + "」已走服务器中转", 3000);
     return t.relayUrl;
   } catch (e) {
     t.state = prevState === "relay" ? "local" : prevState;
     t.pct = 0;
     RELAY.bad++;
-    if (window.DIAG) DIAG.push("中转", "上传失败：" + ((e && e.message) || e));
+    const msg = String((e && e.message) || e);
+    /* 404 / 连不上：说明当前信令站根本没有这台机器（公共 broker），两分钟内别再试 */
+    if (/404|连不上|Failed|NetworkError|Load failed/i.test(msg)) RELAY.baseDead = Date.now();
+    if (window.DIAG) DIAG.push("中转", "上传失败：" + msg);
     return "";
   } finally {
+    RELAY.pending--;
     delete RELAY.up[t.id];
     renderPlaylist();
   }
