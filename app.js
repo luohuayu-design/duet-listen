@@ -756,7 +756,7 @@ audio.setAttribute("playsinline", "true");
 try { APP.posterTpl = Number(localStorage.getItem("duet_poster_tpl_v1")) || 0; } catch (e) {}
 
 /* 版本号：每次发版都必须改这一行，设置里会显示，也方便确认是否更新成功 */
-const APP_VER = "1.55.0";
+const APP_VER = "1.56.0";
 window.APP_VER = APP_VER;
 
 /* ===== 连接诊断：保留最近 120 条事件，出问题时可以导出给开发者看 ===== */
@@ -4509,12 +4509,38 @@ async function trackBlobOf(t) {
   }
   return null;
 }
-/* 分片上传：4MB 一片、一片一个请求。
-   为什么要分片：Cloudflare 免费套餐对单个请求体卡 100MB，一首无损就顶到线；
-   而且异地弱网下整首 POST 一断就得从头来，分片只补丢的那片。 */
-async function relayPostChunk(base, blob, name, onPct) {
+/* 分片上传：4MB 一片、3 片并发。
+   为什么分片：Cloudflare 免费套餐对单个请求体卡 100MB，一首无损就顶到线；
+   而且异地弱网下整首 POST 一断就得从头来，分片只补丢的那片。
+   为什么能并发：服务端 1.56 起每片独立落盘（.part/<id>/<idx>.bin），不依赖顺序；
+   串行时单连接吞吐吃不满上行带宽，40MB 的无损要多等一倍。
+   断点续传：开传前先问一次「哪些片已经在了」，App 被杀 / 切歌后重启能接着传。 */
+const RELAY_PAR = 3;
+
+/* 同一首歌要生成同一个 id，否则每次重传都是新目录，续传就白做了。
+   用「歌名 + 字节数」做个 djb2，服务器只允许 [a-z0-9]，所以前缀加 t。 */
+function relayChunkId(t, blob) {
+  const s = String((t && t.name) || "") + "|" + String((blob && blob.size) || 0);
+  let h = 5381;
+  for (let i = 0; i < s.length; i++) h = (((h * 33) ^ s.charCodeAt(i)) >>> 0);
+  return ("t" + h.toString(36) + String((blob && blob.size) || 0)).slice(0, 36);
+}
+
+/* 问服务器「这首已经收到哪几片了」。已合并完会回 done + url，连重传都省了。
+   必须带时间戳：PWA 的 Service Worker 会缓存同 URL 的 GET，第二次问会拿到
+   第一次的旧答案（结果是「明明传完了还说没有」，白传一遍）。 */
+async function relayQuery(base, id, total) {
+  const q = "?id=" + encodeURIComponent(String(id)) + "&total=" + String(total) + "&_=" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  const h = {};
+  if (typeof DUET_TOKEN === "string" && DUET_TOKEN) h["X-Duet-Token"] = DUET_TOKEN;
+  const r = await fetch(base + "/api/duet/audio/chunk" + q, { headers: h, cache: "no-store" });
+  if (!r.ok) throw new Error("查询已传分片失败 " + r.status);
+  return await r.json();
+}
+
+async function relayPostChunk(base, blob, name, onPct, idWant) {
   const total = Math.max(1, Math.ceil(blob.size / RELAY_CHUNK));
-  const id = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  const id = idWant || (Date.now().toString(36) + Math.random().toString(36).slice(2, 8));
   const hdr = () => {
     const h = {
       "Content-Type": "application/octet-stream",
@@ -4532,11 +4558,12 @@ async function relayPostChunk(base, blob, name, onPct) {
     const h = hdr();
     Object.keys(h).forEach((k) => { try { xhr.setRequestHeader(k, h[k]); } catch (e) {} });
     try { xhr.setRequestHeader("X-Chunk-Idx", String(i)); } catch (e) {}
+    /* 单片 4MB，90 秒还传不完说明这条链路已经废了，交给重试判定 */
     xhr.timeout = 90000;
     xhr.onload = () => {
       let d = null;
       try { d = JSON.parse(xhr.responseText); } catch (e) {}
-      /* 409 = 服务器发现中间缺片，告诉我从第几片重来（大文件断流后靠它续上） */
+      /* 老服务端（1.55 及以前）会回 409 让从第 N 片重来；新服务端不会 */
       if (xhr.status === 409 && d && typeof d.resume === "number") return res({ rewind: d.resume });
       if (d && d.ok) return res(d);
       rej(new Error((d && d.message) || ("服务器返回 " + xhr.status)));
@@ -4546,23 +4573,70 @@ async function relayPostChunk(base, blob, name, onPct) {
     try { xhr.send(blob.slice(i * RELAY_CHUNK, Math.min(blob.size, (i + 1) * RELAY_CHUNK))); } catch (e) { rej(e); }
   });
 
-  let i = 0;
-  while (i < total) {
-    let tries = 0, done = null;
+  /* 续传：先看服务器手上有什么 */
+  const doneSet = new Set();
+  try {
+    const before = await relayQuery(base, id, total);
+    if (before && before.done && before.url) {
+      if (onPct) onPct(100);
+      try { if (window.DIAG) DIAG.push("中转", "「" + name + "」服务器上已有完整文件，跳过上传"); } catch (e) {}
+      return { url: before.url, size: before.size || blob.size, resumed: true };
+    }
+    if (before && Array.isArray(before.have)) before.have.forEach((k) => doneSet.add(k));
+  } catch (e) { /* 查询失败就当没有，老老实实从头传 */ }
+
+  if (onPct) onPct(Math.round(doneSet.size * 100 / total));
+  if (doneSet.size) {
+    try { if (window.DIAG) DIAG.push("中转", "「" + name + "」续传，服务器已有 " + doneSet.size + "/" + total + " 片"); } catch (e) {}
+  }
+
+  const queue = [];
+  for (let i = 0; i < total; i++) if (!doneSet.has(i)) queue.push(i);
+  if (!queue.length) throw new Error("没有要传的分片");
+
+  let cursor = 0;
+  let fatal = null;
+  let urlRes = null;
+
+  const worker = async () => {
     for (;;) {
-      try { done = await sendOne(i); break; }
-      catch (e) {
-        if (++tries >= 3) throw e;
-        await new Promise((r) => setTimeout(r, 700 * tries));
+      if (fatal) return;
+      if (cursor >= queue.length) return;
+      const i = queue[cursor++];
+      let tries = 0;
+      let got = null;
+      for (;;) {
+        try { got = await sendOne(i); break; }
+        catch (e) {
+          if (++tries >= 3) { fatal = fatal || e; return; }
+          await new Promise((r) => setTimeout(r, 700 * tries));
+        }
       }
+      if (got && typeof got.rewind === "number") {
+        /* 老服务端要求按序：把指定的那片塞回队尾，进度不推进 */
+        queue.push(got.rewind);
+        continue;
+      }
+      if (got && got.url) urlRes = got;
+      doneSet.add(i);
+      /* 留 1% 给收尾合并：所有片传完服务器还要拼文件，别提前显示 100% */
+      if (onPct) onPct(Math.min(99, Math.round(doneSet.size * 100 / total)));
     }
-    if (done && typeof done.rewind === "number") {
-      i = Math.max(0, Math.min(total - 1, done.rewind));
-      continue;
-    }
-    if (done && done.url) { if (onPct) onPct(100); return done; }
-    i++;
-    if (onPct) onPct(Math.round(i * 100 / total));
+  };
+
+  const par = Math.max(1, Math.min(RELAY_PAR, queue.length));
+  await Promise.all(Array.from({ length: par }, worker));
+  if (fatal) throw fatal;
+
+  if (urlRes) { if (onPct) onPct(100); return urlRes; }
+
+  /* 并发下最后一个片可能会拿到 finalizing（别人正在合），问一次结果 */
+  for (let k = 0; k < 6; k++) {
+    await new Promise((r) => setTimeout(r, 400 + k * 300));
+    try {
+      const q = await relayQuery(base, id, total);
+      if (q && q.done && q.url) { if (onPct) onPct(100); return { url: q.url, size: q.size || blob.size }; }
+    } catch (e) {}
   }
   throw new Error("分片没有收尾");
 }
@@ -4588,7 +4662,8 @@ async function relayUpload(t, why) {
   t.pct = 0;
   renderPlaylist();
   try {
-    /* 一次只传一首：几条并发分片会把出口带宽和 CF 连接池挤死，反而更慢 */
+    /* 一次只传一首：整首之间串行，避免几首歌互相抢出口带宽。
+       一首之内是 3 片并发（见 relayPostChunk），单连接吃不满上行带宽。 */
     await RELAY.chain;
     const blob = await trackBlobOf(t);
     if (!blob) throw new Error("本机没有这首歌的音频");
@@ -4600,7 +4675,7 @@ async function relayUpload(t, why) {
       /* 上传进度一秒能来十几条，整表重绘会把界面拖住；只改这一行 */
       t.pct = pct;
       paintTrackPct(t);
-    });
+    }, relayChunkId(t, blob));
     RELAY.chain = task.catch(() => {});
     const d = await task;
     t.relayUrl = /^https?:/i.test(d.url) ? d.url : base + d.url;
