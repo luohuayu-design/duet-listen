@@ -408,9 +408,59 @@ function hubUrl() {
   try {
     const v = String(localStorage.getItem(HUB_KEY) || "").trim();
     if (/^wss?:\/\/\S+$/i.test(v)) return withToken(v);
+    /* 没有手填就看地址簿下发的隧道地址（见下面的 tunnelHubDir） */
+    const a = String(localStorage.getItem(HUB_AUTO_KEY) || "").trim();
+    if (/^wss?:\/\/\S+$/i.test(a)) return withToken(a);
   } catch (e) {}
   return "";
 }
+
+/* ===================== 公网地址簿（v1.54.0） =====================
+   没有域名也能做异地穿透：cloudflared 的 quick tunnel 免费、不用账号，
+   但每次重启会换一个随机域名 —— 变的是域名，不是入口。
+   守护脚本把最新域名写到 GitHub Pages 上的 hub.json（固定地址、带 CORS），
+   App 进房前拉一次，自动换成新域名，用户不用再手动粘贴。
+   令牌绝不写进 Pages（那是公开仓库）：地址簿只放域名，token 由 App 本地拼。 */
+const HUB_AUTO_KEY = "duet_hub_auto";
+const HUB_DIRECTORY = "https://luohuayu-design.github.io/duet-listen/hub.json";
+const HUB_DIR_FRESH_MS = 7 * 86400 * 1000;   // 地址簿超过 7 天视为失效，别拿旧域名死磕
+let _hubDirAt = 0, _hubDirP = null;
+
+function hubDirectory() { return HUB_DIRECTORY; }
+
+/* force：忽略 45 秒节流。隧道换了域名、所有连接都连不上时用这个。 */
+function tunnelHubDir(force) {
+  const now = Date.now();
+  if (!force && now - _hubDirAt < 45000) return Promise.resolve("");
+  if (_hubDirP) return _hubDirP;
+  _hubDirAt = now;
+  _hubDirP = new Promise((resolve) => {
+    let done = false;
+    const fin = (v) => { if (!done) { done = true; resolve(v); } };
+    const timer = setTimeout(() => fin(""), 6000);
+    try {
+      fetch(hubDirectory() + "?t=" + now, { cache: "no-store" })
+        .then((r) => (r && r.ok ? r.json() : null))
+        .then((j) => {
+          clearTimeout(timer);
+          const u = j && String(j.url || "").trim();
+          const ts = Number(j && j.ts) || 0;
+          if (!/^wss?:\/\/\S+$/i.test(u)) return fin("");
+          if (ts && now - ts * 1000 > HUB_DIR_FRESH_MS) return fin("");
+          try { localStorage.setItem(HUB_AUTO_KEY, u); } catch (e) {}
+          try { if (window.DIAG) DIAG.push("中转", "地址簿 → " + u.replace(/^wss?:\/\//, "").split("/")[0]); } catch (e) {}
+          fin(u);
+        })
+        .catch(() => { clearTimeout(timer); fin(""); });
+    } catch (e) { clearTimeout(timer); fin(""); }
+  });
+  _hubDirP.then(() => { _hubDirP = null; }, () => { _hubDirP = null; });
+  return _hubDirP;
+}
+
+/* 启动后空闲时先取一次：等用户点「进房间」时地址已经在手里，不用再等 1.5 秒。
+   失败无所谓（离线、Pages 打不开），进房那一刻会再试。 */
+setTimeout(() => { try { tunnelHubDir(false).catch(() => {}); } catch (e) {} }, 2500);
 function setHubUrl(u) {
   try {
     const v = String(u || "").trim();
@@ -682,7 +732,7 @@ audio.setAttribute("playsinline", "true");
 try { APP.posterTpl = Number(localStorage.getItem("duet_poster_tpl_v1")) || 0; } catch (e) {}
 
 /* 版本号：每次发版都必须改这一行，设置里会显示，也方便确认是否更新成功 */
-const APP_VER = "1.53.0";
+const APP_VER = "1.54.0";
 window.APP_VER = APP_VER;
 
 /* ===== 连接诊断：保留最近 120 条事件，出问题时可以导出给开发者看 ===== */
@@ -3196,6 +3246,16 @@ async function joinRoomChannel(room, joinSeq) {
   APP.topic = TOPIC_PREFIX + room;
   APP.seenMid = new Set();
   APP.roomSince = Date.now();     // 什么时候进的房：满员时用它判断我是不是刚来的那个
+
+  /* 进房前先拉一次地址簿（v1.54.0）：隧道域名随时可能变，这一步决定异地能不能找到对方。
+     最多等 1.5 秒 —— 地址簿打不开就先用现有候选（公共站兜底），不拖慢正常进房。 */
+  try {
+    await Promise.race([
+      tunnelHubDir(false),
+      new Promise((r) => setTimeout(r, 1500)),
+    ]);
+  } catch (e) {}
+
   closeMqs();
 
   /* 每个中转站单独挂一条连接：电脑端常常只有其中一个能通，
@@ -3249,8 +3309,30 @@ async function joinRoomChannel(room, joinSeq) {
      否则它会一直重试，还会在失败回调里把新房间的 APP.room 清掉。 */
   let n = 0;
   let lastKick = Date.now();
+  let lastDir = Date.now();
   while (!mqAnyConnected()) {
     if (joinSeq !== APP.roomSeq || !APP.room || APP.room !== room) throw new Error("已取消");
+    /* 一直连不上，可能不是网络差，而是隧道重启换了域名（quick tunnel 每次重启都变）。
+       每 12 秒强制刷一次地址簿；拿到一个「本地还没在连」的新地址，就按新候选重建一遍。
+       重建只允许短时间内试 3 次，避免地址簿和实际服务端不同步时来回打转。 */
+    if (Date.now() - lastDir > 12000) {
+      lastDir = Date.now();
+      const nu = await tunnelHubDir(true).catch(() => "");
+      if (nu) {
+        const target = withToken(nu);
+        const have = APP.mqs.map((m) => String((m.brokers && m.brokers[0]) || ""));
+        if (have.indexOf(target) < 0) {
+          const now = Date.now();
+          if (!APP._hubRebuildAt || now - APP._hubRebuildAt > 60000) { APP._hubRebuildAt = now; APP._hubRebuildN = 0; }
+          APP._hubRebuildN = (APP._hubRebuildN || 0) + 1;
+          if (APP._hubRebuildN <= 3) {
+            setConn("发现新的中转地址，正在切换…", "warn blink");
+            try { DIAG.push("中转", "按新地址重建：" + nu.replace(/^wss?:\/\//, "").split("/")[0]); } catch (e) {}
+            return joinRoomChannel(room, joinSeq);
+          }
+        }
+      }
+    }
     if (Date.now() - lastKick > 8000) {
       lastKick = Date.now();
       n++;
