@@ -673,7 +673,7 @@ audio.setAttribute("playsinline", "true");
 try { APP.posterTpl = Number(localStorage.getItem("duet_poster_tpl_v1")) || 0; } catch (e) {}
 
 /* 版本号：每次发版都必须改这一行，设置里会显示，也方便确认是否更新成功 */
-const APP_VER = "1.49.0";
+const APP_VER = "1.50.0";
 window.APP_VER = APP_VER;
 
 /* ===== 连接诊断：保留最近 120 条事件，出问题时可以导出给开发者看 ===== */
@@ -5380,8 +5380,14 @@ function enqueueImported(hits) {
     APP.plVer++;
     APP.plBy = APP.me;
     syncQueueToPeer();                             // 整包同步一次，避免逐条 pl_op
-    /* 自己刚导入的歌直接推给对方，别等对方来要；传歌本身是排队的，不会并发 */
-    mine.forEach((t) => peerList().forEach((p) => queueTrackSend(t, p.id)));
+    /* 只把「当前 + 往后 PREF_AHEAD 首」推过去，其余等对方按需来要。
+       以前这里是 mine 全量入队：一次导入 80 首就立刻传 80 首，
+       对方那边看起来就是「一进来就把整个歌单加载完」，可他要听的其实只有前几首。 */
+    const front = prefFrontIds();
+    mine.forEach((t) => {
+      if (!front.has(t.id) && !front.has(localId(t.id))) return;
+      peerList().forEach((p) => queueTrackSend(t, p.id));
+    });
     renderPlaylist();
     renderQueue();
     syncListCount();
@@ -6122,7 +6128,61 @@ function prefetchHttp(t) {
 
 /* ---------- 预取计划：单机最多备 2 首，多人只备 1 首 ---------- */
 const PREF_ONE_MAX = 15 * 1024 * 1024;   // 单首超过 15MB 不再多备，避免内存抖动
-const PREF_TOTAL_MAX = 60 * 1024 * 1024; // 提前备两首时的总大小上限
+const PREF_TOTAL_MAX = 60 * 1024 * 1024; // 单机提前备后面几首时的总大小上限（本地读盘，别占太多内存）
+
+/* 一起听：往后最多预缓冲几首（不含当前那首）。用户定的 5 首，
+   不是整个歌单 —— 几十首一起要过来会把对方带宽、本机内存、传歌队列全占满，
+   结果就是「第一首反而更慢」。后面的歌等索引推进到它时按需再要。 */
+const PREF_AHEAD = 5;
+/* 5 首的总大小上限：碰上无损大文件别硬塞内存（超了就少备几首，当前那首永远留） */
+const PREF_ROOM_MAX = 120 * 1024 * 1024;
+
+/* 一起听要预缓冲的那一批：当前 + 往后 PREF_AHEAD 首，按播放顺序（随机也照随机那套），
+   最后按累计大小砍尾巴。这是「要歌」的唯一入口，别再另开一条整单循环。 */
+function prefWindow(list, idx) {
+  const src = list || activeTracks();
+  const out = [];
+  const add = (t) => {
+    if (!t || !t.id || out.some((x) => x.id === t.id)) return;
+    out.push(t);
+  };
+  if (!src.length) return out;
+  const i = Math.max(0, Math.min(Number(idx) || 0, src.length - 1));
+  add(src[i]);
+  if (!APP.curId) {
+    /* 还没开始放：按列表里待播那首往后数，别用 playPlan（它按 curId 算） */
+    for (let k = i + 1; k < src.length && out.length < PREF_AHEAD + 1; k++) add(src[k]);
+  } else {
+    const plan = playPlan(PREF_AHEAD);
+    for (let k = 0; k < plan.length && out.length < PREF_AHEAD + 1; k++) add(plan[k]);
+  }
+  /* 大文件保护：第一家不算（它马上要播），之后累计超上限就截断 */
+  let sum = 0;
+  const keep = [];
+  for (let k = 0; k < out.length; k++) {
+    const sz = Number(out[k].size || 0) || 0;
+    if (k > 0 && sz && sum + sz > PREF_ROOM_MAX) break;
+    sum += sz;
+    keep.push(out[k]);
+  }
+  return keep;
+}
+
+/* 「马上要听」的那几首的 id 集合（当前 + 往后 PREF_AHEAD），用于只把这几首推给对方。
+   注意：id 和 localId 两种写法都塞进去，调用方不用再判断。 */
+function prefFrontIds() {
+  const set = new Set();
+  const cur = findTrack(APP.curId);
+  if (cur) { set.add(cur.id); set.add(localId(cur.id)); }
+  const plan = playPlan(PREF_AHEAD);
+  for (let i = 0; i < plan.length; i++) {
+    const t = plan[i];
+    if (!t) continue;
+    set.add(t.id);
+    set.add(localId(t.id));
+  }
+  return set;
+}
 
 /* 按真实播放顺序往后取 n 首（不含当前）。顺序/随机/循环都走 playPlan，
    随机时就是随机那一套顺序，不再偷偷退回歌单原顺序。 */
@@ -6133,14 +6193,21 @@ function aheadTracks(n) {
   return out;
 }
 
+/* 单机也按同一个窗口数（往后 PREF_AHEAD 首）备，但受两个上限约束：
+   第一首是马上要播的，再大也留着；之后累计超 PREF_TOTAL_MAX 就截断。 */
 function soloAhead() {
-  const plan = aheadTracks(2);
-  if (plan.length < 2) return plan;
-  const a = Number(plan[0].size || 0) || 0;
-  const b = Number(plan[1].size || 0) || 0;
-  if (a > PREF_ONE_MAX || b > PREF_ONE_MAX) return plan.slice(0, 1);
-  if (a && b && a + b > PREF_TOTAL_MAX) return plan.slice(0, 1);
-  return plan;
+  const plan = aheadTracks(PREF_AHEAD);
+  const out = [];
+  let sum = 0;
+  for (let i = 0; i < plan.length; i++) {
+    const sz = Number(plan[i].size || 0) || 0;
+    if (i === 0) { out.push(plan[i]); sum += sz; continue; }
+    if (sz > PREF_ONE_MAX) break;
+    if (sz && sum + sz > PREF_TOTAL_MAX) break;
+    sum += sz;
+    out.push(plan[i]);
+  }
+  return out;
 }
 
 /* 第二首放到空闲时段读，别和当前播放/界面抢主线程 */
@@ -6153,24 +6220,29 @@ function idleRun(fn) {
 function ensureBuffer() {
   const list = activeTracks();
   if (!list.length) return;
-  /* 单机模式没有房间和 MQ：本地读取不花网络，最多提前备两首 */
+  /* 单机模式没有房间和 MQ：本地读取不花网络，同样只备往后 PREF_AHEAD 首 */
   if (!APP.room) {
     const plan = soloAhead();
     warmNextTrack();
-    const second = plan[1];
-    /* 播放中不再预读第二首：那是几十 MB 的读盘 + base64 搬运，正好和播放抢资源。
-       暂停 / 切歌空窗时 ensureBuffer 会再被调一次，那时再备。 */
+    /* 播放中只读「下一首」：一次读几十 MB 会和播放抢 I/O，正好听得出卡。
+       暂停 / 切歌空窗时 ensureBuffer 会再被调一次，那时再把后面几首补齐。
+       补齐是串行的（读完一首再下一首），不并发读盘。 */
     let playing = false;
     try { playing = !!audio && !audio.paused; } catch (e) {}
-    if (second && !playing) {
-      /* 等下一首就绪后再备第二首：不并发读文件，避免 I/O 抢道 */
-      prepareTrack(plan[0]).then(() => {
-        if (APP.curId === second.id) return;
+    const queue = playing ? plan.slice(0, 1) : plan;
+    const first = queue[0];
+    let i = 0;
+    const step = () => {
+      if (i >= queue.length) return;
+      const t = queue[i++];
+      /* 旧计划作废：用户已经切歌 / 下一首换了，就别再按老顺序读 */
+      if (i > 1) {
         const nx = peekNext();
-        if (!nx || nx.id !== plan[0].id) return;   // 用户已经切歌，旧计划作废
-        idleRun(() => prepareTrack(second));
-      });
-    }
+        if (!nx || nx.id !== first.id) return;
+      }
+      prepareTrack(t).then(() => { if (i < queue.length) idleRun(step); }).catch(() => {});
+    };
+    step();
     renderNextUp();
     return;
   }
@@ -6191,21 +6263,9 @@ function ensureBuffer() {
     }
   }
   if (idx < 0) idx = 0;
-  /* 缓冲跟着播放顺序走：当前 + 往后 2 首（随机时就是随机那套顺序）。
-     以前只备「当前 + 下一首」，第三首得等第一首放完才去要；
-     随机播放时下一首落在列表哪个位置完全随机，经常是「要了才发现排在一百首后面」。 */
-  const need = [];
-  const cur = list[idx];
-  if (cur) need.push(cur);
-  if (!APP.curId) {
-    /* 刚进房间、还没开始放（curId 空）：按歌单里待播那首往后数，
-       别用 playPlan（它按 curId 算，此时会让去拉列表最前面那两首） */
-    for (let k = idx + 1; k < list.length && need.length < 3; k++) need.push(list[k]);
-  } else {
-    playPlan(2).forEach((t) => {
-      if (t && need.length < 3 && !need.some((x) => x.id === t.id)) need.push(t);
-    });
-  }
+  /* 缓冲跟着播放顺序走：当前 + 往后 PREF_AHEAD 首（随机时就是随机那套顺序），
+     再按累计大小砍尾巴。绝不整单拉 —— 整单拉会把对方带宽和本机内存一次吃干。 */
+  const need = prefWindow(list, idx);
   need.forEach((t) => {
     if (!t || t.url) return;
     /* 自己列表里有同一个文件就接过来，然后统一走 prepareTrack */
@@ -6223,7 +6283,9 @@ function ensureBuffer() {
 function refreshAheadOrder() {
   const keep = new Set();
   if (APP.curId) keep.add(localId(APP.curId));
-  playPlan(3).forEach((t) => keep.add(localId(t.id)));
+  /* 和 prefWindow 保持同一个窗口（当前 + 往后 PREF_AHEAD 首）：
+     别把「马上要播的那几首」的请求误撤回，也别留下窗口外的旧请求继续占带宽 */
+  playPlan(PREF_AHEAD).forEach((t) => keep.add(localId(t.id)));
   Object.keys(APP.needTimers || {}).forEach((k) => {
     if (!keep.has(k.split("|")[0])) { clearTimeout(APP.needTimers[k]); delete APP.needTimers[k]; }
   });
@@ -17028,8 +17090,9 @@ function renderAudioDiag() {
       })()) +
     netCell("传歌顺序", (function () {
       const q = APP.sendQueue || [];
-      const plan = (typeof playPlan === "function") ? playPlan(3) : [];
-      const names = plan.slice(0, 3).map((t) => biPretty(t.name).slice(0, 12));
+      const aheadN = (typeof PREF_AHEAD === "number") ? PREF_AHEAD : 5;
+      const plan = (typeof playPlan === "function") ? playPlan(aheadN) : [];
+      const names = plan.slice(0, aheadN).map((t) => biPretty(t.name).slice(0, 12));
       if (!q.length && !names.length) return "没有待传";
       const md = APP.shuffle ? "随机" : APP.repeat === 2 ? "单曲" : APP.repeat === 1 ? "列表" : "顺序";
       return md + " → " + (names.length ? names.join(" › ") : "没有下一首") +
@@ -17044,7 +17107,7 @@ function renderAudioDiag() {
             (q.length ? "，后面排 " + q.length + " 首" : "");
         }
         if (q.length) return "排队 " + q.length + " 首，按「马上要听的」顺序传，切随机/切歌会立刻重排";
-        return "待传队列空：要么都传完了，要么对方还没要歌";
+        return "待传队列空：要么都传完了，要么对方还没要歌（只预缓冲往后 " + ((typeof PREF_AHEAD === "number") ? PREF_AHEAD : 5) + " 首，不整单拉）";
       })()) +
     netCell("歌词简繁", (function () {
       const n = APP.t2sN || 0;
