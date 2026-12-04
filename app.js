@@ -621,7 +621,10 @@ const APP = {
   playQ: [],             // 单机连播队列（歌曲 id，按当前界面顺序）
   playQOn: false,        // 这个队列是不是用户手动定过的（清空后不要自动回退成整个曲库）
   chooseFor: "",         // 正在「加到哪个歌单」的那首歌 id
-  plQuery: "",           // 歌单搜索词
+  plQuery: "",           // 歌单/歌曲搜索词（歌单页签下用来搜歌单名或歌单里的歌）
+  pickQuery: "",         // 选歌抽屉的搜索词（往歌单里加歌时用）
+  pickFilter: "all",     // 选歌抽屉筛选：all|no(未加入)|yes(已加入)
+  plsHomeQ: "",          // 首页「我的歌单」搜索词
   plLimit: 120,          // 长歌单分批渲染：当前已渲染到第几首
   sel: null,             // 批量选择：null=未开，Set=已选歌曲 id
   lrcSize: "m",          // 歌词字号：s|m|l（持久化）
@@ -673,7 +676,7 @@ audio.setAttribute("playsinline", "true");
 try { APP.posterTpl = Number(localStorage.getItem("duet_poster_tpl_v1")) || 0; } catch (e) {}
 
 /* 版本号：每次发版都必须改这一行，设置里会显示，也方便确认是否更新成功 */
-const APP_VER = "1.50.0";
+const APP_VER = "1.51.0";
 window.APP_VER = APP_VER;
 
 /* ===== 连接诊断：保留最近 120 条事件，出问题时可以导出给开发者看 ===== */
@@ -854,6 +857,9 @@ const UI = {
   qrBox: $("#qrBox"),
   qrTip: $("#qrTip"),
   plSearch: $("#plSearch"),
+  plsSearch: $("#plsSearch"),
+  pickSearch: $("#pickSearch"),
+  pickChips: $("#pickChips"),
   plFilterCount: $("#plFilterCount"),
   lobbyBox: $("#lobbyBox"),
   lobbyList: $("#lobbyList"),
@@ -955,6 +961,11 @@ function syncTabs() {
   document.querySelectorAll(".chip[data-tab]").forEach((el) => {
     el.classList.toggle("on", el.getAttribute("data-tab") === APP.plTab);
   });
+  /* 同一个搜索框两种用途：歌单页签下搜的是歌单，其它页签搜的是歌 */
+  if (UI.plSearch) {
+    const ph = APP.plTab === "pls" ? "搜歌单名 / 里面的歌…" : "搜歌名 / 歌手 / 歌词…";
+    if (UI.plSearch.placeholder !== ph) UI.plSearch.placeholder = ph;
+  }
 }
 function enterSolo() {
   APP.autoRejoin = false;
@@ -1946,6 +1957,45 @@ function plsTracks(pid) {
   if (!p) return [];
   return p.ids.map((id) => APP.lib.find((t) => t.id === id)).filter(Boolean);
 }
+/* 每次搜索前建一次 id→歌 的索引：plsTracks 是 O(歌单数×每单歌曲数×曲库长度)，
+   歌单一多就是几百万次比较，逐字搜索会卡；建一次表后每首都是 O(1) */
+function libIdMap() {
+  const m = new Map();
+  (APP.lib || []).forEach((t) => { if (t && t.id) m.set(t.id, t); });
+  return m;
+}
+/* 歌单是否命中搜索词：
+   返回 null = 不命中；{by:"name"} = 歌单名/简介命中；{by:"song",name} = 歌单里某首歌命中。
+   不搜歌词——几百个歌单逐个拼歌词文本太重，歌名/歌手/专辑已经够定位了。 */
+function plsHitOf(p, q, byId) {
+  const ql = String(q || "").trim().toLowerCase();
+  if (!ql) return { by: "" };
+  if ((String(p.name || "") + " " + String(p.intro || "")).toLowerCase().indexOf(ql) >= 0) return { by: "name" };
+  const ids = (p && p.ids) || [];
+  const pyMode = /^[a-z0-9 ]+$/.test(ql);
+  const tokens = pyMode ? ql.split(/\s+/).filter(Boolean) : [];
+  for (let i = 0; i < ids.length; i++) {
+    const t = byId ? byId.get(ids[i]) : findTrack(ids[i]);
+    if (!t) continue;
+    const base = (String(t.name || "") + " " + String(t.artist || "") + " " + String(t.album || "")).toLowerCase();
+    if (base.indexOf(ql) >= 0) return { by: "song", name: String(t.name || "") };
+    if (pyMode && tokens.length) {
+      const py = pyHay(t);
+      if (tokens.every((tk) => py.ini.indexOf(tk) >= 0 || py.full.indexOf(tk) >= 0)) {
+        return { by: "song", name: String(t.name || "") };
+      }
+    }
+  }
+  return null;
+}
+/* 选歌抽屉的「全部 / 未加入 / 已加入」高亮 */
+function syncPickChips() {
+  if (!UI.pickChips) return;
+  const f = APP.pickFilter || "all";
+  UI.pickChips.querySelectorAll("[data-pk]").forEach((x) => {
+    x.classList.toggle("on", x.getAttribute("data-pk") === f);
+  });
+}
 function newPlaylist(name) {
   const p = {
     id: "p" + Math.random().toString(36).slice(2, 8),
@@ -2007,11 +2057,27 @@ function renderChooseList() {
 
   /* 给某个歌单挑歌：列出全部音乐，点一下加进去、再点一下移出 */
   if (pick) {
+    show($("#rowPickSearch"), true);
+    show($("#pickChips"), true);
+    syncPickChips();
     const p = APP.pls.find((x) => x.id === APP.pickPid);
-    if (title) title.textContent = p ? "把歌加进「" + p.name + "」" : "选择歌曲";
-    const songs = APP.lib.slice();
-    if (!songs.length) {
+    const q = String(APP.pickQuery || "").trim().toLowerCase();
+    const pf = APP.pickFilter || "all";
+    const all = APP.lib.slice();
+    if (!all.length) {
+      if (title) title.textContent = p ? "把歌加进「" + p.name + "」" : "选择歌曲";
       UI.chooseList.innerHTML = '<div class="plsEmpty">全部音乐还是空的，先去「添加歌曲 / 扫描文件」</div>';
+      return;
+    }
+    let songs = all;
+    if (q) songs = songs.filter((t) => matchQuery(t, q));
+    if (p && pf !== "all") songs = songs.filter((t) => (pf === "yes") === (p.ids.indexOf(t.id) >= 0));
+    if (title) title.textContent = (p ? "加进「" + p.name + "」" : "选择歌曲") +
+      ((q || pf !== "all") ? " · " + songs.length + "/" + all.length : "");
+    if (!songs.length) {
+      UI.chooseList.innerHTML = '<div class="plsEmpty">没有符合条件的歌<br>' +
+        (pf === "no" ? "点「全部」看看，可能都已经加进这个歌单了" : "换个歌名 / 歌手试试，拼音首字母也能搜") +
+        "</div>";
       return;
     }
     UI.chooseList.innerHTML = songs.map((t) => {
@@ -2029,6 +2095,8 @@ function renderChooseList() {
     }).join("");
     return;
   }
+  show($("#rowPickSearch"), false);
+  show($("#pickChips"), false);
 
   if (title) title.textContent = room ? "把哪个歌单导入一起听？" : "加到哪个歌单？";
   if (!APP.pls.length) {
@@ -2094,18 +2162,34 @@ function renderPlsHome() {
   if (!box) return;
   const inRoom = APP.mode === "duet" && !!APP.room;
   const tip = $("#plsHomeTip");
+  const searchRow = $("#rowPlsHomeSearch");
+  if (searchRow) show(searchRow, APP.pls.length > 0);
   if (!APP.pls.length) {
     box.innerHTML = '<div class="plEmpty">还没有歌单<br>点上面「📁 从文件夹建歌单」整夹导入，或右上角「＋ 新建」手动建</div>';
     if (tip) tip.textContent = "建好之后：单机直接播，进「一起听」还能一键把整单给对方。";
     return;
   }
-  box.innerHTML = APP.pls.map((p) => {
+  const q = String(APP.plsHomeQ || "").trim();
+  const byId = q ? libIdMap() : null;
+  const rows = [];
+  APP.pls.forEach((p) => {
+    const hit = q ? plsHitOf(p, q, byId) : { by: "" };
+    if (hit) rows.push({ p: p, hit: hit });
+  });
+  if (q && !rows.length) {
+    box.innerHTML = '<div class="plEmpty">没有匹配的歌单<br>可以搜歌单名，也可以搜歌单里某首歌的名字</div>';
+    if (tip) tip.textContent = "换个词试试：歌名、歌手、拼音首字母都认。";
+    return;
+  }
+  box.innerHTML = rows.map((r) => {
+    const p = r.p;
     const n = plsTracks(p.id).length;
+    const hitTxt = r.hit.by === "song" ? ' · 含「' + esc(r.hit.name) + "」" : "";
     return '<div class="plsItem" data-pid="' + p.id + '">' +
       '<div class="plsCover">' + playlistCoverHtml(p) + "</div>" +
       '<div class="plMain" data-hact="open"><div class="plName">' + esc(p.name) + "</div>" +
       (p.intro ? '<div class="plsIntro">' + esc(p.intro) + "</div>" : "") +
-      '<div class="plMeta">' + (n ? n + " 首" : "空歌单") + "</div></div>" +
+      '<div class="plMeta">' + (n ? n + " 首" : "空歌单") + hitTxt + "</div></div>" +
       '<button class="miniBtn" data-hact="room" title="整单导入一起听">🎧</button>' +
       '<button class="miniBtn" data-hact="play" title="单机播放这个歌单">▶</button>' +
       '<button class="miniBtn" data-hact="add" title="给这个歌单加歌">＋</button>' +
@@ -2113,15 +2197,18 @@ function renderPlsHome() {
       "</div>";
   }).join("");
   const wantCov = [];
-  APP.pls.forEach((p) => {
+  rows.forEach((r) => {
+    const p = r.p;
     if (p.cover) return;
     plsTracks(p.id).slice(0, 4).forEach((t) => { if (!t.coverUrl) wantCov.push(t); });
   });
   coverLazy(box, wantCov.slice(0, 12));
   if (tip) {
-    tip.textContent = inRoom
-      ? "你在房间里：点 🎧 把整单导入一起听；点歌单名字进去还能单独挑歌加。"
-      : "点歌单进去可以继续加歌、改名；行尾 ▶ 单机播放，🎧 整单导入一起听。";
+    tip.textContent = q
+      ? "匹配 " + rows.length + " 个歌单（共 " + APP.pls.length + " 个），点歌单进去看全部歌"
+      : (inRoom
+        ? "你在房间里：点 🎧 把整单导入一起听；点歌单名字进去还能单独挑歌加。"
+        : "点歌单进去可以继续加歌、改名；行尾 ▶ 单机播放，🎧 整单导入一起听。");
   }
 }
 
@@ -2171,6 +2258,10 @@ function openPickForPl(pid) {
   APP.chooseMode = "pick";
   APP.pickPid = pid;
   APP.chooseFor = "";
+  APP.pickQuery = "";
+  APP.pickFilter = "all";
+  if (UI.pickSearch) UI.pickSearch.value = "";
+  syncPickChips();
   renderChooseList();
   openSheet("choose");
 }
@@ -7972,7 +8063,17 @@ function playlistCoverHtml(p) {
 
 /* 自建歌单列表（单机模式的「我的歌单」） */
 function renderPlaylistIndex(box) {
-  if (UI.plFilterCount) UI.plFilterCount.textContent = APP.pls.length ? APP.pls.length + " 个歌单" : "";
+  const q = String(APP.plQuery || "").trim();
+  const byId = q ? libIdMap() : null;
+  const rows = [];
+  (APP.pls || []).forEach((p) => {
+    const hit = q ? plsHitOf(p, q, byId) : { by: "" };
+    if (hit) rows.push({ p: p, hit: hit });
+  });
+  if (UI.plFilterCount) {
+    UI.plFilterCount.textContent = !APP.pls.length ? ""
+      : (q ? "匹配 " + rows.length + " 个歌单" : APP.pls.length + " 个歌单");
+  }
   const tools = '<div class="plsTools">' +
     '<button class="topBtn" data-pact="grouptab">歌手 / 专辑</button>' +
     '<button class="topBtn" data-pact="plsexport">导出歌单</button>' +
@@ -7983,24 +8084,32 @@ function renderPlaylistIndex(box) {
     box.innerHTML = tools + '<div class="plEmpty">还没有自建歌单<br>点上面「＋ 歌单」建一个</div>';
     return;
   }
-  box.innerHTML = tools + APP.pls.map((p) => {
+  if (!rows.length) {
+    box.innerHTML = tools + '<div class="plEmpty">没有匹配的歌单<br>可以搜歌单名，也可以搜歌单里某首歌的名字</div>';
+    return;
+  }
+  box.innerHTML = tools + rows.map((r) => {
+    const p = r.p;
     const n = plsTracks(p.id).length;
     const cov = playlistCoverHtml(p);
+    const hitTxt = r.hit.by === "song" ? ' · 含「' + esc(r.hit.name) + "」" : "";
     return '<div class="plsItem' + (APP.plCur === p.id ? " cur" : "") + '" data-pid="' + p.id + '">' +
       '<div class="plsCover" data-pact="cover" title="点一下换封面">' + cov + "</div>" +
       '<div class="plMain"><div class="plName">' + esc(p.name) + "</div>" +
       (p.intro ? '<div class="plsIntro">' + esc(p.intro) + "</div>" : "") +
-      '<div class="plMeta">' + n + " 首</div></div>" +
+      '<div class="plMeta">' + n + " 首" + hitTxt + "</div></div>" +
       (APP.mode === "duet" ? '<button class="miniBtn" data-pact="toroom" title="整单导入一起听">🎧</button>' : "") +
       '<button class="miniBtn" data-pact="rename" title="改名 / 简介">✎</button>' +
       '<button class="miniBtn del" data-pact="del" title="删除歌单">✕</button></div>';
   }).join("") + '<p class="plsTip">点歌单进入；点左边的方块可以给它换一张封面。' +
-    (APP.mode === "duet"
-      ? "加歌可以进歌单点「📁 导入文件夹」整夹导，或去「我的歌曲」点行尾的 ＋ 一首首加；歌单里的歌在房间里点一下就能加到一起听。"
-      : "加歌去「全部音乐」点行尾的 ＋。") + "</p>";
+    (q ? "上面的搜索框还能搜歌单里的歌，命中会标出「含《…》」。"
+      : (APP.mode === "duet"
+        ? "加歌可以进歌单点「📁 导入文件夹」整夹导，或去「我的歌曲」点行尾的 ＋ 一首首加；歌单里的歌在房间里点一下就能加到一起听。"
+        : "加歌去「全部音乐」点行尾的 ＋。")) + "</p>";
   /* 四宫格里的歌还没封面时，滚到哪加载到哪（v1.17.0 懒加载） */
   const wantCov = [];
-  APP.pls.forEach((p) => {
+  rows.forEach((r) => {
+    const p = r.p;
     if (p.cover) return;
     plsTracks(p.id).slice(0, 4).forEach((t) => { if (!t.coverUrl) wantCov.push(t); });
   });
@@ -8442,8 +8551,11 @@ function renderPlaylistBody() {
   /* ---------- 一起听：一起听歌单 / 我的歌曲 / 收藏 / 最近 ---------- */
   /* 「我的歌曲」= 长期保存的本地列表，「一起听」= 本次房间的歌单 */
   if (APP.plTab === "lib") {
-    const list = applyPlFilter(visibleLib());
-    if (UI.plFilterCount) UI.plFilterCount.textContent = APP.plQuery ? "匹配 " + list.length + " 首" : list.length + " 首";
+    /* 以前这里只算了计数不真过滤：搜索框在「我的歌曲」里等于没用 */
+    let list = visibleLib();
+    if (q) list = list.filter((t) => matchQuery(t, q.toLowerCase()));
+    list = applyPlFilter(list);
+    if (UI.plFilterCount) UI.plFilterCount.textContent = q ? "匹配 " + list.length + " 首" : list.length + " 首";
     if (!APP.lib.length) {
       box.innerHTML = '<div class="plEmpty">我的列表还是空的，点上面「添加歌曲 / 扫描本地歌曲」</div>';
       renderNextUp();
@@ -8482,10 +8594,13 @@ function renderPlaylistBody() {
     return;
   }
 
-  const list = applyPlFilter(visibleTracks());
+  let list = visibleTracks();
+  if (q) list = list.filter((t) => matchQuery(t, q.toLowerCase()));
+  list = applyPlFilter(list);
   if (APP.plTab === "merge") { renderMergeView(box); return; }
   if (UI.plFilterCount) {
-    UI.plFilterCount.textContent = (APP.plTab === "duet" && !APP.plQuery) ? "" : "显示 " + list.length + " 首";
+    UI.plFilterCount.textContent = q ? "匹配 " + list.length + " 首"
+      : ((APP.plTab === "duet" && !q) ? "" : "显示 " + list.length + " 首");
   }
   if (!APP.tracks.length) {
     box.innerHTML = '<div class="plEmpty">一起听歌单还是空的<br>切到「我的歌曲」或「歌单」点 ＋ 加进来</div>';
@@ -14353,6 +14468,37 @@ if (UI.plSearch) {
       renderSh();
       if (String(APP.plQuery).trim()) shAdd(APP.plQuery);
     }, 250);
+  };
+}
+/* 首页「我的歌单」搜索：搜歌单名，也能搜歌单里某首歌（200ms 防抖） */
+if (UI.plsSearch) {
+  let _plsT = null;
+  UI.plsSearch.oninput = () => {
+    clearTimeout(_plsT);
+    _plsT = setTimeout(() => {
+      APP.plsHomeQ = UI.plsSearch.value || "";
+      renderPlsHome();
+    }, 200);
+  };
+}
+/* 选歌抽屉（往歌单里加歌）搜索 + 「全部 / 未加入 / 已加入」筛选 */
+if (UI.pickSearch) {
+  let _pkT = null;
+  UI.pickSearch.oninput = () => {
+    clearTimeout(_pkT);
+    _pkT = setTimeout(() => {
+      APP.pickQuery = UI.pickSearch.value || "";
+      renderChooseList();
+    }, 200);
+  };
+}
+if (UI.pickChips) {
+  UI.pickChips.onclick = (e) => {
+    const b = e.target.closest("[data-pk]");
+    if (!b) return;
+    APP.pickFilter = b.getAttribute("data-pk") || "all";
+    syncPickChips();
+    renderChooseList();
   };
 }
 /* 歌单滚到接近底部时自动接着渲染下一批；超长歌单改为按窗口重算 */

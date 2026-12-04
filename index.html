@@ -12,7 +12,7 @@
 <link rel="icon" href="icon-512.png" />
 <link rel="apple-touch-icon" href="icon-512.png" />
 <title>双人同步播放器</title>
-<link rel="stylesheet" href="app.css?v=1.50.0" />
+<link rel="stylesheet" href="app.css?v=1.51.0" />
 </head>
 <body>
 <!-- 启动骨架：先让首屏可见，数据在后台异步恢复 -->
@@ -76,6 +76,9 @@
     <p class="plsTip" style="margin:2px 0 10px">歌单只有一份：单机能直接播，进「一起听」还能整单导入给对方。</p>
     <div class="plsTools" style="margin:0 0 10px">
       <button class="topBtn" id="btnPlsFromFolder" title="选一个文件夹，用文件夹名建歌单并把里面的歌全部导进来">📁 从文件夹建歌单</button>
+    </div>
+    <div class="row hidden" id="rowPlsHomeSearch" style="margin:0 0 8px">
+      <input type="text" id="plsSearch" class="chatInput" placeholder="搜歌单名 / 里面的歌…" autocomplete="off" />
     </div>
     <div id="plsHomeList"></div>
     <p class="plsTip" id="plsHomeTip">点歌单进去可以继续加歌、改名；行尾 ▶ 单机播放，🎧 整单导入一起听。</p>
@@ -1269,6 +1272,14 @@
       <button class="topBtn" id="closeChoose">收起</button>
     </div>
     <div class="sheetBody">
+      <div class="row hidden" id="rowPickSearch">
+        <input type="text" id="pickSearch" class="chatInput" placeholder="搜歌名 / 歌手 / 专辑 / 歌词…" autocomplete="off" />
+      </div>
+      <div class="plChips hidden" id="pickChips">
+        <button class="chip on" data-pk="all">全部</button>
+        <button class="chip" data-pk="no">未加入</button>
+        <button class="chip" data-pk="yes">已加入</button>
+      </div>
       <div class="chooserList" id="chooseList"></div>
       <div class="row hidden" id="rowChooseFolder" style="margin-top:10px">
         <button class="btn" id="btnChooseFromFolder">📁 从文件夹导入</button>
@@ -1276,7 +1287,7 @@
       <div class="row" style="margin-top:12px">
         <button class="btn primary" id="btnChooseNew">＋ 新建歌单</button>
       </div>
-      <p class="plsTip">长列表可以先用「我的歌单」管理，再回来加歌。</p>
+      <p class="plsTip">歌多就直接搜：歌名、歌手、拼音首字母都认；点「未加入」可以把已经加进去的先藏起来。</p>
     </div>
   </section>
 
@@ -1298,7 +1309,7 @@
   <audio id="audio" preload="auto" playsinline></audio>
 </div>
 
-<script src="vendor-qrcode.js?v=1.50.0"></script>
-<script src="app.js?v=1.50.0"></script>
+<script src="vendor-qrcode.js?v=1.51.0"></script>
+<script src="app.js?v=1.51.0"></script>
 </body>
 </html>
