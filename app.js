@@ -422,6 +422,12 @@ function hubUrl() {
    App 进房前拉一次，自动换成新域名，用户不用再手动粘贴。
    令牌绝不写进 Pages（那是公开仓库）：地址簿只放域名，token 由 App 本地拼。 */
 const HUB_AUTO_KEY = "duet_hub_auto";
+/* 地址簿里的 direct：本机的 IPv6 直连地址（sslip.io 编码）。和隧道地址分开存 ——
+   隧道地址是信令用的 wss；direct 是传歌用的 http，只在 App 内（允许明文）才用得上。 */
+const HUB_DIRECT_KEY = "duet_hub_direct";
+function hubDirect() {
+  try { return String(localStorage.getItem(HUB_DIRECT_KEY) || ""); } catch (e) { return ""; }
+}
 const HUB_DIRECTORY = "https://luohuayu-design.github.io/duet-listen/hub.json";
 const HUB_DIR_FRESH_MS = 7 * 86400 * 1000;   // 地址簿超过 7 天视为失效，别拿旧域名死磕
 let _hubDirAt = 0, _hubDirP = null;
@@ -465,6 +471,9 @@ function tunnelHubDir(force) {
         .then((j) => {
           const u = j && String(j.url || "").trim();
           const ts = Number(j && j.ts) || 0;
+          /* direct 独立解析：隧道地址无效时它也可能有效（反过来也一样） */
+          const d = j && String(j.direct || "").trim();
+          if (/^https?:\/\/\S+$/i.test(d)) { try { localStorage.setItem(HUB_DIRECT_KEY, d); } catch (e) {} }
           if (!/^wss?:\/\/\S+$/i.test(u)) return;
           if (ts && now - ts * 1000 > HUB_DIR_FRESH_MS) return;
           try { localStorage.setItem(HUB_AUTO_KEY, u); } catch (e) {}
@@ -612,6 +621,20 @@ function brokerRanked() {
      公共站只当备胎。连接时几个站并行握手，谁先成功用谁。 */
   const lan = typeof lanHubUrl === "function" ? lanHubUrl() : "";
   const mine = [];
+  /* 信令也走 IPv6 直连：App 里页面是 https://localhost 且允许混合内容，
+     所以能直接 ws:// 连自己的电脑，不必绕隧道。
+     12-05 三条隧道（Cloudflare 限流、serveo 黑洞、localhost.run 不给域名）同时挂过，
+     而这条 IPv6 是端到端通的 —— 有它，手机端进房就不再依赖隧道。
+     两端连的是同一台机器上的同一个 broker，只是网络路径不同，消息照样互通。 */
+  try {
+    if (typeof canPlainHttp === "function" && canPlainHttp() && typeof hubDirect === "function") {
+      const d = String(hubDirect() || "");
+      if (/^https?:\/\//i.test(d)) {
+        const ws = d.replace(/^http/i, "ws").replace(/\/+$/, "") + "/mqtt";
+        if (ws !== lan && ws !== hub) mine.push(ws);
+      }
+    }
+  } catch (e) {}
   if (lan && lan !== hub) mine.push(lan);
   if (hub) mine.push(hub);
   return mine.concat(pub);
@@ -756,7 +779,7 @@ audio.setAttribute("playsinline", "true");
 try { APP.posterTpl = Number(localStorage.getItem("duet_poster_tpl_v1")) || 0; } catch (e) {}
 
 /* 版本号：每次发版都必须改这一行，设置里会显示，也方便确认是否更新成功 */
-const APP_VER = "1.57.0";
+const APP_VER = "1.59.0";
 window.APP_VER = APP_VER;
 
 /* ===== 连接诊断：保留最近 120 条事件，出问题时可以导出给开发者看 ===== */
@@ -4478,8 +4501,32 @@ function duetSrvBase() {
    以前取的是 updLocal（只有手动填过本机地址才有，且往往是 192.168.x.x），
    现在异地走隧道时信令就是 https://xxx.trycloudflare.com —— 用它，对方才够得着。
    如果信令是公共站（broker.emqx.io 之类），后面第一次上传会 404，靠 RELAY.baseDead 停手。 */
-function relayBase() {
+/* 页面本身是 https 时，浏览器不允许再发 http 请求（混合内容）。
+   App 里页面跑在 https://localhost 且开了 allowMixedContent，所以只有 App 能用
+   IPv6 明文直连；网页版继续走隧道，行为不变。 */
+function canPlainHttp() {
+  try {
+    if (location.protocol === "capacitor:" || location.protocol === "file:") return true;
+    if (location.hostname === "localhost" || location.hostname === "127.0.0.1") return true;
+  } catch (e) {}
+  return false;
+}
+/* 地址簿里的 IPv6 直连地址（sslip.io）。它不是「某台服务器」，而是对方自己的电脑 ——
+   手机 4G 到校园网走 IPv6/TCP 是端到端直通的，速度就是那条 40Mbps 上行。 */
+function isDirectBase(b) {
+  return /\.sslip\.io(:\d+)?$/i.test(String(b || ""));
+}
+/* 打通过一次就先信它；打不通就关 10 分钟，别让每首歌都先白等一轮超时。 */
+let _directDeadUntil = 0;
+
+function relayBase(noDirect) {
   const cands = [];
+  try {
+    if (!noDirect && canPlainHttp() && Date.now() > _directDeadUntil && typeof hubDirect === "function") {
+      const d = hubDirect();
+      if (d) cands.push(d);
+    }
+  } catch (e) {}
   try { if (typeof hubUrl === "function") cands.push(hubUrl()); } catch (e) {}
   try { if (typeof lanHubUrl === "function") cands.push(lanHubUrl()); } catch (e) {}
   try { cands.push(duetSrvBase()); } catch (e) {}
@@ -4535,7 +4582,13 @@ async function relayQuery(base, id, total) {
   const q = "?id=" + encodeURIComponent(String(id)) + "&total=" + String(total) + "&_=" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
   const h = {};
   if (typeof DUET_TOKEN === "string" && DUET_TOKEN) h["X-Duet-Token"] = DUET_TOKEN;
-  const r = await fetch(base + "/api/duet/audio/chunk" + q, { headers: h, cache: "no-store" });
+  /* 查询也不能无限等：直连地址失效时，fetch 默认会吊到十几秒，每首歌都白等一轮 */
+  const ac = new AbortController();
+  const tm = setTimeout(() => { try { ac.abort(); } catch (e) {} }, 8000);
+  let r;
+  try {
+    r = await fetch(base + "/api/duet/audio/chunk" + q, { headers: h, cache: "no-store", signal: ac.signal });
+  } finally { clearTimeout(tm); }
   if (!r.ok) throw new Error("查询已传分片失败 " + r.status);
   return await r.json();
 }
@@ -4560,8 +4613,10 @@ async function relayPostChunk(base, blob, name, onPct, idWant) {
     const h = hdr();
     Object.keys(h).forEach((k) => { try { xhr.setRequestHeader(k, h[k]); } catch (e) {} });
     try { xhr.setRequestHeader("X-Chunk-Idx", String(i)); } catch (e) {}
-    /* 单片 4MB，90 秒还传不完说明这条链路已经废了，交给重试判定 */
-    xhr.timeout = 90000;
+    /* 单片 1MB，90 秒还传不完说明这条链路已经废了，交给重试判定。
+       走 IPv6 直连时收紧到 15 秒：1MB / 15s = 0.067MB/s，比实测慢 70 倍还不通就是死了，
+       早点降级回隧道总比让用户盯着进度条空等两分钟好。 */
+    xhr.timeout = isDirectBase(base) ? 15000 : 90000;
     xhr.onload = () => {
       let d = null;
       try { d = JSON.parse(xhr.responseText); } catch (e) {}
@@ -4653,7 +4708,7 @@ async function relayUpload(t, why) {
   /* 同一首最多试两回：再多就是在拿对方流量和你的出口带宽做无用功 */
   RELAY.tried[t.id] = (RELAY.tried[t.id] || 0) + 1;
   if (RELAY.tried[t.id] > 2) return "";
-  const base = relayBase();
+  let base = relayBase();
   if (!base) return "";
   if (RELAY.baseDead && Date.now() - RELAY.baseDead < 120000) return "";
 
@@ -4673,13 +4728,29 @@ async function relayUpload(t, why) {
       hint("「" + t.name + "」有 " + Math.round(blob.size / 1048576) + "MB，超过中转上限，请连同一个 Wi-Fi", 5200);
       throw new Error("文件超过中转上限");
     }
-    const task = relayPostChunk(base, blob, t.name, (pct) => {
+    const onPct = (pct) => {
       /* 上传进度一秒能来十几条，整表重绘会把界面拖住；只改这一行 */
       t.pct = pct;
       paintTrackPct(t);
-    }, relayChunkId(t, blob));
+    };
+    const cid = relayChunkId(t, blob);
+    const task = relayPostChunk(base, blob, t.name, onPct, cid);
     RELAY.chain = task.catch(() => {});
-    const d = await task;
+    let d;
+    try {
+      d = await task;
+    } catch (e1) {
+      /* 用的是 IPv6 直连却失败了（学校换了前缀 / 手机切了网络）：
+         立刻降级到隧道重传一次，别让用户干等。分片 id 不变，已落盘的片能续传。 */
+      if (!isDirectBase(base)) throw e1;
+      _directDeadUntil = Date.now() + 10 * 60000;
+      try { if (window.DIAG) DIAG.push("中转", "IPv6 直连上传失败，10 分钟内改走隧道：" + ((e1 && e1.message) || e1)); } catch (e2) {}
+      const alt = relayBase(true);
+      if (!alt || alt === base) throw e1;
+      base = alt;
+      if (window.DIAG) DIAG.push("中转", "改用隧道重传：" + String(base).replace(/^https?:\/\//, ""));
+      d = await relayPostChunk(base, blob, t.name, onPct, cid);
+    }
     t.relayUrl = /^https?:/i.test(d.url) ? d.url : base + d.url;
     t.size = Number(d.size) || t.size || blob.size;
     t.state = "local";
@@ -16709,6 +16780,9 @@ audio.addEventListener("playing", () => {
 });
 function renderSound() {
   if (!UI.sheetSound) return;
+  /* 房间内打开设置时给一行提示：说明只盖一层抽屉，连接和播放都不受影响 */
+  const dt = $("#sndDuetTip");
+  if (dt) dt.classList.toggle("hidden", !(APP.mode === "duet" && !!APP.room));
   const mark = (box, v) => {
     if (!box) return;
     box.querySelectorAll(".chip").forEach((c) => c.classList.toggle("on", c.dataset.v === v));
@@ -16827,6 +16901,9 @@ if ($("#btnCleanAll")) $("#btnCleanAll").onclick = cleanAllCache;
 
 /* ===================== v1.17.0 数据备份 / 恢复 / 清空 ===================== */
 const BK_PREFIX = "duet_";
+/* 是否正处在「一起听」房间里。「恢复备份 / 清空数据」都要整页重新加载，
+   在房间里做等于把连接和队列一起丢掉，而且不可逆 —— 直接拦下来，让用户先退房。 */
+function inDuetRoom() { return APP.mode === "duet" && !!APP.room; }
 function backupCollect() {
   const data = Object.create(null);
   let bytes = 0;
@@ -16863,6 +16940,10 @@ bkRestorePicker.accept = ".json,application/json";
 bkRestorePicker.style.display = "none";
 document.body.appendChild(bkRestorePicker);
 function restoreBackupAsk() {
+  if (inDuetRoom()) {
+    toast("正在一起听：恢复备份要重新加载页面，会把房间断掉。先退出一起听再来。", 4200);
+    return;
+  }
   bkRestorePicker.value = "";
   bkRestorePicker.click();
 }
@@ -16886,6 +16967,10 @@ bkRestorePicker.onchange = async () => {
   }
 };
 function wipeAllData() {
+  if (inDuetRoom()) {
+    toast("正在一起听：清空数据会重新加载页面、把房间断掉。先退出一起听再来。", 4200);
+    return;
+  }
   if (!confirm("清空全部数据？\n曲库、歌单、聊天、设置、封面和接收缓存都会被删除，回到刚安装的状态。\n手机里原来的音乐文件不会被删。")) return;
   if (!confirm("再确认一次：清空后无法恢复，建议先「备份到文件」。")) return;
   APP.wantPlaying = false;
@@ -17348,8 +17433,21 @@ if (window.matchMedia) {
 }
 
 const BG = (window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.Bg) || null;
-if (UI.btnSettings) {
-  UI.btnSettings.onclick = () => { THEME.apply(); renderSound(); if (BG) refreshBg(); openSheet("sound"); };
+/* 打开设置面板。房间内（一起听）也走这里：只是盖一层抽屉，
+   连接、队列和播放都不动 —— 以前只有首页有入口，进房间想调设置只能先退房。 */
+function openSoundSheet() {
+  THEME.apply();
+  renderSound();
+  if (BG) refreshBg();
+  openSheet("sound");
+}
+if (UI.btnSettings) UI.btnSettings.onclick = openSoundSheet;
+if ($("#btnSetTop")) $("#btnSetTop").onclick = openSoundSheet;
+if ($("#stageSet")) $("#stageSet").onclick = () => {
+  const row = document.getElementById("stageMoreRow");
+  if (row) row.classList.remove("on");
+  openSoundSheet();
+};
   if (!AF) {
     const native = $("#sndNative");
     if (native) native.classList.add("hidden");
@@ -17374,7 +17472,6 @@ if (UI.btnSettings) {
     } catch (e) {}
     audio.addEventListener("play", afRequest);
   }
-}
 /* 「后台运行」也只在安卓 App 里出现：引导加入用电优化白名单，减少被系统清后台 */
 const refreshBg = async () => {
   if (!BG || !UI.bgBox) return;

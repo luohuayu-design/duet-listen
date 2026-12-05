@@ -354,6 +354,8 @@
           cursor:pointer;font-family:inherit}
   .topBtn:active{transform:scale(.96)}
   .topBtn .num{font-size:11px;color:var(--sub);font-weight:500}
+  /* 纯图标按钮（房间内「设置」）：SVG 去掉行内基线间隙，视觉居中 */
+  .topBtn > svg{display:block;flex:none}
   /* 建立连接页：左上返回 + 右侧步骤说明 */
   .connHead{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px}
   .topBtns{display:flex;align-items:center;gap:8px}
@@ -375,6 +377,9 @@
   .sheetHead{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:10px;flex:none}
   .sheetTitle{font-size:15px;font-weight:700;display:flex;align-items:center;gap:8px}
   .sheetBody{overflow-y:auto;-webkit-overflow-scrolling:touch;padding-bottom:4px}
+  /* 房间内打开设置时的一行提示：告诉用户不会掉线，改动立即生效 */
+  .duetSetTip{margin:0 0 12px;padding:8px 11px;border-radius:10px;font-size:12px;line-height:1.5;
+    color:var(--accent);background:rgba(var(--accentRgb),.12);border:1px solid rgba(var(--accentRgb),.28)}
   /* 更新面板内容偏高，底部多留一点，避免最后一行说明贴着屏幕边缘被切 */
   #sheetUpdate .sheetBody{padding-bottom:16px}
   #sheetUpdate{max-height:86vh}

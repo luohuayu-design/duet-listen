@@ -12,7 +12,7 @@
 <link rel="icon" href="icon-512.png" />
 <link rel="apple-touch-icon" href="icon-512.png" />
 <title>双人同步播放器</title>
-<link rel="stylesheet" href="app.css?v=1.57.0" />
+<link rel="stylesheet" href="app.css?v=1.59.0" />
 </head>
 <body>
 <!-- 启动骨架：先让首屏可见，数据在后台异步恢复 -->
@@ -138,6 +138,7 @@
       <button class="topBtn duetOnly" id="btnRoomCode" title="复制邀请链接">房号 <span class="num" id="topRoomCode">------</span></button>
       <span class="pill"><span class="dot ok" id="dotPill"></span><span id="pillText">已连接</span></span>
       <div class="topBtns">
+        <button class="topBtn" id="btnSetTop" title="设置：边听边调，不会退出一起听" aria-label="设置"><svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h10M18 7h2"/><circle cx="16" cy="7" r="2"/><path d="M4 17h4M12 17h8"/><circle cx="10" cy="17" r="2"/></svg></button>
         <button class="topBtn duetOnly" id="btnReconnectTop" title="连接不稳时手动重连">↻</button>
         <button class="topBtn duetOnly" id="btnOpenChat">消息<span class="badge hidden" id="chatDot"></span></button>
         <button class="topBtn" id="btnOpenList">☰ 歌单 <span class="num" id="listCount">0</span></button>
@@ -300,6 +301,7 @@
       <button class="stageBtn" id="stagePoster">歌词海报</button>
       <button class="stageBtn" id="stageFloatLrc">桌面歌词</button>
       <button class="stageBtn" id="stageChangeCover">换封面</button>
+      <button class="stageBtn" id="stageSet">设置</button>
     </div>
     <div class="stageTabs" id="stageTabs">
       <button class="stageTab" data-stab="queue"><span class="stIco">☰</span>队列</button>
@@ -665,6 +667,7 @@
       <button class="topBtn" id="closeSound">收起</button>
     </div>
     <div class="sheetBody">
+      <div class="duetSetTip hidden" id="sndDuetTip">正在一起听：这里的改动立刻生效，不会退出房间，也不会中断播放。</div>
       <div id="sndNative">
       <div class="label" style="margin:0 0 8px">声音与通话</div>
       <div class="soundRow">
@@ -1309,7 +1312,7 @@
   <audio id="audio" preload="auto" playsinline></audio>
 </div>
 
-<script src="vendor-qrcode.js?v=1.57.0"></script>
-<script src="app.js?v=1.57.0"></script>
+<script src="vendor-qrcode.js?v=1.59.0"></script>
+<script src="app.js?v=1.59.0"></script>
 </body>
 </html>
