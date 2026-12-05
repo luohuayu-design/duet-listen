@@ -756,7 +756,7 @@ audio.setAttribute("playsinline", "true");
 try { APP.posterTpl = Number(localStorage.getItem("duet_poster_tpl_v1")) || 0; } catch (e) {}
 
 /* 版本号：每次发版都必须改这一行，设置里会显示，也方便确认是否更新成功 */
-const APP_VER = "1.56.0";
+const APP_VER = "1.57.0";
 window.APP_VER = APP_VER;
 
 /* ===== 连接诊断：保留最近 120 条事件，出问题时可以导出给开发者看 ===== */
@@ -4459,7 +4459,7 @@ function waitDcDrain(dc, low) {
    直连打不通的原因很杂：校园网 AP 隔离、一方在流量、免费 TURN 排队超时。
    这时发送方把歌传到班级网站，接收方直接从服务器流式播放——同一个局域网，稳且快。 */
 const RELAY = { up: {}, bad: 0, tried: {}, chain: Promise.resolve(), pending: 0, baseDead: 0 };
-const RELAY_CHUNK = 4 * 1024 * 1024;      // 4MB 一片：撞不到 Cloudflare 的 100MB 请求体上限
+const RELAY_CHUNK = 1 * 1024 * 1024;      // 1MB 一片：serveo 那条 SSH 反向隧道对 4MB 单片必回 502（实测三次全挂、服务器一片没落），1MB 才稳
 const RELAY_MAX = 250 * 1024 * 1024;      // 和服务器落盘上限对齐，超了不上传直接提示
 /* 传歌实测账本：诊断里那格「传歌速度」就靠它，比以前只能凭感觉说「慢」强 */
 const XFER = { n: 0, ok: 0, fail: 0, mbps: 0, ms: 0, size: 0, via: "" };
@@ -4515,7 +4515,9 @@ async function trackBlobOf(t) {
    为什么能并发：服务端 1.56 起每片独立落盘（.part/<id>/<idx>.bin），不依赖顺序；
    串行时单连接吞吐吃不满上行带宽，40MB 的无损要多等一倍。
    断点续传：开传前先问一次「哪些片已经在了」，App 被杀 / 切歌后重启能接着传。 */
-const RELAY_PAR = 3;
+const RELAY_PAR = 6;   /* 1MB 片配 6 并发：serveo 单连接约 0.13MB/s（RTT 高、窗口小），
+                          靠并发才能把上行吃满；实测 6×1MB 六片全 200、聚合 0.8MB/s，
+                          而 3×4MB 是直接 502、一片都落不了盘。 */
 
 /* 同一首歌要生成同一个 id，否则每次重传都是新目录，续传就白做了。
    用「歌名 + 字节数」做个 djb2，服务器只允许 [a-z0-9]，所以前缀加 t。 */
